@@ -1,6 +1,258 @@
 {
-  "status": "not_run",
+  "status": "pilot_inconclusive",
   "model": "bailian-token-plan-openai/deepseek-v4.1-flash-1017",
-  "runs": [],
-  "reason": "Benchmark runner and independent acceptance checks require further validation before paid execution."
+  "full_task_runs_completed": 0,
+  "negative_control_runs": 0,
+  "attempts": [
+    {
+      "record": "smoke.json",
+      "data": {
+        "model": "bailian-token-plan-openai/deepseek-v4.1-flash-1017",
+        "candidate": "/home/spooky/.local/share/mimo-embedding-experimental/build-8919c9af/mimo-embedding-experiment",
+        "baseline": "/home/spooky/.local/bin/mimo.real",
+        "runs": [
+          {
+            "arm": "baseline",
+            "task": "bearer-redaction",
+            "repetition": 1,
+            "exit_code": 1,
+            "timed_out": false,
+            "over_step_budget": false,
+            "over_cost_budget": false,
+            "steps": 0,
+            "tool_events": 0,
+            "vector_semantic_hits": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "input_output_tokens": 0,
+            "reported_cost": null,
+            "cost_reported": false,
+            "persisted_semantic_evidence": {},
+            "elapsed_seconds": 4.07,
+            "acceptance_seconds": 1.98,
+            "acceptance_passed": false,
+            "acceptance_exit_code": 1,
+            "completed": false
+          }
+        ],
+        "total_runs": 1,
+        "smoke_passed": false,
+        "initial_smoke_gate": {
+          "candidate_acceptance": false,
+          "candidate_semantic_hits": false,
+          "baseline_no_semantic_hits": true,
+          "cost_reported_for_both_arms": false
+        }
+      }
+    },
+    {
+      "record": "smoke-retry.json",
+      "data": {
+        "model": "bailian-token-plan-openai/deepseek-v4.1-flash-1017",
+        "candidate": "/home/spooky/.local/share/mimo-embedding-experimental/build-8919c9af/mimo-embedding-experiment",
+        "baseline": "/home/spooky/.local/bin/mimo.real",
+        "runs": [
+          {
+            "arm": "baseline",
+            "task": "bearer-redaction",
+            "repetition": 1,
+            "exit_code": 1,
+            "timed_out": false,
+            "over_step_budget": false,
+            "over_cost_budget": false,
+            "steps": 0,
+            "tool_events": 0,
+            "vector_semantic_hits": 0,
+            "input_tokens": null,
+            "output_tokens": null,
+            "reasoning_tokens": null,
+            "cache_read_tokens": null,
+            "cache_write_tokens": null,
+            "input_output_tokens": null,
+            "reported_cost": null,
+            "cost_reported": false,
+            "startup_diagnostics": [
+              "[91m [1mError: [0mUnexpected error, check log file at <path> for more details",
+              "Failed to run the query 'PRAGMA journal_mode = WAL'"
+            ],
+            "persisted_semantic_evidence": {},
+            "elapsed_seconds": 2.36,
+            "acceptance_seconds": 1.44,
+            "acceptance_passed": false,
+            "acceptance_exit_code": 1,
+            "completed": false
+          }
+        ],
+        "total_runs": 1,
+        "smoke_passed": false,
+        "initial_smoke_gate": {
+          "candidate_acceptance": false,
+          "candidate_semantic_hits": false,
+          "baseline_no_semantic_hits": true,
+          "cost_reported_for_both_arms": false
+        }
+      }
+    },
+    {
+      "record": "smoke-retry2.json",
+      "data": {
+        "model": "bailian-token-plan-openai/deepseek-v4.1-flash-1017",
+        "candidate": "/home/spooky/.local/share/mimo-embedding-experimental/build-8919c9af/mimo-embedding-experiment",
+        "baseline": "/home/spooky/.local/bin/mimo.real",
+        "runs": [
+          {
+            "arm": "baseline",
+            "task": "bearer-redaction",
+            "repetition": 1,
+            "exit_code": -15,
+            "timed_out": false,
+            "over_step_budget": true,
+            "over_cost_budget": false,
+            "steps": 9,
+            "tool_events": 44,
+            "vector_semantic_hits": 0,
+            "input_tokens": 47438,
+            "output_tokens": 1230,
+            "reasoning_tokens": 1550,
+            "cache_read_tokens": 217856,
+            "cache_write_tokens": 0,
+            "input_output_tokens": 48668,
+            "reported_cost": 0.0,
+            "cost_reported": true,
+            "startup_diagnostics": [],
+            "persisted_semantic_evidence": {},
+            "elapsed_seconds": 71.08,
+            "acceptance_seconds": 2.03,
+            "acceptance_passed": false,
+            "acceptance_exit_code": 1,
+            "completed": false
+          }
+        ],
+        "total_runs": 1,
+        "smoke_passed": false,
+        "initial_smoke_gate": {
+          "candidate_acceptance": false,
+          "candidate_semantic_hits": false,
+          "baseline_no_semantic_hits": true,
+          "cost_reported_for_both_arms": false
+        }
+      }
+    },
+    {
+      "record": "smoke-max12.json",
+      "data": {
+        "model": "bailian-token-plan-openai/deepseek-v4.1-flash-1017",
+        "candidate": "/home/spooky/.local/share/mimo-embedding-experimental/build-8919c9af/mimo-embedding-experiment",
+        "baseline": "/home/spooky/.local/bin/mimo.real",
+        "runs": [
+          {
+            "arm": "baseline",
+            "task": "bearer-redaction",
+            "repetition": 1,
+            "exit_code": -15,
+            "timed_out": false,
+            "over_step_budget": true,
+            "over_cost_budget": false,
+            "steps": 13,
+            "tool_events": 59,
+            "vector_semantic_hits": 0,
+            "input_tokens": 45764,
+            "output_tokens": 2956,
+            "reasoning_tokens": 4803,
+            "cache_read_tokens": 395264,
+            "cache_write_tokens": 0,
+            "input_output_tokens": 48720,
+            "reported_cost": null,
+            "cost_field_observed": true,
+            "cost_known": false,
+            "cost_status": "unknown",
+            "startup_diagnostics": [],
+            "persisted_semantic_evidence": {},
+            "elapsed_seconds": 118.47,
+            "acceptance_seconds": 1.95,
+            "acceptance_passed": false,
+            "acceptance_exit_code": 1,
+            "completed": false
+          }
+        ],
+        "total_runs": 1,
+        "smoke_passed": false,
+        "initial_smoke_gate": {
+          "candidate_acceptance": false,
+          "candidate_semantic_hits": false,
+          "baseline_no_semantic_hits": true,
+          "cost_known_for_both_arms": false
+        }
+      }
+    },
+    {
+      "record": "smoke-candidate-only.json",
+      "data": {
+        "model": "bailian-token-plan-openai/deepseek-v4.1-flash-1017",
+        "candidate": "/home/spooky/.local/share/mimo-embedding-experimental/build-8919c9af/mimo-embedding-experiment",
+        "baseline": "/home/spooky/.local/bin/mimo.real",
+        "mode": "candidate-only-pilot",
+        "task": "bearer-redaction",
+        "prior_baseline_attempts": [
+          "smoke.json",
+          "smoke-retry.json",
+          "smoke-retry2.json",
+          "smoke-max12.json"
+        ],
+        "runs": [
+          {
+            "arm": "candidate",
+            "task": "bearer-redaction",
+            "repetition": 1,
+            "exit_code": -15,
+            "timed_out": true,
+            "over_step_budget": false,
+            "over_cost_budget": false,
+            "steps": 0,
+            "tool_events": 0,
+            "vector_semantic_hits": 0,
+            "input_tokens": null,
+            "output_tokens": null,
+            "reasoning_tokens": null,
+            "cache_read_tokens": null,
+            "cache_write_tokens": null,
+            "input_output_tokens": null,
+            "reported_cost": null,
+            "cost_field_observed": false,
+            "cost_known": false,
+            "cost_status": "unknown",
+            "startup_diagnostics": [],
+            "persisted_semantic_evidence": {
+              "memory.hybridSearch": 1
+            },
+            "elapsed_seconds": 180.0,
+            "acceptance_seconds": 1.9,
+            "acceptance_passed": true,
+            "acceptance_exit_code": 0,
+            "completed": false
+          }
+        ],
+        "total_runs": 1,
+        "candidate_pilot_gate": {
+          "candidate_completed": false,
+          "candidate_acceptance": true,
+          "candidate_semantic_evidence": true,
+          "cost_known": false
+        },
+        "smoke_passed": false
+      }
+    }
+  ],
+  "actual_api_cost": "unknown; subscription/credits and zero-reported cost are not a defensible per-call dollar charge",
+  "limitations": [
+    "initial two baseline attempts failed at SQLite WAL startup",
+    "baseline did not complete within 8 or 12 steps",
+    "candidate timed out at 180 seconds; no model step usage events were captured",
+    "candidate verifier passed but cannot establish a completed task or attribute a cause",
+    "no three-pair repetitions were performed",
+    "raw model event streams were not retained by the draft runner"
+  ]
 }

@@ -1,0 +1,42 @@
+{
+  "model": "bailian-token-plan-openai/deepseek-v4.1-flash-1017",
+  "candidate": "/home/spooky/.local/share/mimo-embedding-experimental/build-8919c9af/mimo-embedding-experiment",
+  "baseline": "/home/spooky/.local/bin/mimo.real",
+  "runs": [
+    {
+      "arm": "baseline",
+      "task": "bearer-redaction",
+      "repetition": 1,
+      "exit_code": -15,
+      "timed_out": false,
+      "over_step_budget": true,
+      "over_cost_budget": false,
+      "steps": 9,
+      "tool_events": 44,
+      "vector_semantic_hits": 0,
+      "input_tokens": 47438,
+      "output_tokens": 1230,
+      "reasoning_tokens": 1550,
+      "cache_read_tokens": 217856,
+      "cache_write_tokens": 0,
+      "input_output_tokens": 48668,
+      "reported_cost": 0.0,
+      "cost_reported": true,
+      "startup_diagnostics": [],
+      "persisted_semantic_evidence": {},
+      "elapsed_seconds": 71.08,
+      "acceptance_seconds": 2.03,
+      "acceptance_passed": false,
+      "acceptance_exit_code": 1,
+      "completed": false
+    }
+  ],
+  "total_runs": 1,
+  "smoke_passed": false,
+  "initial_smoke_gate": {
+    "candidate_acceptance": false,
+    "candidate_semantic_hits": false,
+    "baseline_no_semantic_hits": true,
+    "cost_reported_for_both_arms": false
+  }
+}

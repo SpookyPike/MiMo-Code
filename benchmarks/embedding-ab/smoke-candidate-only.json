@@ -1,0 +1,54 @@
+{
+  "model": "bailian-token-plan-openai/deepseek-v4.1-flash-1017",
+  "candidate": "/home/spooky/.local/share/mimo-embedding-experimental/build-8919c9af/mimo-embedding-experiment",
+  "baseline": "/home/spooky/.local/bin/mimo.real",
+  "mode": "candidate-only-pilot",
+  "task": "bearer-redaction",
+  "prior_baseline_attempts": [
+    "smoke.json",
+    "smoke-retry.json",
+    "smoke-retry2.json",
+    "smoke-max12.json"
+  ],
+  "runs": [
+    {
+      "arm": "candidate",
+      "task": "bearer-redaction",
+      "repetition": 1,
+      "exit_code": -15,
+      "timed_out": true,
+      "over_step_budget": false,
+      "over_cost_budget": false,
+      "steps": 0,
+      "tool_events": 0,
+      "vector_semantic_hits": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "reasoning_tokens": null,
+      "cache_read_tokens": null,
+      "cache_write_tokens": null,
+      "input_output_tokens": null,
+      "reported_cost": null,
+      "cost_field_observed": false,
+      "cost_known": false,
+      "cost_status": "unknown",
+      "startup_diagnostics": [],
+      "persisted_semantic_evidence": {
+        "memory.hybridSearch": 1
+      },
+      "elapsed_seconds": 180.0,
+      "acceptance_seconds": 1.9,
+      "acceptance_passed": true,
+      "acceptance_exit_code": 0,
+      "completed": false
+    }
+  ],
+  "total_runs": 1,
+  "candidate_pilot_gate": {
+    "candidate_completed": false,
+    "candidate_acceptance": true,
+    "candidate_semantic_evidence": true,
+    "cost_known": false
+  },
+  "smoke_passed": false
+}

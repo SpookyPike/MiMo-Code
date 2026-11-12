@@ -1,0 +1,45 @@
+{
+  "model": "bailian-token-plan-openai/deepseek-v4.1-flash-1017",
+  "candidate": "/home/spooky/.local/share/mimo-embedding-experimental/build-8919c9af/mimo-embedding-experiment",
+  "baseline": "/home/spooky/.local/bin/mimo.real",
+  "runs": [
+    {
+      "arm": "baseline",
+      "task": "bearer-redaction",
+      "repetition": 1,
+      "exit_code": 1,
+      "timed_out": false,
+      "over_step_budget": false,
+      "over_cost_budget": false,
+      "steps": 0,
+      "tool_events": 0,
+      "vector_semantic_hits": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "reasoning_tokens": null,
+      "cache_read_tokens": null,
+      "cache_write_tokens": null,
+      "input_output_tokens": null,
+      "reported_cost": null,
+      "cost_reported": false,
+      "startup_diagnostics": [
+        "[91m [1mError: [0mUnexpected error, check log file at <path> for more details",
+        "Failed to run the query 'PRAGMA journal_mode = WAL'"
+      ],
+      "persisted_semantic_evidence": {},
+      "elapsed_seconds": 2.36,
+      "acceptance_seconds": 1.44,
+      "acceptance_passed": false,
+      "acceptance_exit_code": 1,
+      "completed": false
+    }
+  ],
+  "total_runs": 1,
+  "smoke_passed": false,
+  "initial_smoke_gate": {
+    "candidate_acceptance": false,
+    "candidate_semantic_hits": false,
+    "baseline_no_semantic_hits": true,
+    "cost_reported_for_both_arms": false
+  }
+}
