@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: mimo-embedding-experiment [--shared-data] [--] [MiMo arguments...]
+
+Runs the experimental binary with semantic features disabled by default and an
+isolated MIMOCODE_HOME. Set MIMOCODE_SEMANTIC_ENABLED=true plus one or more
+MIMOCODE_SEMANTIC_{MEMORY,HISTORY,FAILURE,REBUILD,INJECT}=true flags to opt in.
+
+--shared-data opts into the normal XDG config and data roots. It is refused when
+MIMOCODE_HOME is already set, so the choice to use shared data stays explicit.
+USAGE
+}
+
+shared_data=0
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+  usage
+  exit 0
+fi
+if [[ "${1:-}" == "--shared-data" ]]; then
+  shared_data=1
+  shift
+  if [[ "${1:-}" == "--" ]]; then shift; fi
+fi
+if ((shared_data)) && [[ -n "${MIMOCODE_HOME:-}" ]]; then
+  printf 'mimo-embedding-experiment: --shared-data cannot be combined with MIMOCODE_HOME; unset it explicitly first\n' >&2
+  exit 2
+fi
+if ((shared_data)) && [[ -z "${MIMOCODE_SERVER_PASSWORD:-}" && -r "${HOME:-}/.local/share/acpbot/server-password" ]]; then
+  MIMOCODE_SERVER_PASSWORD="$(<"$HOME/.local/share/acpbot/server-password")"
+  export MIMOCODE_SERVER_PASSWORD
+fi
+
+source_path="${BASH_SOURCE[0]}"
+while [[ -L "$source_path" ]]; do
+  source_parent="$(cd -- "$(dirname "$source_path")" && pwd -P)"
+  source_target="$(readlink "$source_path")"
+  if [[ "$source_target" = /* ]]; then source_path="$source_target"; else source_path="$source_parent/$source_target"; fi
+done
+script_dir="$(cd -- "$(dirname "$source_path")" && pwd -P)"
+binary="${MIMO_EMBEDDING_BINARY:-$script_dir/mimo-embedding}"
+helper="${MIMOCODE_SEMINDEX_HELPER:-$script_dir/semindex-semantic.py}"
+version_file="$script_dir/mimo-embedding.version"
+[[ -x "$binary" ]] || { printf 'mimo-embedding-experiment: binary is missing or not executable: %s\n' "$binary" >&2; exit 1; }
+[[ -r "$helper" ]] || { printf 'mimo-embedding-experiment: semantic helper is missing: %s\n' "$helper" >&2; exit 1; }
+[[ -r "$version_file" ]] || { printf 'mimo-embedding-experiment: build version file is missing: %s\n' "$version_file" >&2; exit 1; }
+
+version="$(<"$version_file")"
+[[ -n "$version" ]] || { printf 'mimo-embedding-experiment: build version file is empty\n' >&2; exit 1; }
+[[ "$helper" = /* ]] || helper="$(cd -- "$(dirname -- "$helper")" && pwd -P)/$(basename -- "$helper")"
+
+if ((!shared_data)) && [[ -z "${MIMOCODE_HOME:-}" ]]; then
+  MIMOCODE_HOME="${MIMO_EMBEDDING_HOME:-$HOME/.local/share/mimocode/embedding-experiment/$version}"
+fi
+if [[ -n "${MIMOCODE_HOME:-}" ]]; then
+  [[ "$MIMOCODE_HOME" = /* ]] || { printf 'mimo-embedding-experiment: MIMOCODE_HOME must be absolute\n' >&2; exit 2; }
+  data_root="$MIMOCODE_HOME/data"
+  export MIMOCODE_HOME
+else
+  data_root="${XDG_DATA_HOME:-$HOME/.local/share}/mimocode"
+fi
+
+if [[ -z "${SEMINDEX_HOME:-}" ]]; then
+  if [[ -n "${MIMOCODE_HOME:-}" ]]; then
+    SEMINDEX_HOME="$data_root/semindex"
+  else
+    SEMINDEX_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/semindex"
+  fi
+fi
+SEMINDEX_DB="${SEMINDEX_DB:-$data_root/mimocode.db}"
+SEMINDEX_MEMORY_DIR="${SEMINDEX_MEMORY_DIR:-$data_root/memory}"
+
+MIMOCODE_SEMINDEX_HELPER="$helper"
+MIMOCODE_SEMANTIC_ENABLED="${MIMOCODE_SEMANTIC_ENABLED:-false}"
+MIMOCODE_SEMANTIC_MEMORY="${MIMOCODE_SEMANTIC_MEMORY:-false}"
+MIMOCODE_SEMANTIC_HISTORY="${MIMOCODE_SEMANTIC_HISTORY:-false}"
+MIMOCODE_SEMANTIC_FAILURE="${MIMOCODE_SEMANTIC_FAILURE:-false}"
+MIMOCODE_SEMANTIC_REBUILD="${MIMOCODE_SEMANTIC_REBUILD:-false}"
+MIMOCODE_SEMANTIC_INJECT="${MIMOCODE_SEMANTIC_INJECT:-false}"
+
+export MIMOCODE_SEMINDEX_HELPER MIMOCODE_SEMANTIC_ENABLED MIMOCODE_SEMANTIC_MEMORY
+export MIMOCODE_SEMANTIC_HISTORY MIMOCODE_SEMANTIC_FAILURE MIMOCODE_SEMANTIC_REBUILD
+export MIMOCODE_SEMANTIC_INJECT SEMINDEX_HOME SEMINDEX_DB SEMINDEX_MEMORY_DIR
+
+exec "$binary" "$@"
