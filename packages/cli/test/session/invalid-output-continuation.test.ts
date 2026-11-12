@@ -1,9 +1,10 @@
 /**
- * Integration tests for T01: a `finish=stop` step with no usable output
- * (think-only = reasoning only, or empty = nothing at all) must not silently
- * break into an empty assistant. process() drops the empty turn and raises
- * InvalidOutputError so SessionRetry.policy (decide → persistent server budget)
- * owns the retry; it keeps retrying until usable output or cancellation.
+ * Integration tests for T01: a `finish=stop` step with no output at all (no
+ * text, reasoning or tool call) must not silently break into an empty
+ * assistant. A reasoning-only stop is a final answer for every model.
+ * process() drops the empty turn and raises InvalidOutputError so
+ * SessionRetry.policy (decide → persistent server budget) owns the retry; it
+ * keeps retrying until usable output or cancellation.
  * No reminder message is injected.
  *
  * Driven through a real Session.prompt(...) against the scripted HTTP LLM stub.
@@ -28,7 +29,9 @@ import {
   emptyStopResponse,
   reasoningLengthResponse,
   reasoningStopResponse,
+  toolCallStopResponse,
 } from "../lib/scripted-llm-server"
+import { Flag } from "../../src/flag/flag"
 
 void Log.init({ print: false })
 
@@ -70,8 +73,9 @@ function writeConfig(dir: string, origin: string) {
         build: { model: "alibaba/qwen-plus" },
         "checkpoint-writer": { model: "alibaba/qwen-plus" },
       },
-      // Empty/think-only output retries under the persistent server budget; the
-      // bounded unknown budget stays configured to prove it no longer applies.
+      // Empty output retries under the persistent server budget for the primary
+      // agent and ordinary actors; system-spawned agents use the bounded unknown
+      // budget.
       retry: {
         server: { initialDelayMs: 1, maxDelayMs: 1 },
         unknown: { maxRetries: 1, initialDelayMs: 1, maxDelayMs: 1, deadlineMs: 2000 },
@@ -242,7 +246,7 @@ describe("invalid-output continuation — integration", () => {
   test("dropping an empty turn keeps the assistant message identity", async () => {
     await using tmp = await tmpdir({ git: true })
     const stub = startScriptedLLMServer([
-      { lines: reasoningStopResponse("let me think about this...") },
+      { lines: emptyStopResponse() },
       { lines: textStopResponse("final answer") },
     ])
     try {
@@ -284,11 +288,11 @@ describe("invalid-output continuation — integration", () => {
     }
   })
 
-  test("think-only (reasoning only) stop step is deleted and retried, second call produces a final assistant", async () => {
+  test("reasoning-only stop step is terminal and is not retried", async () => {
     await using tmp = await tmpdir({ git: true })
     const stub = startScriptedLLMServer([
       { lines: reasoningStopResponse("let me think about this...") },
-      { lines: textStopResponse("final answer") },
+      { lines: textStopResponse("unexpected retry") },
     ])
     try {
       await writeConfig(tmp.path, stub.origin)
@@ -299,25 +303,22 @@ describe("invalid-output continuation — integration", () => {
             Effect.gen(function* () {
               const sessions = yield* Session.Service
               const prompt = yield* SessionPrompt.Service
-              const session = yield* sessions.create({ title: "invalid-think-only" })
+              const session = yield* sessions.create({ title: "reasoning-only-final" })
               const result = yield* prompt.prompt({
                 sessionID: session.id,
                 agent: "build",
                 parts: [{ type: "text", text: "Answer my question." }],
               })
-              expect(stub.captures.length).toBe(2)
+              expect(stub.captures.length).toBe(1)
               expect(result.info.role).toBe("assistant")
-              if (result.info.role === "assistant") expect(result.info.error).toBeUndefined()
-              expect(result.parts.some((p) => p.type === "text" && p.text === "final answer")).toBe(true)
+              if (result.info.role === "assistant") {
+                expect(result.info.error).toBeUndefined()
+                expect(result.info.finish).toBe("stop")
+              }
+              expect(result.parts.some((p) => p.type === "reasoning" && p.text.includes("let me think"))).toBe(true)
+              expect(result.parts.some((p) => p.type === "text")).toBe(false)
               const msgs = yield* sessions.messages({ sessionID: session.id, agentID: "main" })
-              const assistants = assistantOnly(msgs)
-              expect(assistants.length).toBe(1)
-              expect(assistants.some((m) => m.parts.some((p) => p.type === "reasoning"))).toBe(false)
-              const retry = stub.captures[1].messages as { role: string; content: unknown }[]
-              const nonSystem = retry.filter((m) => m.role !== "system")
-              expect(nonSystem.length).toBe(1)
-              expect(nonSystem.some((m) => JSON.stringify(m.content).includes("no usable"))).toBe(false)
-              expect(nonSystem).toEqual(nonSystemMessages(stub.captures[0]))
+              expect(assistantOnly(msgs)).toHaveLength(1)
             }),
           ),
       })
@@ -400,6 +401,66 @@ describe("invalid-output continuation — integration", () => {
               expect(nonSystem.some((m) => JSON.stringify(m.content).includes("CHECKPOINT_COMPLETE"))).toBe(false)
               expect(nonSystem).toEqual(nonSystemMessages(stub.captures[0]))
               expect(result.parts.some((part) => part.type === "text" && part.text === "CHECKPOINT_COMPLETE")).toBe(true)
+            }),
+          ),
+      })
+    } finally {
+      await stub.stop()
+    }
+  })
+
+  test("a checkpoint writer ending on CHECKPOINT_COMPLETE succeeds without retry", async () => {
+    await using tmp = await tmpdir({ git: true })
+    const stub = startScriptedLLMServer([{ lines: textStopResponse("CHECKPOINT_COMPLETE") }])
+    try {
+      await writeConfig(tmp.path, stub.origin)
+      await Instance.provide({
+        directory: tmp.path,
+        fn: () =>
+          run(
+            Effect.gen(function* () {
+              const sessions = yield* Session.Service
+              const prompt = yield* SessionPrompt.Service
+              const session = yield* sessions.create({ title: "checkpoint-writer-complete" })
+              const result = yield* prompt.prompt({
+                sessionID: session.id,
+                agent: "checkpoint-writer",
+                parts: [{ type: "text", text: "Update the checkpoint." }],
+              })
+              expect(stub.captures.length).toBe(1)
+              if (result.info.role === "assistant") expect(result.info.error).toBeUndefined()
+              expect(result.parts.some((part) => part.type === "text" && part.text === "CHECKPOINT_COMPLETE")).toBe(true)
+            }),
+          ),
+      })
+    } finally {
+      await stub.stop()
+    }
+  })
+
+  test("a checkpoint writer that keeps returning empty output stops after the unknown budget", async () => {
+    await using tmp = await tmpdir({ git: true })
+    const stub = startScriptedLLMServer([{ lines: emptyStopResponse() }])
+    try {
+      await writeConfig(tmp.path, stub.origin)
+      await Instance.provide({
+        directory: tmp.path,
+        fn: () =>
+          run(
+            Effect.gen(function* () {
+              const sessions = yield* Session.Service
+              const prompt = yield* SessionPrompt.Service
+              const session = yield* sessions.create({ title: "checkpoint-writer-empty" })
+              const result = yield* prompt
+                .prompt({
+                  sessionID: session.id,
+                  agent: "checkpoint-writer",
+                  parts: [{ type: "text", text: "Update the checkpoint." }],
+                })
+                .pipe(Effect.timeout("10 seconds"))
+              // writeConfig bounds retry.unknown to one retry after the first attempt.
+              expect(stub.captures.length).toBe(2)
+              if (result.info.role === "assistant") expect(result.info.error?.name).toBe("InvalidOutputError")
             }),
           ),
       })
@@ -982,50 +1043,7 @@ describe("invalid-output continuation — integration", () => {
     }
   }, 30_000)
 
-  // [TP-SR-R21-07]
-  test("GPT reasoning-only stop step is terminal and is not retried", async () => {
-    await using tmp = await tmpdir({ git: true })
-    const stub = startScriptedLLMServer([
-      { lines: reasoningStopResponse("let me think about this...") },
-      { lines: textStopResponse("unexpected retry") },
-    ])
-    try {
-      await writeGPTConfig(tmp.path, stub.origin)
-      await Instance.provide({
-        directory: tmp.path,
-        fn: () =>
-          run(
-            Effect.gen(function* () {
-              const sessions = yield* Session.Service
-              const prompt = yield* SessionPrompt.Service
-              const session = yield* sessions.create({ title: "gpt-reasoning-only" })
-              const result = yield* prompt.prompt({
-                sessionID: session.id,
-                agent: "build",
-                parts: [{ type: "text", text: "Answer my question." }],
-              })
-              expect(stub.captures.length).toBe(1)
-              expect(result.info.role).toBe("assistant")
-              if (result.info.role === "assistant") expect(result.info.error).toBeUndefined()
-              expect(result.parts.some((p) => p.type === "reasoning" && p.text.includes("let me think"))).toBe(true)
-              expect(result.parts.some((p) => p.type === "text")).toBe(false)
-              expect(yield* prompt.recovery({ sessionID: session.id, agentID: "main" })).toEqual([])
-              const resumed = yield* Effect.promise(() => Promise.resolve(Server.Default().app.request(
-                `/session/${session.id}/resume?directory=${encodeURIComponent(tmp.path)}`,
-                { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" },
-              )))
-              expect(resumed.status).toBe(404)
-              expect(stub.captures.length).toBe(1)
-              expect((yield* sessions.messages({ sessionID: session.id, agentID: "main" })).find((message) => message.info.id === result.info.id)).toEqual(result)
-            }),
-          ),
-      })
-    } finally {
-      await stub.stop()
-    }
-  })
-
-  test("GPT reasoning-only length step still auto-continues", async () => {
+  test("reasoning-only length step auto-continues", async () => {
     await using tmp = await tmpdir({ git: true })
     const stub = startScriptedLLMServer([
       { lines: reasoningLengthResponse("token budget exhausted while thinking...") },
@@ -1056,4 +1074,124 @@ describe("invalid-output continuation — integration", () => {
       await stub.stop()
     }
   })
+})
+
+// A read of a missing file that finishes with finish_reason "stop" leaves an
+// errored tool part and no text: the step cannot be replayed, so the run loop
+// drops it and starts an identical step.
+function rejectedToolStop(dir: string) {
+  return {
+    lines: toolCallStopResponse({
+      id: "call_missing",
+      name: "read",
+      args: JSON.stringify({ file_path: path.join(dir, "missing.txt") }),
+    }),
+  }
+}
+
+describe("dropped empty steps are bounded", () => {
+  for (const agentID of ["main", "general-1"]) {
+    test(`an endlessly repeated unreplayable empty step stops at the drop limit (${agentID})`, async () => {
+      await using tmp = await tmpdir({ git: true })
+      const stub = startScriptedLLMServer([rejectedToolStop(tmp.path)])
+      try {
+        await writeConfig(tmp.path, stub.origin)
+        await Instance.provide({
+          directory: tmp.path,
+          fn: () =>
+            run(
+              Effect.gen(function* () {
+                const sessions = yield* Session.Service
+                const prompt = yield* SessionPrompt.Service
+                const session = yield* sessions.create({ title: `drop-limit-${agentID}` })
+                const result = yield* prompt
+                  .prompt({
+                    sessionID: session.id,
+                    agent: "build",
+                    ...(agentID === "main" ? {} : { agentID }),
+                    parts: [{ type: "text", text: "Read the file." }],
+                  })
+                  .pipe(Effect.timeout("10 seconds"))
+                expect(stub.captures.length).toBe(Flag.MIMOCODE_EMPTY_STEP_DROP_LIMIT + 1)
+                expect(result.info.role).toBe("assistant")
+                if (result.info.role === "assistant") expect(result.info.error?.name).toBe("InvalidOutputError")
+                const assistants = assistantOnly(yield* sessions.messages({ sessionID: session.id, agentID }))
+                expect(assistants.map((m) => m.info.id)).toEqual([result.info.id])
+              }),
+            ),
+        })
+      } finally {
+        await stub.stop()
+      }
+    }, 30_000)
+  }
+
+  test("a productive step between unreplayable empty steps resets the drop count", async () => {
+    await using tmp = await tmpdir({ git: true })
+    const readmePath = path.join(tmp.path, "README.md")
+    const stub = startScriptedLLMServer([
+      rejectedToolStop(tmp.path),
+      { lines: toolCallResponse({ id: "call_read", name: "read", args: JSON.stringify({ file_path: readmePath }) }) },
+      rejectedToolStop(tmp.path),
+    ])
+    try {
+      await Bun.write(readmePath, "# Hello\n")
+      await writeConfig(tmp.path, stub.origin)
+      await Instance.provide({
+        directory: tmp.path,
+        fn: () =>
+          run(
+            Effect.gen(function* () {
+              const sessions = yield* Session.Service
+              const prompt = yield* SessionPrompt.Service
+              const session = yield* sessions.create({ title: "drop-limit-reset" })
+              const result = yield* prompt
+                .prompt({ sessionID: session.id, agent: "build", parts: [{ type: "text", text: "Read the files." }] })
+                .pipe(Effect.timeout("10 seconds"))
+              // One drop, one productive step, then a full run of drops up to the limit.
+              expect(stub.captures.length).toBe(1 + 1 + Flag.MIMOCODE_EMPTY_STEP_DROP_LIMIT + 1)
+              if (result.info.role === "assistant") expect(result.info.error?.name).toBe("InvalidOutputError")
+            }),
+          ),
+      })
+    } finally {
+      await stub.stop()
+    }
+  }, 30_000)
+
+  test("a rejected tool call that finishes with tool-calls does not reset the drop count", async () => {
+    await using tmp = await tmpdir({ git: true })
+    const rejectedToolCalls = {
+      lines: toolCallResponse({
+        id: "call_missing",
+        name: "read",
+        args: JSON.stringify({ file_path: path.join(tmp.path, "missing.txt") }),
+      }),
+    }
+    const stub = startScriptedLLMServer(
+      Array.from({ length: 10 }, (_, index) => (index % 2 === 0 ? rejectedToolCalls : rejectedToolStop(tmp.path))),
+    )
+    try {
+      await writeConfig(tmp.path, stub.origin)
+      await Instance.provide({
+        directory: tmp.path,
+        fn: () =>
+          run(
+            Effect.gen(function* () {
+              const sessions = yield* Session.Service
+              const prompt = yield* SessionPrompt.Service
+              const session = yield* sessions.create({ title: "drop-limit-alternating" })
+              const result = yield* prompt
+                .prompt({ sessionID: session.id, agent: "build", parts: [{ type: "text", text: "Read the file." }] })
+                .pipe(Effect.timeout("10 seconds"))
+              // Each empty stop follows one errored tool-calls step; the limit counts only the stops.
+              expect(stub.captures.length).toBe(2 * (Flag.MIMOCODE_EMPTY_STEP_DROP_LIMIT + 1))
+              if (result.info.role === "assistant") expect(result.info.error?.name).toBe("InvalidOutputError")
+            }),
+          ),
+      })
+    } finally {
+      await stub.stop()
+    }
+  }, 30_000)
 })

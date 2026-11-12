@@ -199,7 +199,7 @@ import {
   type McpServerReminder,
   type McpToolSearchEntry,
 } from "@/tool/mcp-tool-search"
-import { mcpToolSearchMode, usesGPTToolset } from "@/tool/gpt"
+import { mcpToolSearchMode, usesCodexMode } from "@/tool/gpt"
 import { GPT_TOP_LEVEL_TOOLS } from "@/tool/tool-script-ref"
 import { SessionPrefixSnapshot } from "./prefix-snapshot"
 import { SessionReminder } from "./reminder"
@@ -588,6 +588,7 @@ export function predictContext(history: readonly MessageV2.WithParts[]) {
 
 const OUTPUT_LENGTH_CONTINUATION_LIMIT = Flag.MIMOCODE_OUTPUT_LENGTH_CONTINUATION_LIMIT
 const TEXT_TOOL_CALL_RETRY_LIMIT = Flag.MIMOCODE_TEXT_TOOL_CALL_RETRY_LIMIT
+const EMPTY_STEP_DROP_LIMIT = Flag.MIMOCODE_EMPTY_STEP_DROP_LIMIT
 
 const log = Log.create({ service: "session.prompt" })
 
@@ -749,7 +750,7 @@ export const layer = Layer.effect(
           : yield* Effect.gen(function* () {
               const [env, skills, instructions] = yield* Effect.all([
                 Flag.MIMOCODE_ENABLE_DYNAMIC_SYSTEM_PROMPT
-                  ? sys.environment(model, captureSession.time.created, capturePrompt.harness)
+                  ? sys.environment(model)
                   : Effect.succeed([]),
                 sys.skills({ ...ag, permission: runtimePermission }),
                 instruction.system().pipe(Effect.orDie),
@@ -1779,13 +1780,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
       // same process would overwrite (request state must never live in a
       // global; see toolWhitelist/mcpToolSearch precedent).
       const execMcp: { current: Record<string, AITool> } = { current: {} }
-      const searchMode = mcpToolSearchMode(
-        parseMcpToolSearchMode(Flag.MIMOCODE_MCP_TOOL_SEARCH),
-        input.harness,
-        input.model.id,
-        input.model.api.id,
-        input.model.family,
-      )
+      const searchMode = mcpToolSearchMode(parseMcpToolSearchMode(Flag.MIMOCODE_MCP_TOOL_SEARCH), input.harness)
       // Decided once every request-authorized MCP schema is known (auto mode
       // compares their size to the context window); read lazily by the MCP
       // execute wrappers below, which only run after this pass finishes.
@@ -1805,7 +1800,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         return new Set(actor.tools)
       })
       const whitelist = yield* whitelistFor()
-      const useGPTTools = usesGPTToolset(input.model.id, input.harness, input.model.api.id, input.model.family)
+      const useGPTTools = usesCodexMode(input.harness)
       const execAllowedByWhitelist =
         useGPTTools &&
         !!whitelist &&
@@ -2347,7 +2342,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         }
         if (!deferMcpTools) mcpCatalog.current.entries.forEach((entry) => activeTools.add(entry.name))
       }
-      // Config-declared always-direct MCP tools join every toolset (including GPT)
+      // Config-declared always-direct MCP tools join every toolset (including Codex mode)
       // as top-level tools; they are not deferred and must not depend on mcp_tool_use.
       for (const name of alwaysDirectTools) activeTools.add(name)
 
@@ -4036,13 +4031,28 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         const session = yield* sessions.get(sessionID)
         let outputLengthContinuations = 0
         // Structured-output-only retry: cap comes from lastUser.format.retryCount (default 2).
-        // Local to runLoop; resets on the next user turn. Empty/think-only output
-        // is retried inside processor.process via SessionRetry.policy instead.
+        // Local to runLoop; resets on the next user turn. Empty output is retried
+        // inside processor.process via SessionRetry.policy instead.
         let structuredRetries = 0
         // Bounded retries for text-form tool calls (model wrote a tool call as
         // prose text instead of a structured tool_use). Local to runLoop so each
         // fresh user turn starts clean.
         let textToolCallRetries = 0
+        // Consecutive empty steps removed by dropEmptyAssistant. Such a step is
+        // replayed with unchanged context, so a model that repeats it would loop
+        // without end; only a step that made progress resets the count.
+        let emptyStepDrops = 0
+        // Progress means usable text or a tool call that did not fail. A step whose
+        // only tool calls errored (e.g. a rejected tool) is not progress even when
+        // it finished with tool-calls.
+        const resetDropsOnProgress = (parts: MessageV2.Part[]) => {
+          const progressed = parts.some(
+            (part) =>
+              (part.type === "text" && !part.synthetic && !part.ignored && part.text.trim().length > 0) ||
+              (part.type === "tool" && part.state.status !== "error"),
+          )
+          if (progressed) emptyStepDrops = 0
+        }
         // Retry record of an empty step dropped by dropEmptyAssistant, re-attached
         // to the next step's assistant answering the same user message.
         let carriedRetry: { part: MessageV2.RetryPart; parentID: MessageID } | undefined
@@ -4575,16 +4585,28 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           return true
         })
 
-        // Stale empty / think-only assistant left in history (resume, crash). Drop
-        // it and start a fresh step — the new step's process() raises
-        // InvalidOutputError on empty output so SessionRetry.policy owns retries.
+        // Stale empty assistant left in history (resume, crash), or an empty step
+        // that process() could not replay. Drop it and start a fresh step; once
+        // EMPTY_STEP_DROP_LIMIT drops ran in a row, stamp a terminal
+        // InvalidOutputError instead and let the caller exit the loop.
         // Its retry record moves to the next step's assistant so the turn's retry
         // count stays visible.
         const dropEmptyAssistant = Effect.fn("SessionPrompt.dropEmptyAssistant")(function* (input: {
           assistant: MessageV2.Assistant
+          reason: string
         }) {
           if (input.assistant.error || input.assistant.summary || input.assistant.structured !== undefined) return false
-          yield* slog.info("dropping empty assistant", { messageID: input.assistant.id })
+          if (emptyStepDrops >= EMPTY_STEP_DROP_LIMIT) {
+            input.assistant.error = new MessageV2.InvalidOutputError({ message: input.reason }).toObject()
+            yield* sessions.updateMessage(input.assistant)
+            yield* bus.publish(Session.Event.Error, {
+              sessionID: input.assistant.sessionID,
+              error: input.assistant.error,
+            })
+            return false
+          }
+          emptyStepDrops++
+          yield* slog.info("dropping empty assistant", { messageID: input.assistant.id, drops: emptyStepDrops })
           const record = MessageV2.parts(input.assistant.id).find((part): part is MessageV2.RetryPart => part.type === "retry")
           if (record) carriedRetry = { part: record, parentID: input.assistant.parentID }
           yield* sessions.removeMessage({
@@ -4659,10 +4681,10 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         })
 
         // json_schema mode but the model never produced structured output (plain
-        // text stop, empty, think-only, or any other non-tool terminal). Retry up
+        // text stop, empty, reasoning-only, or any other non-tool terminal). Retry up
         // to lastUser.format.retryCount with a repair nudge; on exhaustion write a
         // StructuredOutputError carrying the *real* retry count. Structured retries
-        // are bounded by the per-request retryCount. Empty/think-only for text
+        // are bounded by the per-request retryCount. Empty output for text
         // format is retried inside processor.process via SessionRetry.policy.
         const autoRetryStructuredOutput = Effect.fn("SessionPrompt.autoRetryStructuredOutput")(function* (input: {
           lastUser: MessageV2.User
@@ -5315,13 +5337,13 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               yield* slog.info("exiting loop", { classification: classification.type })
               break
             }
-            if (classification.type === "think-only" || classification.type === "invalid") {
-              if (yield* dropEmptyAssistant({ assistant: lastAssistant })) continue
+            if (classification.type === "invalid") {
+              if (yield* dropEmptyAssistant({ assistant: lastAssistant, reason: classification.reason })) continue
               yield* slog.info("exiting loop", { classification: classification.type })
               break
             }
-            if (classification.type === "final" && classification.degraded)
-              yield* slog.warn("degraded final on abnormal finish", { finish: lastAssistant.finish })
+            if (classification.type === "final" && classification.rawFinish)
+              yield* slog.warn("final on abnormal finish", { finish: lastAssistant.finish, raw: classification.rawFinish })
             if (classification.type !== "continue") {
               if (yield* waitForSubagents(inputRevision, lastUser)) {
                 subagentWaitUser = lastUser
@@ -5949,6 +5971,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                     parts: MessageV2.parts(handle.message.id),
                     processResult: result,
                   })
+                  resetDropsOnProgress(MessageV2.parts(handle.message.id))
                   if (forkClassification.type === "filtered") {
                     yield* writeContentFilterError({ assistant: handle.message })
                     return "break" as const
@@ -5969,16 +5992,17 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                   // Tool residue / unreplayable empty turn: process() left it in
                   // place. Drop it and start a fresh step (SessionRetry already
                   // covered the clean-replay case inside process).
-                  if (
-                    (forkClassification.type === "think-only" || forkClassification.type === "invalid") &&
-                    format.type !== "json_schema"
-                  ) {
-                    if (yield* dropEmptyAssistant({ assistant: handle.message })) return "continue" as const
+                  if (forkClassification.type === "invalid" && format.type !== "json_schema") {
+                    if (yield* dropEmptyAssistant({ assistant: handle.message, reason: forkClassification.reason }))
+                      return "continue" as const
                     return "break" as const
                   }
 
-                  if (forkClassification.type === "final" && forkClassification.degraded)
-                    yield* slog.warn("degraded final on abnormal finish", { finish: handle.message.finish })
+                  if (forkClassification.type === "final" && forkClassification.rawFinish)
+                    yield* slog.warn("final on abnormal finish", {
+                      finish: handle.message.finish,
+                      raw: forkClassification.rawFinish,
+                    })
                   // Fork agents are always subagents (lastUser.agentID is set); use
                   // per-actor compaction on overflow (same as non-fork subagent path).
                   if (!isBoundedComputation && result === "overflow") {
@@ -6012,7 +6036,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                 const currentAdditions = Effect.fnUntraced(function* () {
                   const [env, skills, instructions] = yield* Effect.all([
                     Flag.MIMOCODE_ENABLE_DYNAMIC_SYSTEM_PROMPT
-                      ? sys.environment(model, session.time.created, sessionPrompt.harness)
+                      ? sys.environment(model)
                       : Effect.succeed([]),
                     sys.skills({ ...agent, permission: runtimePermission }),
                     instruction.system().pipe(Effect.orDie),
@@ -6256,6 +6280,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                   parts: MessageV2.parts(handle.message.id),
                   processResult: result,
                 })
+                resetDropsOnProgress(MessageV2.parts(handle.message.id))
                 if (classification.type === "filtered") {
                   yield* writeContentFilterError({ assistant: handle.message })
                   return "break" as const
@@ -6275,16 +6300,17 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                 // Tool residue / unreplayable empty turn: process() left it in
                 // place. Drop it and start a fresh step (SessionRetry already
                 // covered the clean-replay case inside process).
-                if (
-                  (classification.type === "think-only" || classification.type === "invalid") &&
-                  format.type !== "json_schema"
-                ) {
-                  if (yield* dropEmptyAssistant({ assistant: handle.message })) return "continue" as const
+                if (classification.type === "invalid" && format.type !== "json_schema") {
+                  if (yield* dropEmptyAssistant({ assistant: handle.message, reason: classification.reason }))
+                    return "continue" as const
                   return "break" as const
                 }
 
-                if (classification.type === "final" && classification.degraded)
-                  yield* slog.warn("degraded final on abnormal finish", { finish: handle.message.finish })
+                if (classification.type === "final" && classification.rawFinish)
+                  yield* slog.warn("final on abnormal finish", {
+                    finish: handle.message.finish,
+                    raw: classification.rawFinish,
+                  })
                 if (!isBoundedComputation && result === "overflow") {
                   // Subagent overflow → per-actor compaction. Insert a boundary
                   // tagged with the subagent's agent_id; the next runLoop iteration
@@ -7815,7 +7841,7 @@ export const PromptInput = z.object({
     .enum(["auto", "codex", "default"])
     .optional()
     .describe(
-      "Harness mode selected by the session's first user query. Later values are ignored. Auto preserves model/process inference and explicit default forces the native tool schema for non-GPT models. MIMOCODE_CODEX_MODE=false forces the default harness for every model, including GPT.",
+      "Harness mode selected by the session's first user query. Later values are ignored. Codex opts into the Codex toolset and prompt, default forces the default harness, and auto follows MIMOCODE_CODEX_MODE (default harness when unset). MIMOCODE_CODEX_MODE=false forces the default harness regardless of this value. The model never selects the harness.",
     ),
   variant: z.string().optional(),
   parts: z.array(
@@ -7919,7 +7945,7 @@ export const CommandInput = z.object({
     .enum(["auto", "codex", "default"])
     .optional()
     .describe(
-      "Harness mode selected by the session's first user command. Later values are ignored. Auto preserves model/process inference and explicit default forces the native tool schema for non-GPT models. MIMOCODE_CODEX_MODE=false forces the default harness for every model, including GPT.",
+      "Harness mode selected by the session's first user command. Later values are ignored. Codex opts into the Codex toolset and prompt, default forces the default harness, and auto follows MIMOCODE_CODEX_MODE (default harness when unset). MIMOCODE_CODEX_MODE=false forces the default harness regardless of this value. The model never selects the harness.",
     ),
   parts: z
     .array(

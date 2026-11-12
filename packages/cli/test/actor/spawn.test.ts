@@ -424,7 +424,7 @@ describe("Actor.spawn peer mode", () => {
 })
 
 describe("Actor.spawn subagent mode", () => {
-  it.live("exposes GPT tools through exec to read-only GPT subagents", () =>
+  it.live("gives GPT subagents the default tool set outside Codex mode", () =>
     provideTmpdirServer(
       Effect.fnUntraced(function* ({ llm }) {
         const actor = yield* Actor.Service
@@ -444,33 +444,34 @@ describe("Actor.spawn subagent mode", () => {
         })
         yield* Deferred.await(result.outcome)
 
-        const request = (yield* llm.hits).find(
-          (hit) =>
-            Array.isArray(hit.body.tools) &&
-            hit.body.tools.some((tool) => (tool as { function?: { name?: string } }).function?.name === "exec"),
-        )
+        const request = (yield* llm.hits).find((hit) => Array.isArray(hit.body.tools) && hit.body.tools.length > 0)
         const names = (request?.body.tools as Array<{ function?: { name?: string } }> | undefined)?.map(
           (tool) => tool.function?.name,
         )
-        expect(names).toContain("exec")
-        expect(names).not.toContain("view_image")
+        expect(names).toContain("read")
+        expect(names).not.toContain("exec")
         expect(names).not.toContain("apply_patch")
-        expect(names).not.toContain("read")
-        expect(names).not.toContain("edit")
-        expect(names).not.toContain("write")
-        const exec = (request?.body.tools as Array<{ function?: { name?: string; description?: string } }>).find(
-          (tool) => tool.function?.name === "exec",
-        )
-        expect(exec?.function?.description).toContain("view_image(input:")
+        expect(names).not.toContain("view_image")
       }),
       { git: true, config: gptProviderCfg },
     ),
     30000,
   )
 
-  it.live("exposes the full GPT-specific tool set to general GPT subagents", () =>
+  it.live("exposes the full Codex tool set to general subagents in Codex mode", () =>
     provideTmpdirServer(
       Effect.fnUntraced(function* ({ llm }) {
+        const previous = process.env.MIMOCODE_CODEX_MODE
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            process.env.MIMOCODE_CODEX_MODE = "true"
+          }),
+          () =>
+            Effect.sync(() => {
+              if (previous === undefined) delete process.env.MIMOCODE_CODEX_MODE
+              else process.env.MIMOCODE_CODEX_MODE = previous
+            }),
+        )
         const actor = yield* Actor.Service
         const session = yield* Session.Service
         const parent = yield* session.create({ title: "General GPT subagent tools" })
@@ -1438,7 +1439,7 @@ describe("Actor.spawn structured output (P3)", () => {
     ),
   )
 
-  it.live("checkpoint-writer invalid output exhausting a bounded server budget produces a failed actor outcome", () =>
+  it.live("checkpoint-writer invalid output exhausting the unknown budget produces a failed actor outcome", () =>
     provideTmpdirServer(
       Effect.fnUntraced(function* ({ llm }) {
         const actor = yield* Actor.Service
@@ -1448,8 +1449,9 @@ describe("Actor.spawn structured output (P3)", () => {
           permission: [{ permission: "*", pattern: "*", action: "allow" }],
         })
 
-        // Empty output retries under the server budget, configured bounded here:
-        // 1 retry after the initial attempt.
+        // A system-spawned agent retries empty output under the unknown budget,
+        // configured here as 1 retry after the initial attempt; the server budget
+        // stays persistent, so a run that used it would never settle.
         yield* llm.push(...Array.from({ length: 2 }, () => reply().stop()))
 
         const result = yield* actor.spawn({
@@ -1463,7 +1465,7 @@ describe("Actor.spawn structured output (P3)", () => {
           model: ref,
         })
 
-        const outcome = yield* Deferred.await(result.outcome)
+        const outcome = yield* Deferred.await(result.outcome).pipe(Effect.timeout("10 seconds"))
         expect(outcome.status).toBe("failure")
       }),
       {
@@ -1471,7 +1473,7 @@ describe("Actor.spawn structured output (P3)", () => {
         config: (url: string) => ({
           ...providerCfg(url),
           retry: {
-            server: { mode: "bounded", maxRetries: 1, initialDelayMs: 1, maxDelayMs: 1, deadlineMs: 1000 },
+            unknown: { maxRetries: 1, initialDelayMs: 1, maxDelayMs: 1, deadlineMs: 1000 },
           },
         }),
       },
