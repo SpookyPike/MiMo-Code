@@ -87,7 +87,7 @@ export function findRepeatedFailure(messages: MessageV2.WithParts[]): { query: s
 }
 
 function field(value: string, limit = 96) {
-  return value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, limit)
+  return value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/\s+/g, " ").trim().slice(0, limit)
 }
 
 function exactFailureQuery(input: { query: string }): string {
