@@ -137,11 +137,11 @@ cat >"$fixture/mimo-embedding" <<'FAKE_BINARY'
 #!/usr/bin/env bash
 if [[ "${MIMOCODE_SERVER_PASSWORD:-}" == synthetic-test-secret ]]; then password_file=true; else password_file=false; fi
 if [[ "${MIMOCODE_SERVER_PASSWORD:-}" == inherited-secret ]]; then password_inherited=true; else password_inherited=false; fi
-printf 'HOME=%s\nSEMINDEX_HOME=%s\nSEMINDEX_DB=%s\nSEMINDEX_MEMORY_DIR=%s\nHELPER=%s\nFLAGS=%s\nARG=%s\nPASSWORD_FILE=%s\nPASSWORD_INHERITED=%s\n' \
+printf 'HOME=%s\nSEMINDEX_HOME=%s\nSEMINDEX_DB=%s\nSEMINDEX_MEMORY_DIR=%s\nHELPER=%s\nFLAGS=%s\nARG=%s\nPASSWORD_FILE=%s\nPASSWORD_INHERITED=%s\nAUTOUPDATE=%s\n' \
   "${MIMOCODE_HOME:-}" "$SEMINDEX_HOME" "$SEMINDEX_DB" "$SEMINDEX_MEMORY_DIR" \
   "$MIMOCODE_SEMINDEX_HELPER" \
   "$MIMOCODE_SEMANTIC_ENABLED/$MIMOCODE_SEMANTIC_MEMORY/$MIMOCODE_SEMANTIC_HISTORY/$MIMOCODE_SEMANTIC_FAILURE/$MIMOCODE_SEMANTIC_REBUILD/$MIMOCODE_SEMANTIC_INJECT" \
-  "${1:-}" "$password_file" "$password_inherited"
+  "${1:-}" "$password_file" "$password_inherited" "${MIMOCODE_DISABLE_AUTOUPDATE:-}"
 FAKE_BINARY
 chmod 755 "$fixture/mimo-embedding"
 ln -s mimo-embedding-experiment "$fixture/launcher-link"
@@ -150,13 +150,15 @@ mkdir -p "$test_home/.local/share/acpbot"
 printf 'synthetic-test-secret\n' >"$test_home/.local/share/acpbot/server-password"
 base_env=(env -u MIMOCODE_HOME -u MIMOCODE_SERVER_PASSWORD HOME="$test_home" XDG_DATA_HOME="$tmp/xdg")
 
-"${base_env[@]}" "$fixture/launcher-link" --probe >"$tmp/default-shared.out"
+"${base_env[@]}" MIMOCODE_DISABLE_AUTOUPDATE=false \
+  "$fixture/launcher-link" --probe >"$tmp/default-shared.out"
 grep -q '^HOME=$' "$tmp/default-shared.out"
 grep -q "$tmp/xdg/semindex" "$tmp/default-shared.out"
 grep -q "$tmp/xdg/mimocode/mimocode.db" "$tmp/default-shared.out"
 grep -q 'FLAGS=true/true/true/true/true/true' "$tmp/default-shared.out"
 grep -q 'ARG=--probe' "$tmp/default-shared.out"
 grep -q 'PASSWORD_FILE=true' "$tmp/default-shared.out"
+grep -q 'AUTOUPDATE=true' "$tmp/default-shared.out"
 ! grep -q 'synthetic-test-secret' "$tmp/default-shared.out"
 "${base_env[@]}" "$fixture/mimo-embedding-experiment" --help >"$tmp/cli-help-long.out"
 grep -q 'ARG=--help' "$tmp/cli-help-long.out"
