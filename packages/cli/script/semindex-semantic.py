@@ -86,6 +86,8 @@ def attest_unlocked(corpus, root):
             shutil.copyfile(source, genroot / name)
         if before != [(p.stat().st_size, p.stat().st_mtime_ns) for p in paths]:
             raise ValueError("legacy files changed during snapshot")
+        for name in names:
+            (genroot / name).chmod(0o444)
         provenance = {name: digest(genroot / name) for name in names}
         out_manifest = {**manifest, "semantic_protocol": 1, "generation": generation,
                         "provenance": provenance, "attested_at": time.time(),
@@ -95,9 +97,11 @@ def attest_unlocked(corpus, root):
                         "query_prefix": "task-search-v1", "chunker": "semindex-chars-1200-150-v1",
                         "file_stats": {name: {"size": (genroot / name).stat().st_size,
                                                "mtime_ns": (genroot / name).stat().st_mtime_ns,
-                                               "inode": (genroot / name).stat().st_ino} for name in names}}
+                                               "ctime_ns": (genroot / name).stat().st_ctime_ns,
+                                               "inode": (genroot / name).stat().st_ino,
+                                               "mode": (genroot / name).stat().st_mode & 0o777} for name in names}}
         (genroot / f"{corpus}.manifest.json").write_text(json.dumps(out_manifest))
-        for name in names + [f"{corpus}.manifest.json"]:
+        for name in [f"{corpus}.manifest.json"]:
             (genroot / name).chmod(0o444)
         genroot.chmod(0o555)
         pointer = root / f"{corpus}.current.{uuid.uuid4().hex}.tmp"
@@ -155,7 +159,7 @@ def search(request, root):
     for path in (meta_path, vector_path):
         expected = manifest.get("file_stats", {}).get(path.name, {})
         actual = path.stat()
-        if (expected.get("size"), expected.get("mtime_ns"), expected.get("inode")) != (actual.st_size, actual.st_mtime_ns, actual.st_ino):
+        if (expected.get("size"), expected.get("mtime_ns"), expected.get("ctime_ns"), expected.get("inode"), expected.get("mode")) != (actual.st_size, actual.st_mtime_ns, actual.st_ctime_ns, actual.st_ino, actual.st_mode & 0o777) or actual.st_mode & 0o222:
             raise ValueError("generation file changed")
     meta = json.loads(meta_path.read_text())
     vectors = np.load(vector_path, allow_pickle=False, mmap_mode="r")

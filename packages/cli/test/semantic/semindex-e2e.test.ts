@@ -29,7 +29,9 @@ v=np.zeros((3,768),dtype=np.float32); v[0,0]=1; v[1,0]=.8; v[1,1]=.6; v[2,1]=1
 np.save(d/'memory.npy',v); (d/'memory.json').write_text(json.dumps(meta))
 stats={}
 for name in ('memory.npy','memory.json'):
+ (d/name).chmod(0o444)
  s=(d/name).stat(); stats[name]={'size':s.st_size,'mtime_ns':s.st_mtime_ns,'inode':s.st_ino}
+ stats[name].update({'ctime_ns':s.st_ctime_ns,'mode':s.st_mode & 0o777})
 m={'semantic_protocol':1,'generation':gen,'provenance':{'memory.npy':'fixture','memory.json':'fixture'},
    'corpus':'memory','model':'test/model','model_digest':'fixture-digest','chunks':3,'dimension':768,
    'dtype':'float32','normalization':'l2','document_prefix':'title-text-v1','query_prefix':'task-search-v1',
@@ -70,6 +72,7 @@ afterAll(async () => {
     if (value == null) delete process.env[key]
     else process.env[key] = value
   }
+  await Bun.$`chmod -R u+w ${root}`
   await rm(root, { recursive: true, force: true })
 })
 
