@@ -3,32 +3,33 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: mimo-embedding-experiment [--shared-data] [--] [MiMo arguments...]
+Usage: mimo-embedding-experiment [--launcher-help] [--shared-data|--isolated-data] [--] [MiMo arguments...]
 
-Runs the experimental binary with semantic features disabled by default and an
-isolated MIMOCODE_HOME. Set MIMOCODE_SEMANTIC_ENABLED=true plus one or more
-MIMOCODE_SEMANTIC_{MEMORY,HISTORY,FAILURE,REBUILD,INJECT}=true flags to opt in.
+Runs the experimental binary with semantic features enabled by default and
+the existing MiMo configuration, data, and indexed sources. Each semantic
+environment variable can explicitly override its default; setting
+MIMOCODE_SEMANTIC_ENABLED=false disables the complete semantic stack.
 
---shared-data opts into the normal XDG config and data roots. It is refused when
-MIMOCODE_HOME is already set, so the choice to use shared data stays explicit.
+--shared-data is a compatibility alias for the default shared-data behavior.
+--isolated-data uses a version-specific MIMOCODE_HOME and index paths under it.
+An explicitly supplied MIMOCODE_HOME is respected in either mode.
 USAGE
 }
 
-shared_data=0
-if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+isolated_data=0
+if [[ "${1:-}" == "--launcher-help" ]]; then
   usage
   exit 0
 fi
 if [[ "${1:-}" == "--shared-data" ]]; then
-  shared_data=1
+  shift
+  if [[ "${1:-}" == "--" ]]; then shift; fi
+elif [[ "${1:-}" == "--isolated-data" ]]; then
+  isolated_data=1
   shift
   if [[ "${1:-}" == "--" ]]; then shift; fi
 fi
-if ((shared_data)) && [[ -n "${MIMOCODE_HOME:-}" ]]; then
-  printf 'mimo-embedding-experiment: --shared-data cannot be combined with MIMOCODE_HOME; unset it explicitly first\n' >&2
-  exit 2
-fi
-if ((shared_data)) && [[ -z "${MIMOCODE_SERVER_PASSWORD:-}" && -r "${HOME:-}/.local/share/acpbot/server-password" ]]; then
+if ((!isolated_data)) && [[ -z "${MIMOCODE_SERVER_PASSWORD:-}" && -r "${HOME:-}/.local/share/acpbot/server-password" ]]; then
   MIMOCODE_SERVER_PASSWORD="$(<"$HOME/.local/share/acpbot/server-password")"
   export MIMOCODE_SERVER_PASSWORD
 fi
@@ -51,7 +52,7 @@ version="$(<"$version_file")"
 [[ -n "$version" ]] || { printf 'mimo-embedding-experiment: build version file is empty\n' >&2; exit 1; }
 [[ "$helper" = /* ]] || helper="$(cd -- "$(dirname -- "$helper")" && pwd -P)/$(basename -- "$helper")"
 
-if ((!shared_data)) && [[ -z "${MIMOCODE_HOME:-}" ]]; then
+if ((isolated_data)) && [[ -z "${MIMOCODE_HOME:-}" ]]; then
   MIMOCODE_HOME="${MIMO_EMBEDDING_HOME:-$HOME/.local/share/mimocode/embedding-experiment/$version}"
 fi
 if [[ -n "${MIMOCODE_HOME:-}" ]]; then
@@ -73,12 +74,12 @@ SEMINDEX_DB="${SEMINDEX_DB:-$data_root/mimocode.db}"
 SEMINDEX_MEMORY_DIR="${SEMINDEX_MEMORY_DIR:-$data_root/memory}"
 
 MIMOCODE_SEMINDEX_HELPER="$helper"
-MIMOCODE_SEMANTIC_ENABLED="${MIMOCODE_SEMANTIC_ENABLED:-false}"
-MIMOCODE_SEMANTIC_MEMORY="${MIMOCODE_SEMANTIC_MEMORY:-false}"
-MIMOCODE_SEMANTIC_HISTORY="${MIMOCODE_SEMANTIC_HISTORY:-false}"
-MIMOCODE_SEMANTIC_FAILURE="${MIMOCODE_SEMANTIC_FAILURE:-false}"
-MIMOCODE_SEMANTIC_REBUILD="${MIMOCODE_SEMANTIC_REBUILD:-false}"
-MIMOCODE_SEMANTIC_INJECT="${MIMOCODE_SEMANTIC_INJECT:-false}"
+MIMOCODE_SEMANTIC_ENABLED="${MIMOCODE_SEMANTIC_ENABLED:-true}"
+MIMOCODE_SEMANTIC_MEMORY="${MIMOCODE_SEMANTIC_MEMORY:-true}"
+MIMOCODE_SEMANTIC_HISTORY="${MIMOCODE_SEMANTIC_HISTORY:-true}"
+MIMOCODE_SEMANTIC_FAILURE="${MIMOCODE_SEMANTIC_FAILURE:-true}"
+MIMOCODE_SEMANTIC_REBUILD="${MIMOCODE_SEMANTIC_REBUILD:-true}"
+MIMOCODE_SEMANTIC_INJECT="${MIMOCODE_SEMANTIC_INJECT:-true}"
 
 export MIMOCODE_SEMINDEX_HELPER MIMOCODE_SEMANTIC_ENABLED MIMOCODE_SEMANTIC_MEMORY
 export MIMOCODE_SEMANTIC_HISTORY MIMOCODE_SEMANTIC_FAILURE MIMOCODE_SEMANTIC_REBUILD

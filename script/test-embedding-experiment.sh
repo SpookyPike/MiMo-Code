@@ -135,12 +135,13 @@ printf 'synthetic-version\n' >"$fixture/mimo-embedding.version"
 : >"$fixture/semindex-semantic.py"
 cat >"$fixture/mimo-embedding" <<'FAKE_BINARY'
 #!/usr/bin/env bash
-if [[ "${MIMOCODE_SERVER_PASSWORD:-}" == synthetic-test-secret ]]; then password_ok=true; else password_ok=false; fi
-printf 'HOME=%s\nSEMINDEX_HOME=%s\nSEMINDEX_DB=%s\nSEMINDEX_MEMORY_DIR=%s\nHELPER=%s\nFLAGS=%s\nARG=%s\nPASSWORD_OK=%s\n' \
+if [[ "${MIMOCODE_SERVER_PASSWORD:-}" == synthetic-test-secret ]]; then password_file=true; else password_file=false; fi
+if [[ "${MIMOCODE_SERVER_PASSWORD:-}" == inherited-secret ]]; then password_inherited=true; else password_inherited=false; fi
+printf 'HOME=%s\nSEMINDEX_HOME=%s\nSEMINDEX_DB=%s\nSEMINDEX_MEMORY_DIR=%s\nHELPER=%s\nFLAGS=%s\nARG=%s\nPASSWORD_FILE=%s\nPASSWORD_INHERITED=%s\n' \
   "${MIMOCODE_HOME:-}" "$SEMINDEX_HOME" "$SEMINDEX_DB" "$SEMINDEX_MEMORY_DIR" \
   "$MIMOCODE_SEMINDEX_HELPER" \
   "$MIMOCODE_SEMANTIC_ENABLED/$MIMOCODE_SEMANTIC_MEMORY/$MIMOCODE_SEMANTIC_HISTORY/$MIMOCODE_SEMANTIC_FAILURE/$MIMOCODE_SEMANTIC_REBUILD/$MIMOCODE_SEMANTIC_INJECT" \
-  "${1:-}" "$password_ok"
+  "${1:-}" "$password_file" "$password_inherited"
 FAKE_BINARY
 chmod 755 "$fixture/mimo-embedding"
 ln -s mimo-embedding-experiment "$fixture/launcher-link"
@@ -149,26 +150,47 @@ mkdir -p "$test_home/.local/share/acpbot"
 printf 'synthetic-test-secret\n' >"$test_home/.local/share/acpbot/server-password"
 base_env=(env -u MIMOCODE_HOME -u MIMOCODE_SERVER_PASSWORD HOME="$test_home" XDG_DATA_HOME="$tmp/xdg")
 
-"${base_env[@]}" "$fixture/launcher-link" --probe >"$tmp/isolated.out"
-grep -q "^HOME=$test_home/.local/share/mimocode/embedding-experiment/synthetic-version$" "$tmp/isolated.out"
-grep -q "$test_home/.local/share/mimocode/embedding-experiment/synthetic-version/data/semindex" "$tmp/isolated.out"
-grep -q 'FLAGS=false/false/false/false/false/false' "$tmp/isolated.out"
-grep -q 'ARG=--probe' "$tmp/isolated.out"
-grep -q 'PASSWORD_OK=false' "$tmp/isolated.out"
+"${base_env[@]}" "$fixture/launcher-link" --probe >"$tmp/default-shared.out"
+grep -q '^HOME=$' "$tmp/default-shared.out"
+grep -q "$tmp/xdg/semindex" "$tmp/default-shared.out"
+grep -q "$tmp/xdg/mimocode/mimocode.db" "$tmp/default-shared.out"
+grep -q 'FLAGS=true/true/true/true/true/true' "$tmp/default-shared.out"
+grep -q 'ARG=--probe' "$tmp/default-shared.out"
+grep -q 'PASSWORD_FILE=true' "$tmp/default-shared.out"
+! grep -q 'synthetic-test-secret' "$tmp/default-shared.out"
+"${base_env[@]}" "$fixture/mimo-embedding-experiment" --help >"$tmp/cli-help-long.out"
+grep -q 'ARG=--help' "$tmp/cli-help-long.out"
+"${base_env[@]}" "$fixture/mimo-embedding-experiment" -h >"$tmp/cli-help-short.out"
+grep -q 'ARG=-h' "$tmp/cli-help-short.out"
+"${base_env[@]}" "$fixture/mimo-embedding-experiment" --launcher-help >"$tmp/launcher-help.out"
+grep -q '^Usage: mimo-embedding-experiment' "$tmp/launcher-help.out"
 
 "${base_env[@]}" "$fixture/mimo-embedding-experiment" --shared-data --probe >"$tmp/shared.out"
 grep -q "$tmp/xdg/semindex" "$tmp/shared.out"
 grep -q "$tmp/xdg/mimocode/mimocode.db" "$tmp/shared.out"
-grep -q 'PASSWORD_OK=true' "$tmp/shared.out"
+grep -q 'PASSWORD_FILE=true' "$tmp/shared.out"
 ! grep -q 'synthetic-test-secret' "$tmp/shared.out"
+"${base_env[@]}" "$fixture/mimo-embedding-experiment" --isolated-data --probe >"$tmp/isolated.out"
+grep -q "^HOME=$test_home/.local/share/mimocode/embedding-experiment/synthetic-version$" "$tmp/isolated.out"
+grep -q "$test_home/.local/share/mimocode/embedding-experiment/synthetic-version/data/semindex" "$tmp/isolated.out"
+grep -q 'FLAGS=true/true/true/true/true/true' "$tmp/isolated.out"
+grep -q 'PASSWORD_FILE=false' "$tmp/isolated.out"
+"${base_env[@]}" MIMOCODE_SERVER_PASSWORD=inherited-secret \
+  "$fixture/mimo-embedding-experiment" --isolated-data --probe >"$tmp/isolated-inherited.out"
+grep -q 'PASSWORD_INHERITED=true' "$tmp/isolated-inherited.out"
+grep -q 'PASSWORD_FILE=false' "$tmp/isolated-inherited.out"
+"${base_env[@]}" MIMOCODE_SEMANTIC_ENABLED=false MIMOCODE_SEMANTIC_MEMORY=false \
+  "$fixture/mimo-embedding-experiment" --probe >"$tmp/kill-switch.out"
+grep -q 'FLAGS=false/false/true/true/true/true' "$tmp/kill-switch.out"
+"${base_env[@]}" MIMOCODE_HOME="$tmp/explicit" MIMOCODE_SEMANTIC_HISTORY=false \
+  "$fixture/mimo-embedding-experiment" --shared-data --probe >"$tmp/explicit-home.out"
+grep -q "^HOME=$tmp/explicit$" "$tmp/explicit-home.out"
+grep -q "$tmp/explicit/data/semindex" "$tmp/explicit-home.out"
+grep -q 'FLAGS=true/true/false/true/true/true' "$tmp/explicit-home.out"
 "${base_env[@]}" MIMOCODE_SERVER_PASSWORD=inherited-secret \
   "$fixture/mimo-embedding-experiment" --shared-data --probe >"$tmp/inherited.out"
-grep -q 'PASSWORD_OK=false' "$tmp/inherited.out"
-if "${base_env[@]}" MIMOCODE_HOME="$tmp/explicit" \
-  "$fixture/mimo-embedding-experiment" --shared-data >"$tmp/refused.out" 2>&1; then
-  printf 'shared-data unexpectedly accepted explicit MIMOCODE_HOME\n' >&2
-  exit 1
-fi
+grep -q 'PASSWORD_INHERITED=true' "$tmp/inherited.out"
+! grep -q 'inherited-secret' "$tmp/inherited.out"
 
 bash -n "$build_script" "$launcher"
 printf 'Embedding experiment build and launcher checks passed.\n'
