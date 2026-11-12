@@ -1,0 +1,6 @@
+{
+  "status": "not_run",
+  "model": "bailian-token-plan-openai/deepseek-v4.1-flash-1017",
+  "runs": [],
+  "reason": "Benchmark runner and independent acceptance checks require further validation before paid execution."
+}
