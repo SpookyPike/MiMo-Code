@@ -42,6 +42,7 @@ export const MemoryTool = Tool.define(
               })
             : (yield* memory.search(searchInput)).map((row, index) => ({ ...row, retrieval: "lexical" as const, rank: index + 1 }))
           const hasSemantic = results.some((row) => row.retrieval === "semantic" || row.retrieval === "both")
+          const semanticHits = results.filter((row) => row.retrieval === "semantic" || row.retrieval === "both").length
           if (results.length === 0) {
             return {
               title: `Memory search: 0 results`,
@@ -82,7 +83,10 @@ export const MemoryTool = Tool.define(
           return {
             title: `Memory search: ${results.length} result${results.length === 1 ? "" : "s"}`,
             output: lines.join("\n"),
-            metadata: { count: results.length },
+            metadata: {
+              count: results.length,
+              ...(semanticHits > 0 ? { vectorSemanticHits: semanticHits } : {}),
+            },
           }
         }),
     }

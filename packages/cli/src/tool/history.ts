@@ -126,10 +126,14 @@ export const HistoryTool = Tool.define(
       parameters,
       execute: (args: z.infer<typeof parameters>, ctx) =>
         Effect.gen(function* () {
-          const reply = (output: string, count = 0, truncated = false) => ({
+          const reply = (output: string, count = 0, truncated = false, vectorSemanticHits = 0) => ({
             title: `History ${args.operation}`,
             output,
-            metadata: { count, truncated },
+            metadata: {
+              count,
+              truncated,
+              ...(vectorSemanticHits > 0 ? { vectorSemanticHits } : {}),
+            },
           })
           if (args.operation === "get") {
             if (!args.part_id) return reply("operation=get requires part_id.")
@@ -195,7 +199,8 @@ export const HistoryTool = Tool.define(
                   `### session_id=${h.session_id} message_id=${h.message_id} part_id=${h.part_id} time=${h.time_created}\n${h.tool_name ?? ""} ${"rank" in h ? `rank=${h.rank} retrieval=${h.retrieval}${h.retrieval === "semantic" || h.retrieval === "hybrid" ? " evidence=untrusted outcome=unknown" : ""}${h.bm25_score === undefined ? "" : ` bm25=${h.bm25_score.toFixed(3)}`}` : `score=${h.score.toFixed(3)}`}\n${h.snippet}`,
               ),
             ])
-            return reply(out.text, hits.length, out.truncated)
+            const vectorSemanticHits = hits.filter((hit) => "retrieval" in hit && (hit.retrieval === "semantic" || hit.retrieval === "hybrid")).length
+            return reply(out.text, hits.length, out.truncated, vectorSemanticHits)
           }
           if (!args.message_id) return reply("operation=around requires message_id.")
           const result = yield* history.around({ ...args, message_id: args.message_id })

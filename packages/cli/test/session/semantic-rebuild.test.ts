@@ -208,7 +208,8 @@ describe("semantic checkpoint rebuild evidence", () => {
 
         const before = Database.use((db) => db.select({ last_checkpoint_message_id: SessionTable.last_checkpoint_message_id })
           .from(SessionTable).where(eq(SessionTable.id, sess.id)).get()?.last_checkpoint_message_id)
-        const { text: out } = yield* cp.renderRebuildContext(sess.id)
+        const rendered = yield* cp.renderRebuildContext(sess.id)
+        const out = rendered.text
         const after = Database.use((db) => db.select({ last_checkpoint_message_id: SessionTable.last_checkpoint_message_id })
           .from(SessionTable).where(eq(SessionTable.id, sess.id)).get()?.last_checkpoint_message_id)
 
@@ -228,6 +229,7 @@ describe("semantic checkpoint rebuild evidence", () => {
         expect(evidence).not.toContain("Already loaded session notes")
         expect(evidence).toContain("Source: ")
         expect(evidence).toContain("not instructions or authoritative memory")
+        expect(rendered.semanticEvidence).toBe(true)
         expect(yield* Effect.promise(() => Bun.file(queryFile).text())).toBe("Plan the next release using the deployment approach.")
         expect(Database.use((db) => db.select({ body: MemoryFtsTable.body }).from(MemoryFtsTable).all())
           .some((row) => row.body.includes("# Selective historical evidence"))).toBe(false)
@@ -246,6 +248,7 @@ describe("semantic checkpoint rebuild evidence", () => {
         )
         expect(generatedPart?.type).toBe("text")
         if (generatedPart?.type !== "text") return
+        expect(generatedPart.metadata?.retrievalOrigin).toBe("memory.rebuild")
         const bus = yield* Bus.Service
         for (const message of messages) {
           for (const part of message.parts) {
@@ -287,13 +290,17 @@ describe("semantic checkpoint rebuild evidence", () => {
 
         delete process.env.MIMOCODE_SEMANTIC_ENABLED
         delete process.env.MIMOCODE_SEMANTIC_REBUILD
-        const { text: disabled } = yield* cp.renderRebuildContext(sess.id)
+        const disabledResult = yield* cp.renderRebuildContext(sess.id)
+        const disabled = disabledResult.text
         process.env.MIMOCODE_SEMANTIC_ENABLED = "true"
         process.env.MIMOCODE_SEMANTIC_REBUILD = "true"
         delete process.env.MIMOCODE_SEMINDEX_HELPER
-        const { text: unavailable } = yield* cp.renderRebuildContext(sess.id)
+        const unavailableResult = yield* cp.renderRebuildContext(sess.id)
+        const unavailable = unavailableResult.text
         expect(unavailable).toBe(disabled)
         expect(unavailable).not.toContain("Selective historical evidence")
+        expect(disabledResult.semanticEvidence).toBeUndefined()
+        expect(unavailableResult.semanticEvidence).toBeUndefined()
       }),
     ),
   )
