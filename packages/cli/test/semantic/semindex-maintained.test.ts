@@ -243,6 +243,86 @@ assert (published/'memory.npy').is_file() and (published/'memory.json').is_file(
   expect(exitCode).toBe(0)
 })
 
+test("first generation syncs every new parent directory before publishing its pointer", async () => {
+  const maintainedRoot = join(root, "durable-maintained")
+  await mkdir(maintainedRoot, { recursive: true })
+  const maintained = String.raw`
+import importlib.util,os,sys
+from pathlib import Path
+import numpy as np
+source,root=sys.argv[1],Path(sys.argv[2])
+spec=importlib.util.spec_from_file_location('maintained',source); module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+events=[]; original_fsync=module.fsync_path; original_replace=module.os.replace
+def record_fsync(path,directory=False):
+    original_fsync(path,directory)
+    if directory: events.append(('fsync',str(Path(path))))
+def record_replace(source,destination):
+    events.append(('replace',str(destination)))
+    original_replace(source,destination)
+module.fsync_path=record_fsync; module.os.replace=record_replace
+vectors=np.zeros((1,768),dtype=np.float32); vectors[0,0]=1
+module.save('memory',vectors,[{'source':'/tmp/example','sig':'synthetic','text':'synthetic'}],{'model_digest':'fixture-digest','resident_model_digest':'fixture-digest'})
+pointer=str(root/'memory.current'); published=next(i for i,event in enumerate(events) if event==('replace',pointer))
+for directory in (root/'generations',root/'generations'/'memory',root):
+    assert any(event==('fsync',str(directory)) for event in events[:published]), (directory,events)
+`
+  const maintainedChild = Bun.spawn(["python3", "-c", maintained, script, maintainedRoot], {
+    env: { ...globalThis.process.env, SEMINDEX_HOME: maintainedRoot },
+    stdout: "pipe",
+    stderr: "pipe",
+  })
+  const [maintainedOut, maintainedErr, maintainedCode] = await Promise.all([
+    new Response(maintainedChild.stdout).text(),
+    new Response(maintainedChild.stderr).text(),
+    maintainedChild.exited,
+  ])
+  if (maintainedCode !== 0) throw new Error(`${maintainedOut}\n${maintainedErr}`)
+
+  const attestRoot = join(root, "durable-attestation")
+  const setup = String.raw`
+import hashlib,json,sys
+import numpy as np
+from pathlib import Path
+r=Path(sys.argv[1]); r.mkdir(parents=True)
+text='synthetic attestation text'; title='Synthetic'; framed=f'title: {title} | text: {text}'
+v=np.zeros((1,768),dtype=np.float32); v[0,sum(map(ord,framed))%768]=1
+np.save(r/'memory.npy',v)
+(r/'memory.json').write_text(json.dumps([{'source':'/tmp/example','text':text,'sig':hashlib.sha1(text.encode()).hexdigest()[:12],'title':title}]))
+(r/'memory.manifest.json').write_text(json.dumps({'corpus':'memory','model':'test/model','chunks':1,'files':{}}))
+`
+  const setupChild = Bun.spawnSync({ cmd: ["python3", "-c", setup, attestRoot], stdout: "pipe", stderr: "pipe" })
+  expect(setupChild.exitCode).toBe(0)
+  const attest = String.raw`
+import importlib.util,os,sys
+from pathlib import Path
+source,root=sys.argv[1],Path(sys.argv[2])
+spec=importlib.util.spec_from_file_location('attester',source); module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+events=[]; original_fsync=module.fsync_path; original_replace=module.os.replace
+def record_fsync(path,directory=False):
+    original_fsync(path,directory)
+    if directory: events.append(('fsync',str(Path(path))))
+def record_replace(source,destination):
+    events.append(('replace',str(destination)))
+    original_replace(source,destination)
+module.fsync_path=record_fsync; module.os.replace=record_replace
+module.attest_unlocked('memory',root)
+pointer=str(root/'memory.current'); published=next(i for i,event in enumerate(events) if event==('replace',pointer))
+for directory in (root/'generations',root/'generations'/'memory',root):
+    assert any(event==('fsync',str(directory)) for event in events[:published]), (directory,events)
+`
+  const attestChild = Bun.spawn(["python3", "-c", attest, queryHelper, attestRoot], {
+    env: { ...globalThis.process.env, SEMINDEX_OLLAMA: `http://127.0.0.1:${server.port}`, SEMINDEX_MODEL: "test/model" },
+    stdout: "pipe",
+    stderr: "pipe",
+  })
+  const [attestOut, attestErr, attestCode] = await Promise.all([
+    new Response(attestChild.stdout).text(),
+    new Response(attestChild.stderr).text(),
+    attestChild.exited,
+  ])
+  if (attestCode !== 0) throw new Error(`${attestOut}\n${attestErr}`)
+})
+
 test("trajectory refresh reconciles old edits, short sources, and deletion", async () => {
   const dbPath = join(root, "trajectory.db")
   const body = "Original older trajectory evidence. " + "This synthetic historical message contains enough text for one semantic chunk. ".repeat(4)

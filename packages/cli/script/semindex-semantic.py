@@ -100,8 +100,14 @@ def attest_unlocked(corpus, root):
     if before != [(p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ctime_ns, p.stat().st_ino) for p in paths]:
         raise ValueError("legacy files changed during attestation")
     generation = uuid.uuid4().hex
-    genroot = root / "generations" / corpus / generation
-    genroot.mkdir(parents=True)
+    generations_root = root / "generations"
+    corpus_root = generations_root / corpus
+    genroot = corpus_root / generation
+    generations_root.mkdir(exist_ok=True)
+    fsync_path(root, directory=True)
+    corpus_root.mkdir(exist_ok=True)
+    fsync_path(generations_root, directory=True)
+    genroot.mkdir()
     published = False
     try:
         names = [f"{corpus}.npy", f"{corpus}.json"]
@@ -130,7 +136,9 @@ def attest_unlocked(corpus, root):
         genroot.chmod(0o555)
         fsync_path(genroot / f"{corpus}.manifest.json")
         fsync_path(genroot, directory=True)
-        fsync_path(genroot.parent, directory=True)
+        fsync_path(corpus_root, directory=True)
+        fsync_path(generations_root, directory=True)
+        fsync_path(root, directory=True)
         pointer = root / f"{corpus}.current.{uuid.uuid4().hex}.tmp"
         with pointer.open("w") as stream:
             stream.write(generation)

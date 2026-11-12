@@ -378,8 +378,12 @@ def save(corpus: str, vectors: np.ndarray, meta: list[dict], extra: dict) -> Non
     if len(vectors) and not np.allclose(np.linalg.norm(vectors, axis=1), 1.0, atol=0.015):
         raise ValueError("vectors are not normalized")
     generation = uuid.uuid4().hex
+    generations_root = ROOT / "generations"
     generation_root = ROOT / "generations" / corpus
-    generation_root.mkdir(parents=True, exist_ok=True)
+    generations_root.mkdir(exist_ok=True)
+    fsync_path(ROOT, directory=True)
+    generation_root.mkdir(exist_ok=True)
+    fsync_path(generations_root, directory=True)
     # The generation name is unique and invisible until the atomic current pointer swap.
     stage = generation_root / generation
     stage.mkdir()
@@ -421,6 +425,8 @@ def save(corpus: str, vectors: np.ndarray, meta: list[dict], extra: dict) -> Non
     fsync_path(manifest_path)
     fsync_path(stage, directory=True)
     fsync_path(generation_root, directory=True)
+    fsync_path(generations_root, directory=True)
+    fsync_path(ROOT, directory=True)
     pointer_tmp = ROOT / f"{corpus}.current.{uuid.uuid4().hex}.tmp"
     with pointer_tmp.open("w") as pointer_file:
         pointer_file.write(generation)
