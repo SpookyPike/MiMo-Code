@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
-import { mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, unlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -81,6 +81,14 @@ async function metadata(id: string, corpus = "memory") {
   }>
 }
 
+async function expectPrivateGeneration(id: string, corpus = "memory", indexRoot = home) {
+  const directory = join(indexRoot, "generations", corpus, id)
+  expect((await stat(directory)).mode & 0o777).toBe(0o500)
+  for (const name of [`${corpus}.npy`, `${corpus}.json`, `${corpus}.manifest.json`]) {
+    expect((await stat(join(directory, name))).mode & 0o777).toBe(0o400)
+  }
+}
+
 async function semanticLookup(source: string) {
   const child = Bun.spawn(["python3", queryHelper], {
     env: {
@@ -108,6 +116,7 @@ test("maintained writer publishes incremental, empty, and deleted-source generat
   await writeFile(source, original)
   await invoke("build")
   const built = await generation()
+  await expectPrivateGeneration(built)
   expect(await metadata(built)).toHaveLength(1)
   expect((await semanticLookup(source))[0]?.source).toBe(source)
 
@@ -121,6 +130,7 @@ test("maintained writer publishes incremental, empty, and deleted-source generat
   await writeFile(source, "# Revised\n\n" + "Revised note content is distinct and long enough to form a replacement indexed chunk. ".repeat(4))
   await invoke("update")
   const revised = await generation()
+  await expectPrivateGeneration(revised)
   expect(revised).not.toBe(built)
   expect((await metadata(revised))[0]?.text).toContain("Revised")
 
@@ -306,6 +316,11 @@ def record_replace(source,destination):
     original_replace(source,destination)
 module.fsync_path=record_fsync; module.os.replace=record_replace
 module.attest_unlocked('memory',root)
+import stat
+generation=(root/'memory.current').read_text().strip()
+published=root/'generations'/'memory'/generation
+assert stat.S_IMODE(published.stat().st_mode)==0o500
+for name in ('memory.npy','memory.json','memory.manifest.json'): assert stat.S_IMODE((published/name).stat().st_mode)==0o400
 pointer=str(root/'memory.current'); published=next(i for i,event in enumerate(events) if event==('replace',pointer))
 for directory in (root/'generations',root/'generations'/'memory',root):
     assert any(event==('fsync',str(directory)) for event in events[:published]), (directory,events)
@@ -331,6 +346,7 @@ test("trajectory refresh reconciles old edits, short sources, and deletion", asy
   expect(created.exitCode).toBe(0)
   await invoke("build", "traj", home, dbPath)
   let current = await generation("traj")
+  await expectPrivateGeneration(current, "traj")
   expect(await metadata(current, "traj")).toHaveLength(1)
 
   const edited = "Edited older trajectory evidence. " + "The historical message changed while its timestamp remained old, so reconciliation must find it. ".repeat(4)

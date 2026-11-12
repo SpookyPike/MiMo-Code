@@ -24,6 +24,8 @@ type FailureCandidate = { tool: string; error: string; signature: string; query:
 function sanitizeError(value: string): string {
   return value
     .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\b(authorization)\b\s*[:=]\s*(?:bearer|basic)\s+["']?[^,;\s"']+/gi, "$1=<REDACTED>")
+    .replace(/\b(bearer|basic)\s+["']?[A-Za-z0-9._~+/-]+=*["']?/gi, "$1 <REDACTED>")
     .replace(/\b(api[_-]?key|token|password|secret|authorization)\b\s*[:=]\s*["']?[^,;\s"']+/gi, "$1=<REDACTED>")
     .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "<EMAIL>")
     .replace(/(?<![A-Za-z0-9])(?:[A-Za-z]:[\\/]|\/)[^\s"'<>]+/g, "<PATH>")

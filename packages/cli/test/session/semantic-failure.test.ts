@@ -267,6 +267,24 @@ describe("semantic failure retrieval", () => {
       ]))).toBeUndefined()
     })
 
+    test("redacts authorization schemes and multiline token values before query construction", () => {
+      const cases = [
+        { error: "Error: Authorization: Bearer header-secret artifact request timed out", secret: "header-secret" },
+        { error: "Error: bearer standalone-secret artifact request timed out", secret: "standalone-secret" },
+        { error: "Error: API token:\n  multiline-secret artifact request timed out", secret: "multiline-secret" },
+      ]
+      for (const item of cases) {
+        const result = findRepeatedFailure(messages([
+          tool({ error: item.error }),
+          tool({ error: item.error }),
+        ]))
+        expect(result).toBeDefined()
+        expect(result?.query).not.toContain(item.secret)
+        expect(result?.query).toContain("<REDACTED>")
+        expect(result?.query).toContain("artifact request timed out")
+      }
+    })
+
     test("counts only matching errors in the current real user turn", () => {
       const oldTurn = messages([
         tool({ error: "Error: repeated deployment failure" }),
@@ -389,6 +407,38 @@ describe("semantic failure retrieval", () => {
         expect(result?.text).toContain("Error: request timed out after repeated retries")
         expect(result?.text).not.toContain(`session_id=${currentSession}`)
         expect(result?.semanticEvidence).toBe(false)
+      }),
+    ),
+  )
+
+  it.live("redacts authorization credentials from live historical failure evidence", () =>
+    provideTmpdirInstance((dir) =>
+      Effect.gen(function* () {
+        enableFailure()
+        const history = yield* History.Service
+        const projectID = Instance.project.id
+        const currentSession = SessionID.descending()
+        const prior = { projectID, sessionID: SessionID.descending(), messageID: MessageID.ascending(), partID: PartID.ascending() }
+        yield* registerCleanup({ projectIDs: [projectID], sessionIDs: [prior.sessionID], messageIDs: [prior.messageID], partIDs: [prior.partID] })
+        const error = "Error: Authorization: Bearer history-secret artifact request timed out"
+        seedToolError({ ...prior, projectDirectory: dir, error })
+        const helperPath = path.join(dir, "empty-semantic-helper.py")
+        yield* Effect.promise(() => Bun.write(helperPath, "import json,sys\nrequest=json.load(sys.stdin)\nprint(json.dumps([]))\n"))
+        process.env.MIMOCODE_SEMINDEX_HELPER = helperPath
+        const currentError = "Error: Authorization: Bearer current-secret artifact request timed out"
+        const repeated = findRepeatedFailure(messages([tool({ error: currentError }), tool({ error: currentError })], currentSession))
+        expect(repeated).toBeDefined()
+        expect(repeated?.query).not.toContain("current-secret")
+        const result = yield* retrieveFailure({
+          history,
+          messages: messages([tool({ error: currentError }), tool({ error: currentError })], currentSession),
+          sessionID: currentSession,
+        })
+        expect(result).toBeDefined()
+        expect(result?.text).toContain("Prior failed attempt (verified failure, tool=bash)")
+        expect(result?.text).toContain("Authorization=<REDACTED>")
+        expect(result?.text).not.toContain("history-secret")
+        expect(result?.text).not.toContain("current-secret")
       }),
     ),
   )

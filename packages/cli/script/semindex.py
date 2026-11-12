@@ -386,13 +386,14 @@ def save(corpus: str, vectors: np.ndarray, meta: list[dict], extra: dict) -> Non
     fsync_path(generations_root, directory=True)
     # The generation name is unique and invisible until the atomic current pointer swap.
     stage = generation_root / generation
-    stage.mkdir()
+    # Keep unpublished files private too: staging may contain historical text.
+    stage.mkdir(mode=0o700)
     vector_path, meta_path = stage / f"{corpus}.npy", stage / f"{corpus}.json"
     manifest_path = stage / f"{corpus}.manifest.json"
     np.save(vector_path, vectors)
     meta_path.write_text(json.dumps(meta, ensure_ascii=False))
-    vector_path.chmod(0o444)
-    meta_path.chmod(0o444)
+    vector_path.chmod(0o400)
+    meta_path.chmod(0o400)
     fsync_path(vector_path)
     fsync_path(meta_path)
     model_digest = extra.get("model_digest") or resident_model_digest()
@@ -420,8 +421,8 @@ def save(corpus: str, vectors: np.ndarray, meta: list[dict], extra: dict) -> Non
                                           "mode": path.stat().st_mode & 0o777} for path in (vector_path, meta_path)}
     manifest_path.write_text(json.dumps(manifest, indent=1))
     for name in [manifest_path.name]:
-        (stage / name).chmod(0o444)
-    stage.chmod(0o555)
+        (stage / name).chmod(0o400)
+    stage.chmod(0o500)
     fsync_path(manifest_path)
     fsync_path(stage, directory=True)
     fsync_path(generation_root, directory=True)

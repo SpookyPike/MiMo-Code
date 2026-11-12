@@ -107,7 +107,8 @@ def attest_unlocked(corpus, root):
     fsync_path(root, directory=True)
     corpus_root.mkdir(exist_ok=True)
     fsync_path(generations_root, directory=True)
-    genroot.mkdir()
+    # Historical snippets in the staging generation stay private before publish.
+    genroot.mkdir(mode=0o700)
     published = False
     try:
         names = [f"{corpus}.npy", f"{corpus}.json"]
@@ -116,7 +117,7 @@ def attest_unlocked(corpus, root):
         if before != [(p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ctime_ns, p.stat().st_ino) for p in paths]:
             raise ValueError("legacy files changed during snapshot")
         for name in names:
-            (genroot / name).chmod(0o444)
+            (genroot / name).chmod(0o400)
             fsync_path(genroot / name)
         provenance = {name: digest(genroot / name) for name in names}
         out_manifest = {**manifest, "semantic_protocol": 1, "generation": generation,
@@ -132,8 +133,8 @@ def attest_unlocked(corpus, root):
                                                "mode": (genroot / name).stat().st_mode & 0o777} for name in names}}
         (genroot / f"{corpus}.manifest.json").write_text(json.dumps(out_manifest))
         for name in [f"{corpus}.manifest.json"]:
-            (genroot / name).chmod(0o444)
-        genroot.chmod(0o555)
+            (genroot / name).chmod(0o400)
+        genroot.chmod(0o500)
         fsync_path(genroot / f"{corpus}.manifest.json")
         fsync_path(genroot, directory=True)
         fsync_path(corpus_root, directory=True)
@@ -150,9 +151,9 @@ def attest_unlocked(corpus, root):
     except Exception:
         if not published:
             try:
-                genroot.chmod(0o755)
+                genroot.chmod(0o700)
                 for child in genroot.iterdir():
-                    child.chmod(0o644)
+                    child.chmod(0o600)
             except OSError:
                 pass
             shutil.rmtree(genroot, ignore_errors=True)
