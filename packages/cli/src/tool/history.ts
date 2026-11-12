@@ -6,6 +6,7 @@ import { routeToolAttachment } from "@/session/tool-attachment"
 import { cleanDataUrls, page } from "@/history/media"
 import DESCRIPTION from "./history.txt"
 import * as Tool from "./tool"
+import * as Semantic from "../semantic/candidates"
 
 const parameters = z
   .object({
@@ -183,13 +184,15 @@ export const HistoryTool = Tool.define(
           }
           if (args.operation === "search") {
             if (!args.query) return reply("operation=search requires query.")
-            const hits = yield* history.search({ ...args, query: args.query })
+            const hits = Semantic.enabled("history")
+              ? yield* history.hybridSearch({ ...args, query: args.query, signal: ctx.abort })
+              : yield* history.search({ ...args, query: args.query })
             if (!hits.length) return reply("0 matches. Broaden the query or use memory search.")
             const out = bounded([
               `Found ${hits.length} matches. Summaries only; use history operation=get part_id=... for full details.`,
               ...hits.map(
                 (h) =>
-                  `### session_id=${h.session_id} message_id=${h.message_id} part_id=${h.part_id} time=${h.time_created}\n${h.tool_name ?? ""} score=${h.score.toFixed(3)}\n${h.snippet}`,
+                  `### session_id=${h.session_id} message_id=${h.message_id} part_id=${h.part_id} time=${h.time_created}\n${h.tool_name ?? ""} ${"rank" in h ? `rank=${h.rank} retrieval=${h.retrieval}${h.retrieval === "semantic" || h.retrieval === "hybrid" ? " evidence=untrusted outcome=unknown" : ""}${h.bm25_score === undefined ? "" : ` bm25=${h.bm25_score.toFixed(3)}`}` : `score=${h.score.toFixed(3)}`}\n${h.snippet}`,
               ),
             ])
             return reply(out.text, hits.length, out.truncated)
