@@ -42,7 +42,7 @@ For the offline model catalog, the default is the generated `models-snapshot.js`
   --models-catalog /tmp/models-catalog.json
 ```
 
-The artifact directory must not already exist. It contains `mimo-embedding`, the `mimo-embedding-experiment` launcher, `semindex-semantic.py`, the maintained `semindex.py`, and build metadata. The binary is built with a unique `0.0.0-embedding-experiment...` version and the non-`local` `embedding-experiment` channel. Its extracted bundled skills therefore use a version-specific directory rather than the installed `local` skills directory, including when shared data is explicitly selected.
+The artifact directory must not already exist. It contains `mimo-embedding`, the `mimo-embedding-experiment` launcher, `semindex-semantic.py`, the maintained `semindex.py`, and build metadata. The binary is built with a unique `0.0.0-embedding-experiment...` version and the non-`local` `embedding-experiment` channel. Its extracted bundled skills therefore use a version-specific directory rather than the installed `local` skills directory.
 
 Run the non-building safety and launcher checks with:
 
@@ -54,42 +54,35 @@ The script uses a synthetic catalog, fake dependency directories, and a temporar
 
 ## Launch defaults and data isolation
 
-Run the launcher from the artifact directory:
+The user-facing command is `mimo-exp`, installed as `/home/spooky/.local/bin/mimo-exp` and currently linked to `/home/spooky/.local/share/mimo-embedding-experimental/build-8919c9af/mimo-embedding-experiment`. Its source is `8919c9aff1cc5765e02a00c5724b716af249052c`. The artifact contains the `mimo-embedding-experiment` launcher. Use the launcher's own help option to inspect wrapper behavior, while ordinary CLI help is passed through:
 
 ```bash
-/tmp/mimo-embedding-example/mimo-embedding-experiment
+mimo-exp --launcher-help
+mimo-exp --help
 ```
 
-All semantic gates default to `false`, including the master gate. The launcher sets `MIMOCODE_SEMINDEX_HELPER` to the adjacent helper and, by default, uses a version-specific `MIMOCODE_HOME` under:
+The default launch uses the existing MiMo configuration and shared XDG data roots. It sets the master semantic gate and all five feature gates to `true` unless an explicit environment override is supplied. The launcher points `MIMOCODE_SEMINDEX_HELPER` at the adjacent helper. `--shared-data` is a compatibility alias for the default behavior.
 
-```text
-~/.local/share/mimocode/embedding-experiment/<build-version>
-```
+The launcher does not run automatic binary updates. The Memory and History tool descriptions and query schemas reflect the active semantic flags: when enabled they describe BM25 plus local semantic retrieval and its lexical fallback; when disabled, their original descriptions and schemas remain in use.
 
-In this isolated mode, the CLI's config, DB and memory files live under that `MIMOCODE_HOME`. The wrapper points the maintainer at the corresponding `data/mimocode.db`, `data/memory`, and `data/semindex` paths. They start empty; the binary will not see the installed CLI's history, memory, config, or semantic indexes. A semantic search therefore stays unavailable until matching data and a verified index are prepared in those paths.
+Shared mode reads the normal config, DB, memory tree, and semindex roots. Normal CLI startup and writes also use those locations. If `MIMOCODE_SERVER_PASSWORD` is unset and `$HOME/.local/share/acpbot/server-password` is readable, the launcher exports its value for the existing local API integration; it does not print the value and preserves an inherited password. The CLI still runs in the caller's current project, and project-local configuration or explicit environment values can affect the run.
 
-The CLI still runs in the caller's current project. Project-local configuration and explicitly supplied environment values can affect that run. Setting `MIMOCODE_CONFIG_DIR` or `MIMOCODE_HOME` yourself overrides the corresponding defaults. The wrapper rejects relative `MIMOCODE_HOME` paths.
+Use `--isolated-data` to opt into a version-specific `MIMOCODE_HOME` under `~/.local/share/mimocode/embedding-experiment/<build-version>`. By default its DB, memory, and semindex roots start empty under that home. An explicitly supplied absolute `MIMOCODE_HOME` is respected and uses that home's existing data; relative paths are rejected. `MIMOCODE_CONFIG_DIR` and the other explicit configuration environment overrides remain effective. Isolated mode does not read the shared password file.
 
-For a manual evaluation against the existing installed DB, memory tree, and semindex data, opt in to shared XDG data explicitly:
+Each of the six gates can be explicitly overridden. Setting `MIMOCODE_SEMANTIC_ENABLED=false` is the kill switch for the complete semantic stack, regardless of individual feature values. Feature gates are `MIMOCODE_SEMANTIC_MEMORY`, `_HISTORY`, `_FAILURE`, `_REBUILD`, and `_INJECT`.
+
+## Index snapshots and manual updates
+
+Attested, versioned snapshots for the existing memory and trajectory corpora have been prepared from the legacy indexes without reindexing them. Attestation checked three sample documents per corpus; minimum cosine was 1.0 for memory and 0.99999988 for trajectory. This sample check is not a claim about relevance or a proof of every vector's full provenance. The original `.npy`/JSON files remain untouched. Search never builds or updates an index. Attestation and index maintenance remain explicit operator actions.
+
+Legacy `.npy`/JSON indexes are unverified and are never upgraded automatically. If preparing a different data root, an operator may snapshot and attest a corpus by explicitly running the helper with the intended paths. Derive the installed artifact directory from the command so the matching helper is used:
 
 ```bash
-env -u MIMOCODE_HOME \
-  /tmp/mimo-embedding-example/mimo-embedding-experiment --shared-data
-```
-
-`--shared-data` is refused if `MIMOCODE_HOME` is already set. In shared mode, the CLI uses the ordinary XDG config/data roots; semindex reads the default `~/.local/share/semindex` generation, and the maintainer reads `~/.local/share/mimocode/mimocode.db` plus `~/.local/share/mimocode/memory`. Existing config and data are then visible to the experimental binary. Normal CLI startup and writes also use those shared locations, so use this mode only when you intend to evaluate against that existing state. You can instead provide explicit `SEMINDEX_HOME`, `SEMINDEX_DB`, and `SEMINDEX_MEMORY_DIR` values when the index and authoritative sources live elsewhere.
-
-In shared mode only, if `MIMOCODE_SERVER_PASSWORD` is unset and `$HOME/.local/share/acpbot/server-password` is readable, the launcher exports that file's value to preserve the existing local API integration. It never prints the value and preserves an already inherited password. Isolated mode does not read this shared credential file.
-
-## Explicit index preparation
-
-Legacy `.npy`/JSON indexes are unverified and are never upgraded automatically. To snapshot and attest an existing legacy corpus, explicitly run the helper with the data paths you intend to use:
-
-```bash
+artifact_dir="$(dirname "$(readlink -f "$(command -v mimo-exp)")")"
 SEMINDEX_HOME="$HOME/.local/share/semindex" \
 SEMINDEX_MODEL=embeddinggemma2 \
 SEMINDEX_OLLAMA=http://localhost:11434 \
-python3 /tmp/mimo-embedding-example/semindex-semantic.py --attest memory
+python3 "$artifact_dir/semindex-semantic.py" --attest memory
 ```
 
 For trajectory history, use `--attest traj`. Attestation preserves the legacy files and publishes a versioned snapshot. It checks vector shape, dtype, finiteness and normalization, verifies the resident Ollama model digest, and compares up to three document embeddings with that model. This sample is only a compatibility check for those sampled rows; it does **not** prove every legacy vector was produced by that model. Attestation is an explicit operator action, never a search side effect.
@@ -97,21 +90,22 @@ For trajectory history, use `--attest traj`. Attestation preserves the legacy fi
 After attestation, incremental refresh is an explicit operation. For example:
 
 ```bash
+artifact_dir="$(dirname "$(readlink -f "$(command -v mimo-exp)")")"
 SEMINDEX_HOME="$HOME/.local/share/semindex" \
 SEMINDEX_DB="$HOME/.local/share/mimocode/mimocode.db" \
 SEMINDEX_MEMORY_DIR="$HOME/.local/share/mimocode/memory" \
-python3 /tmp/mimo-embedding-example/semindex.py update memory
+python3 "$artifact_dir/semindex.py" update memory
 
 SEMINDEX_HOME="$HOME/.local/share/semindex" \
 SEMINDEX_DB="$HOME/.local/share/mimocode/mimocode.db" \
-python3 /tmp/mimo-embedding-example/semindex.py update traj
+python3 "$artifact_dir/semindex.py" update traj
 ```
 
 `update` refuses missing indexes; use the explicit `build memory` or `build traj` command for a new full index. Trajectory updates reconcile the bounded source snapshot and reuse vectors for unchanged chunks. The resident model tag and digest must match the published generation.
 
 ## Feature gates
 
-Enable the complete experimental stack only when you are ready to test each behavior:
+All gates are enabled by default in the experimental launcher. Automatic updates are disabled for this experimental command to protect the separate installed build. To explicitly enable them in the current shell:
 
 ```bash
 MIMOCODE_SEMANTIC_ENABLED=true \
@@ -120,7 +114,7 @@ MIMOCODE_SEMANTIC_HISTORY=true \
 MIMOCODE_SEMANTIC_FAILURE=true \
 MIMOCODE_SEMANTIC_REBUILD=true \
 MIMOCODE_SEMANTIC_INJECT=true \
-/tmp/mimo-embedding-example/mimo-embedding-experiment --shared-data
+mimo-exp
 ```
 
 For the individual-disable examples below, first export the gates for this shell; each command then overrides only the named gate for that invocation:
@@ -133,36 +127,33 @@ export MIMOCODE_SEMANTIC_FAILURE=true MIMOCODE_SEMANTIC_REBUILD=true MIMOCODE_SE
 Each feature can be disabled independently while other gates remain enabled:
 
 ```bash
-MIMOCODE_SEMANTIC_MEMORY=false  /tmp/mimo-embedding-example/mimo-embedding-experiment --shared-data
-MIMOCODE_SEMANTIC_HISTORY=false /tmp/mimo-embedding-example/mimo-embedding-experiment --shared-data
-MIMOCODE_SEMANTIC_FAILURE=false /tmp/mimo-embedding-example/mimo-embedding-experiment --shared-data
-MIMOCODE_SEMANTIC_REBUILD=false /tmp/mimo-embedding-example/mimo-embedding-experiment --shared-data
-MIMOCODE_SEMANTIC_INJECT=false /tmp/mimo-embedding-example/mimo-embedding-experiment --shared-data
+MIMOCODE_SEMANTIC_MEMORY=false  mimo-exp
+MIMOCODE_SEMANTIC_HISTORY=false mimo-exp
+MIMOCODE_SEMANTIC_FAILURE=false mimo-exp
+MIMOCODE_SEMANTIC_REBUILD=false mimo-exp
+MIMOCODE_SEMANTIC_INJECT=false mimo-exp
 ```
 
 The master switch disables the full stack regardless of individual feature flags:
 
 ```bash
-MIMOCODE_SEMANTIC_ENABLED=false /tmp/mimo-embedding-example/mimo-embedding-experiment --shared-data
+MIMOCODE_SEMANTIC_ENABLED=false mimo-exp
 ```
 
 Search never creates or rebuilds an index. Each consumer remains responsible for revalidating current source identity and content before it displays or injects a candidate.
 
 ## Promotion and rollback
 
-Keep the experiment under its own command name. Do not replace `mimo` or `mimo.real`. After reviewing an artifact, promote it into a versioned directory and add a separate launcher symlink:
+Keep the experiment under its own command name, `mimo-exp`. Do not replace `mimo` or `mimo.real`. The `mimo-exp` symlink is already installed at `/home/spooky/.local/bin/mimo-exp` and points to the delivered launcher below. Do not create a duplicate link. Verify its current target with:
 
 ```bash
-release="$HOME/.local/share/mimocode/embedding-experiments/<build-version>"
-mkdir -p "$(dirname "$release")"
-cp -a /tmp/mimo-embedding-example "$release"
-ln -s "$release/mimo-embedding-experiment" "$HOME/.local/bin/mimo-embedding-experiment"
+readlink -f "$(command -v mimo-exp)"
 ```
 
 The wrapper resolves its symlink before locating the adjacent binary and helper. To roll back the promotion, remove only the experimental launcher link and, if desired, that versioned release directory:
 
 ```bash
-rm "$HOME/.local/bin/mimo-embedding-experiment"
+rm "$HOME/.local/bin/mimo-exp"
 rm -rf "$HOME/.local/share/mimocode/embedding-experiments/<build-version>"
 ```
 
@@ -170,10 +161,10 @@ The installed `mimo` and `mimo.real` paths are not part of this workflow.
 
 ## Delivered experimental build
 
-The tested build from commit `3c8bbaee9288eb970ae04d1143479c0ac2800cf1` is available at:
+The installed command is `/home/spooky/.local/bin/mimo-exp`, linked to:
 
 ```text
-/home/spooky/.local/share/mimo-embedding-experimental/build-3c8bbaee/mimo-embedding-experiment
+/home/spooky/.local/share/mimo-embedding-experimental/build-8919c9af/mimo-embedding-experiment
 ```
 
-For example, invoke that launcher directly with no flags for isolated default-off operation. To use the complete-stack examples above, replace `/tmp/mimo-embedding-example/mimo-embedding-experiment` with this path. The binary, matching helpers, version and build metadata reside next to the launcher. The installed `mimo` and `mimo.real` were not replaced.
+It was built from `8919c9aff1cc5765e02a00c5724b716af249052c`. The installed `mimo` and `mimo.real` are not replaced.

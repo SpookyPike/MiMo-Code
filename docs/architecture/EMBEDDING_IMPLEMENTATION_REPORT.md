@@ -22,7 +22,7 @@ The internal service methods preserve the public lexical interfaces. Hybrid resu
 
 ## Controls and operational boundaries
 
-All features default off. `MIMOCODE_SEMANTIC_ENABLED=true` is the master gate; `MIMOCODE_SEMANTIC_MEMORY`, `MIMOCODE_SEMANTIC_HISTORY`, `MIMOCODE_SEMANTIC_FAILURE`, `MIMOCODE_SEMANTIC_REBUILD`, and `MIMOCODE_SEMANTIC_INJECT` control the five independent consumers. A helper failure, timeout, corrupt or absent index, or incompatible model must not block the existing lexical search or normal prompt flow. The [deployment guide](EMBEDDING_DEPLOYMENT_GUIDE.md) gives the complete-stack invocation, isolation modes, index preparation and rollback.
+The current `mimo-exp` launcher enables all features by default; the underlying runtime still defaults off without those environment settings. `MIMOCODE_SEMANTIC_ENABLED=true` is the master gate; `MIMOCODE_SEMANTIC_MEMORY`, `MIMOCODE_SEMANTIC_HISTORY`, `MIMOCODE_SEMANTIC_FAILURE`, `MIMOCODE_SEMANTIC_REBUILD`, and `MIMOCODE_SEMANTIC_INJECT` control the five independent consumers. A helper failure, timeout, corrupt or absent index, or incompatible model must not block the existing lexical search or normal prompt flow. The [deployment guide](EMBEDDING_DEPLOYMENT_GUIDE.md) gives the complete-stack invocation, isolation modes, index preparation and rollback.
 
 Semantic reads validate current source content as well as index metadata. Index publication uses a writer lock and an atomic current-generation pointer. The helper receives eligible source IDs before selection, so project, session and actor restrictions are not applied only after top-k. Vector and embedding conventions are checked against the active model. The index is a local trust boundary: generation file sealing relies on ownership, read-only permissions and file metadata rather than rehashing all vectors on every query.
 
@@ -34,10 +34,14 @@ The legacy trajectory index excludes tool errors, so verified failures use live,
 
 A real peer with `context:none` was tested. Continuing a peer spawned with full inherited context encountered the existing `missing fork context` lifecycle behavior after fork cleanup, so that path is not verified by this work. The actual TUI first-run flow stopped at Terms & Privacy; the compact sidebar was tested with its component renderer rather than an accepted interactive session. The [test report](EMBEDDING_TEST_REPORT.md) records detailed results and limitations.
 
-## Delivered artifact
+## Earlier release artifact
 
-The isolated binary was built from source commit `3c8bbaee9288eb970ae04d1143479c0ac2800cf1` and is accompanied by the launcher and both semindex scripts in `/home/spooky/.local/share/mimo-embedding-experimental/build-3c8bbaee`. The final release suite passed 89 tests and the build passed its isolated smoke test; the test report distinguishes earlier snapshots and the repaired first-build failure. The installed executable remains unchanged.
+The earlier isolated binary was built from source commit `3c8bbaee9288eb970ae04d1143479c0ac2800cf1` and is accompanied by the launcher and both semindex scripts in `/home/spooky/.local/share/mimo-embedding-experimental/build-3c8bbaee`. That release suite passed 89 tests and the build passed its isolated smoke test; the test report distinguishes earlier snapshots and the repaired first-build failure. The installed executable remains unchanged.
 
 The generation writer fsyncs its hierarchy before pointer publication; if the index root itself is created for the first time, its own parent is not explicitly fsynced. A power failure during that initial creation may lose the whole root, after which searches fall back to lexical retrieval.
 
 In the enabled hybrid Memory path, lexical rows as well as vector candidates are constrained before ranking to global, current-project and current-session scope. Explicit foreign project/session IDs are rejected when caller context is available. Trusted internal callers may request an explicit known scope; the original public `Memory.search` retains its pre-existing behavior for compatibility, including its broad lexical search when no scope is specified. This distinction also applies when the embedding helper is unavailable.
+
+## Launcher and agent guidance follow-up
+
+The current `mimo-exp` launcher points to the separate experimental build from commit `8919c9aff1cc5765e02a00c5724b716af249052c`. Unlike the earlier experimental snapshot described above, its default shares the ordinary MiMo configuration and data and enables all semantic gates; `--isolated-data` opts into a separate data profile. The model-facing Memory and History descriptions explain when and how to search, give examples, preserve raw-source recovery guidance and distinguish unverified experiences from proven outcomes. The disabled-feature descriptions remain unchanged. See the deployment guide for the current launch behavior.
