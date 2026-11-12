@@ -8,6 +8,20 @@ import DESCRIPTION_CHECKPOINT from "./memory.checkpoint.txt"
 import { withCheckpointDescription } from "./checkpoint-description"
 import * as Tool from "./tool"
 
+function semanticField(value: string) {
+  return JSON.stringify(value).replace(/[\u007f-\u009f\u2028\u2029]/g, (char) =>
+    `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  )
+}
+
+function quoteUntrusted(value: string) {
+  return value
+    .replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, " ")
+    .split(/\r\n?|\n|\u2028|\u2029/)
+    .map((line) => `> ${line}`)
+    .join("\n")
+}
+
 const parameters = z.object({
   operation: z.enum(["search"]).default("search").describe("Memory operation to perform"),
   query: z.string().describe("Search query (BM25 over markdown bodies)"),
@@ -33,7 +47,8 @@ export const MemoryTool = Tool.define(
             type: args.type,
             limit: args.limit,
           }
-          const results = SemanticCandidates.enabled("memory")
+          const semanticEnabled = SemanticCandidates.enabled("memory")
+          const results = semanticEnabled
             ? yield* memory.hybridSearch({
                 ...searchInput,
                 signal: ctx.abort,
@@ -73,11 +88,19 @@ export const MemoryTool = Tool.define(
             ``,
           ]
           for (const r of results) {
-            lines.push(`### ${r.path}`)
-            lines.push(
-              `Scope: ${r.scope}${r.scope_id ? `/${r.scope_id}` : ""}, Type: ${r.type}, ${hasSemantic ? `Retrieval: ${r.retrieval}, Rank: ${r.rank}` : `Score: ${r.score?.toFixed(3) ?? "n/a"}`}`,
-            )
-            lines.push(r.snippet)
+            if (!semanticEnabled) {
+              lines.push(`### ${r.path}`)
+              lines.push(
+                `Scope: ${r.scope}${r.scope_id ? `/${r.scope_id}` : ""}, Type: ${r.type}, ${hasSemantic ? `Retrieval: ${r.retrieval}, Rank: ${r.rank}` : `Score: ${r.score?.toFixed(3) ?? "n/a"}`}`,
+              )
+              lines.push(r.snippet)
+            } else {
+              lines.push(`### path=${semanticField(r.path)}`)
+              lines.push(
+                `Scope: ${semanticField(r.scope)}${r.scope_id ? `/${semanticField(r.scope_id)}` : ""}, Type: ${semanticField(r.type)}, Retrieval: ${r.retrieval}, Rank: ${r.rank}`,
+              )
+              lines.push(quoteUntrusted(r.snippet))
+            }
             lines.push("")
           }
           return {
