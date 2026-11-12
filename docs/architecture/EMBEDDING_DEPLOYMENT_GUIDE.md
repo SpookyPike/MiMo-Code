@@ -123,6 +123,13 @@ MIMOCODE_SEMANTIC_INJECT=true \
 /tmp/mimo-embedding-example/mimo-embedding-experiment --shared-data
 ```
 
+For the individual-disable examples below, first export the gates for this shell; each command then overrides only the named gate for that invocation:
+
+```bash
+export MIMOCODE_SEMANTIC_ENABLED=true MIMOCODE_SEMANTIC_MEMORY=true MIMOCODE_SEMANTIC_HISTORY=true
+export MIMOCODE_SEMANTIC_FAILURE=true MIMOCODE_SEMANTIC_REBUILD=true MIMOCODE_SEMANTIC_INJECT=true
+```
+
 Each feature can be disabled independently while other gates remain enabled:
 
 ```bash
@@ -160,3 +167,13 @@ rm -rf "$HOME/.local/share/mimocode/embedding-experiments/<build-version>"
 ```
 
 The installed `mimo` and `mimo.real` paths are not part of this workflow.
+
+## Delivered experimental build
+
+The tested build from commit `3c8bbaee9288eb970ae04d1143479c0ac2800cf1` is available at:
+
+```text
+/home/spooky/.local/share/mimo-embedding-experimental/build-3c8bbaee/mimo-embedding-experiment
+```
+
+For example, invoke that launcher directly with no flags for isolated default-off operation. To use the complete-stack examples above, replace `/tmp/mimo-embedding-example/mimo-embedding-experiment` with this path. The binary, matching helpers, version and build metadata reside next to the launcher. The installed `mimo` and `mimo.real` were not replaced.
