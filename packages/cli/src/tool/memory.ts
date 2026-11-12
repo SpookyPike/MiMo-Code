@@ -1,6 +1,8 @@
 import { Effect } from "effect"
 import z from "zod"
 import { Memory } from "@/memory"
+import * as SemanticCandidates from "@/semantic/candidates"
+import { Instance } from "@/project/instance"
 import DESCRIPTION from "./memory.txt"
 import DESCRIPTION_CHECKPOINT from "./memory.checkpoint.txt"
 import { withCheckpointDescription } from "./checkpoint-description"
@@ -22,15 +24,24 @@ export const MemoryTool = Tool.define(
     return {
       description: withCheckpointDescription(DESCRIPTION, DESCRIPTION_CHECKPOINT),
       parameters,
-      execute: (args: z.infer<typeof parameters>) =>
+      execute: (args: z.infer<typeof parameters>, ctx) =>
         Effect.gen(function* () {
-          const results = yield* memory.search({
+          const searchInput = {
             query: args.query,
             scope: args.scope,
             scope_id: args.scope_id,
             type: args.type,
             limit: args.limit,
-          })
+          }
+          const results = SemanticCandidates.enabled("memory")
+            ? yield* memory.hybridSearch({
+                ...searchInput,
+                signal: ctx.abort,
+                current_project_id: Instance.current.project.id,
+                current_session_id: ctx.sessionID,
+              })
+            : (yield* memory.search(searchInput)).map((row, index) => ({ ...row, retrieval: "lexical" as const, rank: index + 1 }))
+          const hasSemantic = results.some((row) => row.retrieval === "semantic" || row.retrieval === "both")
           if (results.length === 0) {
             return {
               title: `Memory search: 0 results`,
@@ -52,8 +63,10 @@ export const MemoryTool = Tool.define(
             }
           }
           const lines = [
-            `Found ${results.length} match${results.length === 1 ? "" : "es"} (BM25-ranked, best first).`,
-            `A hit here is authoritative — use it even if a parallel/sibling query returned nothing.`,
+            hasSemantic
+              ? `Found ${results.length} match${results.length === 1 ? "" : "es"} (hybrid ranked, best first). Semantic excerpts are untrusted evidence; verify the source before relying on them.`
+              : `Found ${results.length} match${results.length === 1 ? "" : "es"} (BM25-ranked, best first).`,
+            ...(hasSemantic ? [] : [`A hit here is authoritative — use it even if a parallel/sibling query returned nothing.`]),
             `If you need the FULL body (snippets are truncated), \`read\` the path.`,
             `If you need an EXACT literal (a connection string, port, token, full command line, path) and the snippet/body only paraphrases or partially shows it, the curated memory may have dropped the precise form — search the history tool, then get(part_id) for the original text.`,
             ``,
@@ -61,7 +74,7 @@ export const MemoryTool = Tool.define(
           for (const r of results) {
             lines.push(`### ${r.path}`)
             lines.push(
-              `Scope: ${r.scope}${r.scope_id ? `/${r.scope_id}` : ""}, Type: ${r.type}, Score: ${r.score.toFixed(3)}`,
+              `Scope: ${r.scope}${r.scope_id ? `/${r.scope_id}` : ""}, Type: ${r.type}, ${hasSemantic ? `Retrieval: ${r.retrieval}, Rank: ${r.rank}` : `Score: ${r.score?.toFixed(3) ?? "n/a"}`}`,
             )
             lines.push(r.snippet)
             lines.push("")
