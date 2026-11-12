@@ -54,7 +54,7 @@ The script uses a synthetic catalog, fake dependency directories, and a temporar
 
 ## Launch defaults and data isolation
 
-The user-facing command is `mimo-exp`, installed as `/home/spooky/.local/bin/mimo-exp` and currently linked to `/home/spooky/.local/share/mimo-embedding-experimental/build-8919c9af/mimo-embedding-experiment`. Its source is `8919c9aff1cc5765e02a00c5724b716af249052c`. The artifact contains the `mimo-embedding-experiment` launcher. Use the launcher's own help option to inspect wrapper behavior, while ordinary CLI help is passed through:
+The user-facing command is `mimo-exp`, installed as `/home/spooky/.local/bin/mimo-exp` and currently linked to `/home/spooky/.local/share/mimo-embedding-experimental/build-a03c78d0/mimo-embedding-experiment`. Its source is `a03c78d07a62379a915aeb382e09717fa1a099d6`. The artifact contains the `mimo-embedding-experiment` launcher. Use the launcher's own help option to inspect wrapper behavior, while ordinary CLI help is passed through:
 
 ```bash
 mimo-exp --launcher-help
@@ -164,7 +164,11 @@ The installed `mimo` and `mimo.real` paths are not part of this workflow.
 The installed command is `/home/spooky/.local/bin/mimo-exp`, linked to:
 
 ```text
-/home/spooky/.local/share/mimo-embedding-experimental/build-8919c9af/mimo-embedding-experiment
+/home/spooky/.local/share/mimo-embedding-experimental/build-a03c78d0/mimo-embedding-experiment
 ```
 
-It was built from `8919c9aff1cc5765e02a00c5724b716af249052c`. The installed `mimo` and `mimo.real` are not replaced.
+It was built from `a03c78d07a62379a915aeb382e09717fa1a099d6`. The installed `mimo` and `mimo.real` are not replaced.
+
+## Updating the experimental build
+
+`update-mimo-exp check` fetches upstream main and reports whether the existing experimental branch is behind. `update-mimo-exp status` shows the current branch and installed link. Run `update-mimo-exp` or `update-mimo-exp update` to merge upstream into that branch, run packaging, typecheck and focused regression gates, build a new versioned artifact, and atomically promote the `mimo-exp` link only after success. It refuses tracked modifications or merge conflicts, preserves untracked files and does not change `mimo` or `mimo.real`. Running MiMo processes continue with their existing executable; restart `mimo-exp` to use the new artifact.
