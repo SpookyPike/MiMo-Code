@@ -10,6 +10,11 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
 import numpy as np
 
 
@@ -19,6 +24,15 @@ def digest(path):
         for block in iter(lambda: f.read(1024 * 1024), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def fsync_path(path, directory=False):
+    flags = os.O_RDONLY | (getattr(os, "O_DIRECTORY", 0) if directory else 0)
+    descriptor = os.open(path, flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def embed(texts, model, ollama):
@@ -39,9 +53,15 @@ def model_digest(model, ollama):
     req = urllib.request.Request(ollama.rstrip("/") + "/api/tags")
     with urllib.request.urlopen(req, timeout=1.5) as response:
         tags = json.loads(response.read(1_000_000))
-    match = next((item for item in tags.get("models", [])
-                  if str(item.get("name", item.get("model", ""))).split(":", 1)[0] == model.split(":", 1)[0]), None)
-    digest_value = match.get("digest") if match else None
+    def canonical(value):
+        final_component = value.rsplit("/", 1)[-1]
+        return value if ":" in final_component else value + ":latest"
+    wanted = canonical(model)
+    matches = [item for item in tags.get("models", [])
+               if canonical(str(item.get("name", item.get("model", "")))) == wanted]
+    if len(matches) != 1:
+        raise ValueError("resident model tag is missing or ambiguous")
+    digest_value = matches[0].get("digest")
     if not isinstance(digest_value, str) or not digest_value:
         raise ValueError("resident model digest unavailable")
     return digest_value
@@ -51,7 +71,7 @@ def attest_unlocked(corpus, root):
     if corpus not in ("memory", "traj"):
         raise ValueError("invalid corpus")
     paths = [root / f"{corpus}.{ext}" for ext in ("npy", "json", "manifest.json")]
-    before = [(p.stat().st_size, p.stat().st_mtime_ns) for p in paths]
+    before = [(p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ctime_ns, p.stat().st_ino) for p in paths]
     manifest = json.loads(paths[2].read_text())
     model = os.environ.get("SEMINDEX_MODEL", "embeddinggemma2")
     if manifest.get("corpus") != corpus or manifest.get("model") != model:
@@ -72,22 +92,26 @@ def attest_unlocked(corpus, root):
     ollama = os.environ.get("SEMINDEX_OLLAMA", "http://localhost:11434")
     resident_digest = model_digest(model, ollama)
     fresh = embed(phrases, model, ollama)
+    if model_digest(model, ollama) != resident_digest:
+        raise ValueError("resident model changed during attestation")
     cosine = np.sum(fresh * vectors[sample], axis=1)
     if np.any(cosine < 0.97):
         raise ValueError("sample embeddings do not match resident model")
-    if before != [(p.stat().st_size, p.stat().st_mtime_ns) for p in paths]:
+    if before != [(p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ctime_ns, p.stat().st_ino) for p in paths]:
         raise ValueError("legacy files changed during attestation")
     generation = uuid.uuid4().hex
     genroot = root / "generations" / corpus / generation
     genroot.mkdir(parents=True)
+    published = False
     try:
         names = [f"{corpus}.npy", f"{corpus}.json"]
         for source, name in zip(paths[:2], names):
             shutil.copyfile(source, genroot / name)
-        if before != [(p.stat().st_size, p.stat().st_mtime_ns) for p in paths]:
+        if before != [(p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ctime_ns, p.stat().st_ino) for p in paths]:
             raise ValueError("legacy files changed during snapshot")
         for name in names:
             (genroot / name).chmod(0o444)
+            fsync_path(genroot / name)
         provenance = {name: digest(genroot / name) for name in names}
         out_manifest = {**manifest, "semantic_protocol": 1, "generation": generation,
                         "provenance": provenance, "attested_at": time.time(),
@@ -104,35 +128,48 @@ def attest_unlocked(corpus, root):
         for name in [f"{corpus}.manifest.json"]:
             (genroot / name).chmod(0o444)
         genroot.chmod(0o555)
+        fsync_path(genroot / f"{corpus}.manifest.json")
+        fsync_path(genroot, directory=True)
+        fsync_path(genroot.parent, directory=True)
         pointer = root / f"{corpus}.current.{uuid.uuid4().hex}.tmp"
-        pointer.write_text(generation)
+        with pointer.open("w") as stream:
+            stream.write(generation)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(pointer, root / f"{corpus}.current")
+        published = True
+        fsync_path(root, directory=True)
     except Exception:
-        try:
-            genroot.chmod(0o755)
-            for child in genroot.iterdir():
-                child.chmod(0o644)
-        except OSError:
-            pass
-        shutil.rmtree(genroot, ignore_errors=True)
+        if not published:
+            try:
+                genroot.chmod(0o755)
+                for child in genroot.iterdir():
+                    child.chmod(0o644)
+            except OSError:
+                pass
+            shutil.rmtree(genroot, ignore_errors=True)
         raise
     print(json.dumps({"generation": generation, "sample_count": len(sample), "sample_min_cosine": float(np.min(cosine))}))
 
 
 def attest(corpus, root):
     root.mkdir(parents=True, exist_ok=True)
-    lock = root / f"{corpus}.attest.lock"
-    descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    if fcntl is None:
+        raise RuntimeError("safe attestation locking is unavailable on this platform")
+    lock = root / f"{corpus}.writer.lock"
+    descriptor = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        os.write(descriptor, str(os.getpid()).encode())
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
         os.close(descriptor)
+        raise RuntimeError(f"{corpus} writer is already active")
+    try:
+        os.ftruncate(descriptor, 0)
+        os.write(descriptor, str(os.getpid()).encode())
         attest_unlocked(corpus, root)
     finally:
-        try:
-            os.close(descriptor)
-        except OSError:
-            pass
-        lock.unlink(missing_ok=True)
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
 
 
 def search(request, root):

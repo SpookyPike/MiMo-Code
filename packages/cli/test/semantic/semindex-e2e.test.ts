@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { mkdtemp, rm } from "node:fs/promises"
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { search } from "../../src/semantic/candidates"
@@ -12,7 +12,10 @@ const oldEnv = {
   home: process.env.SEMINDEX_HOME,
   ollama: process.env.SEMINDEX_OLLAMA,
   model: process.env.SEMINDEX_MODEL,
+  python: process.env.PYTHON,
+  testPython: process.env.MIMOCODE_TEST_PYTHON,
 }
+const slowPython = join(root, "slow-python")
 let mode = "valid"
 let server: ReturnType<typeof Bun.serve>
 
@@ -42,11 +45,23 @@ m={'semantic_protocol':1,'generation':gen,'provenance':{'memory.npy':'fixture','
 beforeAll(async () => {
   const proc = Bun.spawnSync({ cmd: ["python3", "-c", setup, root], stdout: "pipe", stderr: "pipe" })
   if (proc.exitCode !== 0) throw new Error(proc.stderr.toString())
+  await writeFile(slowPython, "#!/usr/bin/env python3\nimport os,sys,time\ntime.sleep(10)\nreal=os.environ['MIMOCODE_TEST_PYTHON']\nos.execvp(real,[real,*sys.argv[1:]])\n")
+  await chmod(slowPython, 0o755)
   server = Bun.serve({
     port: 0,
     async fetch(request) {
       const url = new URL(request.url)
-      if (url.pathname === "/api/tags") return Response.json({ models: [{ name: "test/model:latest", digest: mode === "digest" ? "changed" : "fixture-digest" }] })
+      if (url.pathname === "/api/tags") {
+        const digest = mode === "digest" ? "changed" : "fixture-digest"
+        const models = mode === "wrong-tag"
+          ? [{ name: "test/model:alternate", digest }]
+          : [
+              { name: "test/model:latest", digest },
+              { name: "test/model:alternate", digest: "other-tag-digest" },
+            ]
+        if (mode === "ambiguous") models.push({ name: "test/model", digest })
+        return Response.json({ models })
+      }
       if (url.pathname !== "/api/embed") return new Response("missing", { status: 404 })
       if (mode === "slow") await new Promise((resolve) => setTimeout(resolve, 7_000))
       if (mode === "wrong-dimension") return Response.json({ embeddings: [[1, 0]] })
@@ -68,6 +83,8 @@ afterAll(async () => {
     SEMINDEX_HOME: oldEnv.home,
     SEMINDEX_OLLAMA: oldEnv.ollama,
     SEMINDEX_MODEL: oldEnv.model,
+    PYTHON: oldEnv.python,
+    MIMOCODE_TEST_PYTHON: oldEnv.testPython,
   })) {
     if (value == null) delete process.env[key]
     else process.env[key] = value
@@ -95,7 +112,7 @@ test("bounded allow transport supports large histories without dropping eligible
 })
 
 test("bad model digest and invalid vectors fail closed", async () => {
-  for (const invalidMode of ["digest", "wrong-dimension", "zero", "nan"]) {
+  for (const invalidMode of ["digest", "wrong-tag", "ambiguous", "wrong-dimension", "zero", "nan"]) {
     mode = invalidMode
     expect(await search({ corpus: "memory", query: "synthetic query", allowed: ["eligible"], limit: 1 })).toEqual({ status: "unavailable" })
   }
@@ -108,5 +125,33 @@ test("abort cancels and reaps a helper waiting on the local model", async () => 
   const result = search({ corpus: "memory", query: "synthetic query", allowed: ["eligible"], limit: 1, signal: controller.signal })
   setTimeout(() => controller.abort(), 100)
   expect(await result).toEqual({ status: "unavailable" })
+  mode = "valid"
+})
+
+test("helper deadline kills a stalled model request", async () => {
+  process.env.PYTHON = slowPython
+  process.env.MIMOCODE_TEST_PYTHON = "python3"
+  try {
+    const started = Date.now()
+    expect(await search({ corpus: "memory", query: "synthetic query", allowed: ["eligible"], limit: 1 })).toEqual({ status: "unavailable" })
+    expect(Date.now() - started).toBeGreaterThanOrEqual(4_500)
+  } finally {
+    if (oldEnv.python == null) delete process.env.PYTHON
+    else process.env.PYTHON = oldEnv.python
+    if (oldEnv.testPython == null) delete process.env.MIMOCODE_TEST_PYTHON
+    else process.env.MIMOCODE_TEST_PYTHON = oldEnv.testPython
+  }
+}, 10_000)
+
+test("provider caps concurrent helper processes", async () => {
+  mode = "slow"
+  const firstAbort = new AbortController()
+  const secondAbort = new AbortController()
+  const first = search({ corpus: "memory", query: "synthetic one", allowed: ["eligible"], limit: 1, signal: firstAbort.signal })
+  const second = search({ corpus: "memory", query: "synthetic two", allowed: ["eligible"], limit: 1, signal: secondAbort.signal })
+  expect(await search({ corpus: "memory", query: "synthetic three", allowed: ["eligible"], limit: 1 })).toEqual({ status: "unavailable" })
+  firstAbort.abort()
+  secondAbort.abort()
+  await Promise.all([first, second])
   mode = "valid"
 })
