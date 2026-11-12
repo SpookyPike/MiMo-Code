@@ -235,9 +235,14 @@ link_dependencies() {
 }
 [[ ! -e "$worktree/node_modules" && ! -L "$worktree/node_modules" ]] || fail "target worktree unexpectedly contains node_modules"
 link_dependencies "$deps_root" "$worktree/node_modules"
-mkdir -p -- "$worktree/packages/cli"
-[[ ! -e "$worktree/packages/cli/node_modules" && ! -L "$worktree/packages/cli/node_modules" ]] || fail "target worktree unexpectedly contains CLI node_modules"
-link_dependencies "$cli_deps_root" "$worktree/packages/cli/node_modules"
+while IFS= read -r -d '' package_deps; do
+  relative_deps="${package_deps#"$reference_checkout/packages/"}"
+  [[ "$relative_deps" != "$package_deps" ]] || fail "unexpected package dependency path: $package_deps"
+  package_path="${relative_deps%/node_modules}"
+  target_deps="$worktree/packages/$package_path/node_modules"
+  [[ ! -e "$target_deps" && ! -L "$target_deps" ]] || fail "target worktree unexpectedly contains package node_modules: $package_path"
+  link_dependencies "$package_deps" "$target_deps"
+done < <(find "$reference_checkout/packages" -mindepth 2 -maxdepth 2 -type d -name node_modules -print0)
 
 codex_file="$worktree/$CODEX_SKILL"
 [[ -f "$codex_file" ]] || fail "target ref has no bundled Codex skill: $CODEX_SKILL"

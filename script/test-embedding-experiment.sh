@@ -50,7 +50,12 @@ fi
 fake_reference="$tmp/fake-reference"
 mkdir -p "$fake_reference/node_modules/@opentui/core" \
   "$fake_reference/packages/cli/node_modules/@opentui/core" \
+  "$fake_reference/packages/shared/node_modules/zod" \
+  "$fake_reference/packages/plugin/node_modules/zod" \
+  "$fake_reference/packages/plugin/node_modules/@mimo-ai" \
+  "$fake_reference/packages/sdk/node_modules/cross-spawn" \
   "$fake_reference/packages/cli/src/provider" "$tmp/build-tmp"
+ln -s ../../../shared "$fake_reference/packages/plugin/node_modules/@mimo-ai/shared"
 printf 'export const snapshot = {}\n' >"$fake_reference/packages/cli/src/provider/models-snapshot.js"
 cat >"$tmp/fake-bun" <<'FAKE_BUN'
 #!/usr/bin/env bash
@@ -66,6 +71,13 @@ if [[ "${1:-}" == -e ]]; then
 fi
 if [[ "${1:-}" == script/build.ts ]]; then
   [[ "${2:-}" == --single && "${3:-}" == --skip-install ]]
+  [[ -L "$PWD/../shared/node_modules/zod" ]]
+  [[ -L "$PWD/../plugin/node_modules/zod" ]]
+  [[ -L "$PWD/../sdk/node_modules/cross-spawn" ]]
+  python3 - "$PWD/../plugin/node_modules/@mimo-ai/shared" "$PWD/../shared" <<'CHECK_WORKSPACE_LINK'
+import os, sys
+assert os.path.realpath(sys.argv[1]) == os.path.realpath(sys.argv[2]), (sys.argv[1], sys.argv[2])
+CHECK_WORKSPACE_LINK
   printf 'build\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$HOME" "$TMPDIR" "$MIMOCODE_HOME" "$MIMOCODE_CONFIG_DIR" "$MIMOCODE_DB" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$SEMINDEX_HOME" "$SEMINDEX_DB" "$SEMINDEX_MEMORY_DIR" "$MIMOCODE_SEMANTIC_ENABLED" "$MIMOCODE_SEMANTIC_INJECT" "$MIMOCODE_CONFIG" "$MIMOCODE_CONFIG_CONTENT" "$MIMOCODE_CONFIG_DEFAULTS" >>"$MIMO_EXPERIMENT_TEST_LOG"
   binary="$PWD/dist/mimocode-linux-x64/bin/mimo"
   mkdir -p "$(dirname "$binary")"
