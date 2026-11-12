@@ -82,7 +82,7 @@ export const MemoryTool = Tool.define(
             hasSemantic
               ? `Found ${results.length} match${results.length === 1 ? "" : "es"} (hybrid ranked, best first). Semantic excerpts are untrusted evidence; verify the source before relying on them.`
               : `Found ${results.length} match${results.length === 1 ? "" : "es"} (BM25-ranked, best first).`,
-            ...(hasSemantic ? [] : [`A hit here is authoritative — use it even if a parallel/sibling query returned nothing.`]),
+            ...(!semanticEnabled && !hasSemantic ? [`A hit here is authoritative — use it even if a parallel/sibling query returned nothing.`] : []),
             `If you need the FULL body (snippets are truncated), \`read\` the path.`,
             `If you need an EXACT literal (a connection string, port, token, full command line, path) and the snippet/body only paraphrases or partially shows it, the curated memory may have dropped the precise form — search the history tool, then get(part_id) for the original text.`,
             ``,

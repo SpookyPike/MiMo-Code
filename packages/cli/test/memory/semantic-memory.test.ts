@@ -65,7 +65,7 @@ describe("Memory.hybridSearch", () => {
     ),
   )
 
-  it.live("keeps unscoped project hits explicitly lexical when semantic scope is global-only", () =>
+  it.live("limits implicit unscoped hybrid search to global memory without trusted current IDs", () =>
     provideTmpdirInstance(() =>
       Effect.gen(function* () {
         process.env.MIMOCODE_SEMANTIC_ENABLED = "true"
@@ -78,9 +78,78 @@ describe("Memory.hybridSearch", () => {
         yield* Effect.promise(() => fs.writeFile(path.join(root, "projects", "project_a", "private.md"), "distinctive project phrase"))
 
         const rows = yield* memory.hybridSearch({ query: "distinctive" })
-        const project = rows.find((row) => row.path === path.join(root, "projects", "project_a", "private.md"))
         expect(rows.map((row) => row.path)).toContain(path.join(root, "global", "shared.md"))
-        expect(project?.retrieval).toBe("lexical")
+        expect(rows.map((row) => row.path)).not.toContain(path.join(root, "projects", "project_a", "private.md"))
+      }),
+    ),
+  )
+
+  it.live("scopes lexical fallback before ranking and rejects foreign explicit IDs when current IDs are supplied", () =>
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        process.env.MIMOCODE_SEMANTIC_ENABLED = "true"
+        process.env.MIMOCODE_SEMANTIC_MEMORY = "true"
+        process.env.MIMOCODE_SEMINDEX_HELPER = path.join(yield* tmpdirScoped(), "missing-helper.py")
+        const memory = yield* Memory.Service
+        const root = yield* memory.root()
+        const currentProject = Instance.current.project.id
+        const currentSession = "ses_current_lexical"
+        const foreignProject = path.join(root, "projects", "project_foreign", "foreign.md")
+        const foreignSession = path.join(root, "sessions", "ses_foreign", "foreign.md")
+        const current = path.join(root, "sessions", currentSession, "current.md")
+        for (const [file, body] of [
+          [foreignProject, "scopefox rareterm"],
+          [foreignSession, "scopefox rareterm"],
+          [current, "scopefox"],
+        ]) {
+          yield* Effect.promise(() => fs.mkdir(path.dirname(file), { recursive: true }))
+          yield* Effect.promise(() => fs.writeFile(file, body))
+        }
+
+        const publicSearch = yield* memory.search({ query: "scopefox rareterm", limit: 1 })
+        expect([foreignProject, foreignSession]).toContain(publicSearch[0]?.path)
+        const scopedFallback = yield* memory.hybridSearch({
+          query: "scopefox rareterm",
+          limit: 1,
+          current_project_id: currentProject,
+          current_session_id: currentSession,
+        })
+        expect(scopedFallback.map((row) => row.path)).toEqual([current])
+        expect(scopedFallback[0]?.retrieval).toBe("lexical")
+        expect(scopedFallback[0]?.score).toBeDefined()
+
+        expect(yield* memory.hybridSearch({
+          query: "scopefox rareterm",
+          scope: "projects",
+          scope_id: "project_foreign",
+          current_project_id: currentProject,
+          current_session_id: currentSession,
+        })).toEqual([])
+        expect(yield* memory.hybridSearch({
+          query: "scopefox rareterm",
+          scope: "sessions",
+          scope_id: "ses_foreign",
+          current_project_id: currentProject,
+          current_session_id: currentSession,
+        })).toEqual([])
+      }),
+    ),
+  )
+
+  it.live("retains trusted explicit scope IDs when current IDs are not supplied", () =>
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        process.env.MIMOCODE_SEMANTIC_ENABLED = "true"
+        process.env.MIMOCODE_SEMANTIC_MEMORY = "true"
+        const memory = yield* Memory.Service
+        const root = yield* memory.root()
+        const file = path.join(root, "projects", "project_trusted", "trusted.md")
+        yield* Effect.promise(() => fs.mkdir(path.dirname(file), { recursive: true }))
+        yield* Effect.promise(() => fs.writeFile(file, "explicit trusted scope"))
+        const rows = yield* memory.hybridSearch({ query: "explicit trusted", scope: "projects", scope_id: "project_trusted" })
+        expect(rows.map((row) => row.path)).toContain(file)
+        expect(yield* memory.hybridSearch({ query: "explicit trusted", scope: "projects" })).toEqual([])
+        expect(yield* memory.hybridSearch({ query: "explicit trusted", scope: "sessions" })).toEqual([])
       }),
     ),
   )
@@ -120,6 +189,20 @@ describe("Memory.hybridSearch", () => {
         expect(rows.filter((row) => row.retrieval === "semantic").map((row) => row.path).sort()).toEqual(
           [paths[0], paths[1], paths[3]].sort(),
         )
+        const projectRows = yield* memory.hybridSearch({
+          query: "vectorfox",
+          scope: "projects",
+          current_project_id: projectID,
+          current_session_id: sessionID,
+        })
+        expect(projectRows.filter((row) => row.retrieval === "semantic").map((row) => row.path)).toEqual([paths[1]])
+        const sessionRows = yield* memory.hybridSearch({
+          query: "vectorfox",
+          scope: "sessions",
+          current_project_id: projectID,
+          current_session_id: sessionID,
+        })
+        expect(sessionRows.filter((row) => row.retrieval === "semantic").map((row) => row.path)).toEqual([paths[3]])
         expect(rows.every((row) => row.score === undefined)).toBe(true)
         expect(yield* Effect.promise(() => Bun.file(marker).text())).toBe("called")
       }),

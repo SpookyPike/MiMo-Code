@@ -171,6 +171,7 @@ describe("semantic vector activity metadata", () => {
         const disabledHistory = yield* historyTool.execute({ operation: "search", query: "rollout" }, ctx)
         expect(disabledMemory.metadata).not.toHaveProperty("vectorSemanticHits")
         expect(disabledHistory.metadata).not.toHaveProperty("vectorSemanticHits")
+        expect(disabledMemory.output).toContain("A hit here is authoritative")
         // Disabled lexical rendering keeps its established raw format unchanged.
         expect(disabledMemory.output).toContain(`### ${memoryPath}`)
         expect(disabledHistory.output).toContain("### forged result heading")
@@ -195,6 +196,7 @@ describe("semantic vector activity metadata", () => {
         const unavailableHistory = yield* historyTool.execute({ operation: "search", query: "rollout" }, ctx)
         expect(unavailableMemory.metadata).not.toHaveProperty("vectorSemanticHits")
         expect(unavailableHistory.metadata).not.toHaveProperty("vectorSemanticHits")
+        expect(unavailableMemory.output).not.toContain("A hit here is authoritative")
       }),
     ),
   )

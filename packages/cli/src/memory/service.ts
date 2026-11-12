@@ -34,6 +34,47 @@ type SearchRow = {
   score: number
 }
 
+type HybridScope = { scope: string; scope_id?: string }
+
+function hybridScopeAuthorized(input: {
+  scope?: string
+  scope_id?: string
+  current_project_id?: string
+  current_session_id?: string
+}): boolean {
+  if (!input.scope) return true
+  if (input.scope === "projects") {
+    const hasCurrentIDs = !!input.current_project_id || !!input.current_session_id
+    return hasCurrentIDs
+      ? !!input.current_project_id && (!input.scope_id || input.scope_id === input.current_project_id)
+      : !!input.scope_id
+  }
+  if (input.scope === "sessions") {
+    const hasCurrentIDs = !!input.current_project_id || !!input.current_session_id
+    return hasCurrentIDs
+      ? !!input.current_session_id && (!input.scope_id || input.scope_id === input.current_session_id)
+      : !!input.scope_id
+  }
+  return input.scope !== "projects" && input.scope !== "sessions"
+}
+
+function hybridLexicalScopes(input: {
+  scope?: string
+  scope_id?: string
+  current_project_id?: string
+  current_session_id?: string
+}): HybridScope[] {
+  if (input.scope) {
+    const scope_id = input.scope_id ?? (input.scope === "projects" ? input.current_project_id : input.scope === "sessions" ? input.current_session_id : undefined)
+    return [{ scope: input.scope, ...(scope_id ? { scope_id } : {}) }]
+  }
+  const scopes: HybridScope[] = [{ scope: "global" }]
+  if (input.current_project_id) scopes.push({ scope: "projects", scope_id: input.current_project_id })
+  if (input.current_session_id) scopes.push({ scope: "sessions", scope_id: input.current_session_id })
+  if (!input.scope_id) return scopes
+  return scopes.filter((scope) => scope.scope_id === input.scope_id)
+}
+
 function isExactIdentifierQuery(query: string): boolean {
   const value = query.trim()
   return (
@@ -99,6 +140,7 @@ export const layer: Layer.Layer<Service, never, Config.Service> = Layer.effect(
       scope_id?: string
       type?: string
       limit?: number
+      hybrid_scopes?: HybridScope[]
     }) {
       // Lazy reconcile before search (covers off-tool writes); honour config flag.
       const cfg = yield* config.get()
@@ -140,6 +182,17 @@ export const layer: Layer.Layer<Service, never, Config.Service> = Layer.effect(
       if (input.type) {
         conditions.push("memory_fts.type = ?")
         params.push(input.type)
+      }
+      if (input.hybrid_scopes) {
+        if (input.hybrid_scopes.length === 0) return []
+        conditions.push(`(${input.hybrid_scopes.map((scope) => {
+          if (scope.scope_id) {
+            params.push(scope.scope, scope.scope_id)
+            return "(memory_fts.scope = ? AND memory_fts.scope_id = ?)"
+          }
+          params.push(scope.scope)
+          return "(memory_fts.scope = ?)"
+        }).join(" OR ")})`)
       }
       const whereClause = conditions.length > 0 ? `AND ${conditions.join(" AND ")}` : ""
 
@@ -193,8 +246,10 @@ export const layer: Layer.Layer<Service, never, Config.Service> = Layer.effect(
       current_project_id?: string
       current_session_id?: string
     }) {
+      if (!hybridScopeAuthorized(input)) return []
       // Lexical retrieval remains the complete fallback and retains its BM25 score.
-      const lexical = yield* search(input)
+      const lexicalScopes = hybridLexicalScopes(input)
+      const lexical = yield* search({ ...input, hybrid_scopes: lexicalScopes })
       const limit = input.limit ?? 10
       const lexicalFallback = () => lexical.slice(0, limit).map((row, index) => ({
         ...row,
@@ -210,17 +265,18 @@ export const layer: Layer.Layer<Service, never, Config.Service> = Layer.effect(
 
       // Implicit semantic recall is limited to shared global memory and this
       // invocation's project/session. Explicit scope never widens.
+      const effectiveScopeID = input.scope_id ?? (input.scope === "projects" ? input.current_project_id : input.scope === "sessions" ? input.current_session_id : undefined)
       if (
         !SemanticCandidates.enabled(input.feature ?? "memory") ||
         isExactIdentifierQuery(input.query) ||
         !input.query.trim() ||
-        (input.scope && (input.scope === "projects" || input.scope === "sessions" || input.scope === "cc") && !input.scope_id)
+        (input.scope && (input.scope === "projects" || input.scope === "sessions" || input.scope === "cc") && !effectiveScopeID)
       ) return lexicalFallback()
 
       const scopeFilter = input.scope
         ? and(
             eq(MemoryFtsTable.scope, input.scope),
-            ...(input.scope_id ? [eq(MemoryFtsTable.scope_id, input.scope_id)] : []),
+            ...(effectiveScopeID ? [eq(MemoryFtsTable.scope_id, effectiveScopeID)] : []),
           )
         : or(
             eq(MemoryFtsTable.scope, "global"),
@@ -274,11 +330,11 @@ export const layer: Layer.Layer<Service, never, Config.Service> = Layer.effect(
         const signature = createHash("sha1").update(candidate.text, "utf8").digest("hex").slice(0, 12)
         if (candidate.signature !== signature) continue
         const scopeAllowed = input.scope
-          ? currentRow.scope === input.scope && (!input.scope_id || currentRow.scope_id === input.scope_id)
+          ? currentRow.scope === input.scope && (!effectiveScopeID || currentRow.scope_id === effectiveScopeID)
           : currentRow.scope === "global" ||
             (currentRow.scope === "projects" && currentRow.scope_id === input.current_project_id) ||
             (currentRow.scope === "sessions" && currentRow.scope_id === input.current_session_id)
-        if (!scopeAllowed || (input.scope_id && currentRow.scope_id !== input.scope_id) || (input.type && currentRow.type !== input.type)) continue
+        if (!scopeAllowed || (effectiveScopeID && currentRow.scope_id !== effectiveScopeID) || (input.type && currentRow.type !== input.type)) continue
         if (seenSemanticPaths.has(canonicalPath)) continue
         seenSemanticPaths.add(canonicalPath)
         const existing = merged.get(canonicalPath)
