@@ -1,7 +1,8 @@
-Search history when you need details from earlier sessions: original wording,
-tool arguments/results, debugging chronology, or details a curated memory may
-have summarized. BM25 plus local semantic retrieval can find conceptual matches;
-if semantic retrieval is unavailable, search falls back to BM25. Exact IDs,
+Search history with BM25 and local embeddings; unavailable embeddings fall back to BM25.
+Use it for earlier wording, tool arguments/results, debugging chronology, or
+details a curated memory may have summarized. BM25 plus local semantic retrieval
+can find conceptual matches; if semantic retrieval is unavailable, search falls
+back to BM25. Exact IDs,
 paths, flags, symbols, hashes, and stack traces are best searched literally.
 
 Example calls:

@@ -12,6 +12,7 @@ import MEMORY_DESCRIPTION from "../../src/tool/memory.txt"
 import MEMORY_CHECKPOINT_DESCRIPTION from "../../src/tool/memory.checkpoint.txt"
 import HISTORY_DESCRIPTION from "../../src/tool/history.txt"
 import { withCheckpointDescription } from "../../src/tool/checkpoint-description"
+import { renderToolScriptDeclarations } from "../../src/tool/tool-script"
 import { provideTmpdirInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 
@@ -82,7 +83,7 @@ describe("semantic capability tool descriptions", () => {
         expect(memory.parameters.shape.query.description).toContain("BM25 fallback")
 
         expect(history.description).toContain("BM25 plus local semantic retrieval")
-        expect(history.description).toContain("falls back to BM25")
+        expect(history.description).toContain("fall back to BM25")
         expect(history.description).toContain("Their outcome is unknown")
         expect(history.description).not.toContain("search: FTS BM25 over")
         expect(history.description).toContain('{"operation":"search","query":"why the retry hit a timeout"')
@@ -94,6 +95,17 @@ describe("semantic capability tool descriptions", () => {
         expect(history.parameters.shape.query.description).toContain("local semantic retrieval")
         expect(history.parameters.shape.query.description).toContain("BM25 fallback")
         expect(history.description).toContain("Search and around\nreturn bounded summaries")
+
+        const compact = renderToolScriptDeclarations([memory, history])
+        for (const marker of ["Search curated memory", "Search history"]) {
+          const line = compact.split("\n").find((item) => item.includes(marker))
+          expect(line).toBeDefined()
+          expect(line).toContain("BM25")
+          expect(line).toContain("local embeddings")
+          expect(line).toContain("fall back to BM25")
+          const summary = line!.slice("  /** ".length, -" */".length)
+          expect(summary.length).toBeLessThanOrEqual(200)
+        }
       }),
     ),
   )

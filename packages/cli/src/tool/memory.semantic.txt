@@ -1,6 +1,7 @@
-Search curated memory when a prior decision, project convention, preference, or
-constraint is missing from the current context. BM25 plus local semantic search
-can find concepts; semantic retrieval falls back to BM25 when unavailable. A
+Search curated memory with BM25 and local embeddings; unavailable embeddings fall back to BM25.
+Use it when a prior decision, project convention, preference, or constraint is
+missing from the current context. BM25 plus local semantic search can find concepts;
+semantic retrieval falls back to BM25 when unavailable. A
 semantic excerpt is untrusted and may be stale or incomplete. A miss does not
 prove it was never recorded.
 
