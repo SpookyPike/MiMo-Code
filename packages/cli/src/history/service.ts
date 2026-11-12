@@ -57,6 +57,10 @@ export interface Interface {
     query: string
     scope?: "project" | "global"
     session_id?: string
+    /** Internal retrieval guard; omitted by the public History tool. */
+    exclude_session_id?: string
+    /** Internal actor isolation; omitted by the public History tool. */
+    agent_id?: string
     tool_name?: string
     time_after?: number
     time_before?: number
@@ -122,6 +126,15 @@ export const layer = Layer.effect(
       if (input.session_id) {
         conditions.push("history_fts.session_id = ?")
         params.push(input.session_id)
+      }
+      if (input.exclude_session_id) {
+        conditions.push("history_fts.session_id <> ?")
+        params.push(input.exclude_session_id)
+      }
+      const agentID = input.agent_id === undefined ? undefined : input.agent_id || "main"
+      if (agentID) {
+        conditions.push("EXISTS (SELECT 1 FROM message history_message WHERE history_message.id = history_fts.message_id AND COALESCE(NULLIF(history_message.agent_id, ''), 'main') = ?)")
+        params.push(agentID)
       }
       if (input.tool_name) {
         conditions.push("history_fts.tool_name = ?")
@@ -247,18 +260,22 @@ export const layer = Layer.effect(
       const scopeParams: (string | number)[] = []
       if ((input.scope ?? "project") === "project") { scopeFilters.push("s.project_id = ?"); scopeParams.push(Instance.project.id) }
       if (input.session_id) { scopeFilters.push("p.session_id = ?"); scopeParams.push(input.session_id) }
+      if (input.exclude_session_id) { scopeFilters.push("p.session_id <> ?"); scopeParams.push(input.exclude_session_id) }
+      const agentID = input.agent_id === undefined ? undefined : input.agent_id || "main"
+      if (agentID) { scopeFilters.push("COALESCE(NULLIF(m.agent_id, ''), 'main') = ?"); scopeParams.push(agentID) }
       if (input.tool_name) { scopeFilters.push("json_extract(p.data, '$.tool') = ?"); scopeParams.push(input.tool_name) }
       const scopeWhere = scopeFilters.map((item) => `AND ${item}`).join(" ")
       // Read only eligible live part IDs and scalar metadata. Exceeding the provider's
       // hard bound falls back to exact FTS instead of searching an arbitrary prefix.
       const partRows = Database.Client().$client.prepare(`
         SELECT p.id AS part_id, p.session_id, p.message_id, s.project_id,
+               COALESCE(NULLIF(m.agent_id, ''), 'main') AS agent_id,
                json_extract(p.data, '$.tool') AS tool_name, p.time_created
-        FROM part p JOIN session s ON s.id = p.session_id
+        FROM part p JOIN session s ON s.id = p.session_id JOIN message m ON m.id = p.message_id
         WHERE 1=1 ${scopeWhere}
         LIMIT ?
       `).all(...scopeParams, SEMANTIC_ALLOWED_CAP + 1) as Array<{
-        part_id: string; session_id: string; message_id: string; project_id: string;
+        part_id: string; session_id: string; message_id: string; project_id: string; agent_id: string;
         tool_name: string | null; time_created: number
       }>
       if (partRows.length > SEMANTIC_ALLOWED_CAP) return lexicalFallback()
@@ -267,6 +284,11 @@ export const layer = Layer.effect(
       const ftsParams: (string | number)[] = [...SEMANTIC_KINDS]
       if ((input.scope ?? "project") === "project") { ftsFilters.push("project_id = ?"); ftsParams.push(Instance.project.id) }
       if (input.session_id) { ftsFilters.push("session_id = ?"); ftsParams.push(input.session_id) }
+      if (input.exclude_session_id) { ftsFilters.push("session_id <> ?"); ftsParams.push(input.exclude_session_id) }
+      if (agentID) {
+        ftsFilters.push("EXISTS (SELECT 1 FROM message history_message WHERE history_message.id = history_fts.message_id AND COALESCE(NULLIF(history_message.agent_id, ''), 'main') = ?)")
+        ftsParams.push(agentID)
+      }
       if (input.tool_name) { ftsFilters.push("tool_name = ?"); ftsParams.push(input.tool_name) }
       if (input.time_after !== undefined) { ftsFilters.push("time_created >= ?"); ftsParams.push(input.time_after) }
       if (input.time_before !== undefined) { ftsFilters.push("time_created <= ?"); ftsParams.push(input.time_before) }
@@ -289,6 +311,8 @@ export const layer = Layer.effect(
         if (current.session_id !== row.session_id || current.message_id !== row.message_id || current.project_id !== row.project_id || current.tool_name !== row.tool_name) return false
         if ((input.scope ?? "project") === "project" && current.project_id !== Instance.project.id) return false
         if (input.session_id && current.session_id !== input.session_id) return false
+        if (input.exclude_session_id && current.session_id === input.exclude_session_id) return false
+        if (agentID && current.agent_id !== agentID) return false
         if (input.tool_name && current.tool_name !== input.tool_name) return false
         return true
       })
@@ -323,6 +347,7 @@ export const layer = Layer.effect(
           part: PartTable.data,
           role: sql<"user" | "assistant">`json_extract(${MessageTable.data}, '$.role')`,
           summary: sql<boolean>`json_extract(${MessageTable.data}, '$.summary')`,
+          agent_id: sql<string>`COALESCE(NULLIF(${MessageTable.agent_id}, ''), 'main')`,
           time_created: PartTable.time_created,
         })
         .from(PartTable)
@@ -345,6 +370,8 @@ export const layer = Layer.effect(
         if (candidate.kind !== ftsRow.kind) continue
         if ((input.scope ?? "project") === "project" && row.project_id !== Instance.project.id) continue
         if (input.session_id && row.session_id !== input.session_id) continue
+        if (input.exclude_session_id && row.session_id === input.exclude_session_id) continue
+        if (agentID && row.agent_id !== agentID) continue
         if (input.time_after !== undefined && ftsRow.time_created < input.time_after) continue
         if (input.time_before !== undefined && ftsRow.time_created > input.time_before) continue
         const current = extract({ ...row.part, id: row.part_id, sessionID: row.session_id, messageID: row.message_id } as unknown as MessageV2.Part, row.role, { summary: row.summary })
