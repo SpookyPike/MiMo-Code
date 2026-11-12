@@ -44,6 +44,75 @@ if MIMO_BUN_BIN="$bun_bin" "$build_script" --ref HEAD \
   exit 1
 fi
 
+# Exercise the full build-script path with a controlled fake Bun. It creates a
+# fake compiled artifact and invokes its --version smoke command, recording the
+# environment of both processes so host config/cache roots cannot be touched.
+fake_reference="$tmp/fake-reference"
+mkdir -p "$fake_reference/node_modules/@opentui/core" \
+  "$fake_reference/packages/cli/node_modules/@opentui/core" \
+  "$fake_reference/packages/cli/src/provider" "$tmp/build-tmp"
+printf 'export const snapshot = {}\n' >"$fake_reference/packages/cli/src/provider/models-snapshot.js"
+cat >"$tmp/fake-bun" <<'FAKE_BUN'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == --version ]]; then
+  printf '1.3.14\n'
+  exit 0
+fi
+if [[ "${1:-}" == -e ]]; then
+  printf 'export\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$HOME" "$TMPDIR" "$MIMOCODE_HOME" "$MIMOCODE_CONFIG_DIR" "$MIMOCODE_DB" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$SEMINDEX_HOME" "$SEMINDEX_DB" "$SEMINDEX_MEMORY_DIR" "$MIMOCODE_SEMANTIC_ENABLED" "$MIMOCODE_SEMANTIC_INJECT" "$MIMOCODE_CONFIG" "$MIMOCODE_CONFIG_CONTENT" "$MIMOCODE_CONFIG_DEFAULTS" >>"$MIMO_EXPERIMENT_TEST_LOG"
+  printf '{"synthetic":true}\n' >"$MIMO_MODELS_CATALOG_OUT"
+  exit 0
+fi
+if [[ "${1:-}" == script/build.ts ]]; then
+  [[ "${2:-}" == --single && "${3:-}" == --skip-install ]]
+  printf 'build\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$HOME" "$TMPDIR" "$MIMOCODE_HOME" "$MIMOCODE_CONFIG_DIR" "$MIMOCODE_DB" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$SEMINDEX_HOME" "$SEMINDEX_DB" "$SEMINDEX_MEMORY_DIR" "$MIMOCODE_SEMANTIC_ENABLED" "$MIMOCODE_SEMANTIC_INJECT" "$MIMOCODE_CONFIG" "$MIMOCODE_CONFIG_CONTENT" "$MIMOCODE_CONFIG_DEFAULTS" >>"$MIMO_EXPERIMENT_TEST_LOG"
+  binary="$PWD/dist/mimocode-linux-x64/bin/mimo"
+  mkdir -p "$(dirname "$binary")"
+  cat >"$binary" <<'FAKE_BINARY'
+#!/usr/bin/env bash
+if [[ "${1:-}" == --version ]]; then
+  printf 'smoke\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$HOME" "$TMPDIR" "$MIMOCODE_HOME" "$MIMOCODE_CONFIG_DIR" "$MIMOCODE_DB" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$SEMINDEX_HOME" "$SEMINDEX_DB" "$SEMINDEX_MEMORY_DIR" "$MIMOCODE_SEMANTIC_ENABLED" "$MIMOCODE_SEMANTIC_INJECT" "$MIMOCODE_CONFIG" "$MIMOCODE_CONFIG_CONTENT" "$MIMOCODE_CONFIG_DEFAULTS" >>"$MIMO_EXPERIMENT_TEST_LOG"
+fi
+FAKE_BINARY
+  printf '# compiled marker: <!-- mimo-local:codex-run-contract -->\n# contract: %s\n' "$MIMO_CODEX_CONTRACT" >>"$binary"
+  chmod 755 "$binary"
+  "$binary" --version
+  exit 0
+fi
+printf 'unexpected fake Bun arguments: %s\n' "$*" >&2
+exit 2
+FAKE_BUN
+chmod 755 "$tmp/fake-bun"
+printf 'Synthetic build-test contract.\n' >"$tmp/fake-contract.md"
+MIMO_BUN_BIN="$tmp/fake-bun" MIMO_CODEX_CONTRACT="$tmp/fake-contract.md" \
+  MIMO_NODE_MODULES_DIR="$fake_reference/node_modules" \
+  MIMO_EXPERIMENT_TEST_LOG="$tmp/build-env.tsv" TMPDIR="$tmp/build-tmp" \
+  HOME="$tmp/host-home" XDG_CONFIG_HOME="$tmp/host-config" \
+  XDG_DATA_HOME="$tmp/host-data" XDG_CACHE_HOME="$tmp/host-cache" XDG_STATE_HOME="$tmp/host-state" \
+  MIMOCODE_HOME="$tmp/host-mimocode" MIMOCODE_CONFIG_DIR="$tmp/host-config-dir" \
+  MIMOCODE_DB="$tmp/host.db" MIMOCODE_CONFIG="$tmp/host-config-file" \
+  MIMOCODE_CONFIG_CONTENT='{"host_config":true}' MIMOCODE_CONFIG_DEFAULTS='{"host_defaults":true}' \
+  "$build_script" --ref HEAD --artifact-dir "$tmp/experiment-artifact" \
+    --reference-checkout "$fake_reference" \
+    >"$tmp/fake-build.out"
+python3 - "$tmp/build-env.tsv" "$tmp/build-tmp" "$tmp" <<'CHECK_BUILD_ENV'
+import pathlib, sys
+log, scratch_root, host_root = map(pathlib.Path, sys.argv[1:])
+rows = [line.rstrip("\n").split("\t") for line in log.read_text().splitlines()]
+assert [row[0] for row in rows] == ["export", "build", "smoke"], rows
+for row in rows:
+    _, home, tmp, mimo, config, db, xdg_config, xdg_data, xdg_cache, xdg_state, semindex_home, semindex_db, memory_dir, enabled, inject, config_file, config_content, config_defaults = row
+    for value in (home, tmp, mimo, config, db, xdg_config, xdg_data, xdg_cache, xdg_state, semindex_home, semindex_db, memory_dir):
+        assert pathlib.Path(value).is_relative_to(scratch_root), row
+    assert enabled == inject == "false", row
+    assert config_file == config_content == config_defaults == "", row
+    host_paths = [host_root / name for name in ("host-home", "host-config", "host-data", "host-cache", "host-mimocode", "host.db")]
+    assert not any(value.startswith(str(host)) for value in row for host in host_paths), row
+CHECK_BUILD_ENV
+[[ -x "$tmp/experiment-artifact/mimo-embedding" ]]
+grep -q '^channel=embedding-experiment$' "$tmp/experiment-artifact/build-info.txt"
+
 # A fake executable reports only whether a synthetic password matches; it
 # never prints the password value. The launcher itself must not reveal it.
 fixture="$tmp/launcher"

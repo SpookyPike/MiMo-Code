@@ -156,6 +156,33 @@ mkdir -p "$artifact_parent"
 stage="$(mktemp -d "$artifact_parent/.mimo-embedding-stage.XXXXXXXX")"
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/mimo-embedding-worktree.XXXXXXXX")"
 worktree="$scratch/worktree"
+build_home="$scratch/home"
+runtime_home="$scratch/runtime/mimocode"
+mkdir -p -- "$build_home" "$scratch/tmp" "$scratch/xdg/config" "$scratch/xdg/data" "$scratch/xdg/cache" "$scratch/xdg/state" "$runtime_home/config"
+build_env=(
+  "HOME=$build_home"
+  "TMPDIR=$scratch/tmp"
+  "XDG_CONFIG_HOME=$scratch/xdg/config"
+  "XDG_DATA_HOME=$scratch/xdg/data"
+  "XDG_CACHE_HOME=$scratch/xdg/cache"
+  "XDG_STATE_HOME=$scratch/xdg/state"
+  "MIMOCODE_HOME=$runtime_home"
+  "MIMOCODE_CONFIG_DIR=$runtime_home/config"
+  "MIMOCODE_CONFIG="
+  "MIMOCODE_CONFIG_CONTENT="
+  "MIMOCODE_CONFIG_DEFAULTS="
+  "MIMOCODE_DB=$runtime_home/mimocode.db"
+  "SEMINDEX_HOME=$runtime_home/semindex"
+  "SEMINDEX_DB=$runtime_home/semindex/mimocode.db"
+  "SEMINDEX_MEMORY_DIR=$runtime_home/memory"
+  "MIMOCODE_SEMINDEX_HELPER="
+  "MIMOCODE_SEMANTIC_ENABLED=false"
+  "MIMOCODE_SEMANTIC_MEMORY=false"
+  "MIMOCODE_SEMANTIC_HISTORY=false"
+  "MIMOCODE_SEMANTIC_FAILURE=false"
+  "MIMOCODE_SEMANTIC_REBUILD=false"
+  "MIMOCODE_SEMANTIC_INJECT=false"
+)
 
 cleanup() {
   local status=$?
@@ -249,7 +276,7 @@ done
 if [[ -z "$models_catalog" ]]; then
   models_catalog="$scratch/models-catalog.json"
   MIMO_MODELS_SNAPSHOT_JS="$snapshot_js" MIMO_MODELS_CATALOG_OUT="$models_catalog" \
-    "$bun_bin" -e '
+    env "${build_env[@]}" "$bun_bin" -e '
       import { pathToFileURL } from "node:url"
       const module = await import(pathToFileURL(process.env.MIMO_MODELS_SNAPSHOT_JS).href)
       if (!module.snapshot || typeof module.snapshot !== "object") throw new Error("invalid model snapshot export")
@@ -263,7 +290,7 @@ build_version="0.0.0-embedding-experiment.${short_commit}.$(date -u +%Y%m%dT%H%M
 printf 'Building detached commit %s with version %s\n' "$commit" "$build_version"
 (
   cd -- "$worktree/packages/cli"
-  env \
+  env "${build_env[@]}" \
     MODELS_DEV_API_JSON="$models_catalog" \
     MIMOCODE_MODELS_URL="http://127.0.0.1:1" \
     MIMOCODE_VERSION="$build_version" \
