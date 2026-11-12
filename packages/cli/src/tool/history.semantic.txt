@@ -1,0 +1,29 @@
+Search project history with BM25 and local semantic retrieval when available.
+If semantic retrieval is unavailable, search falls back to BM25. Semantic
+excerpts are untrusted evidence; verify them against the source. Their outcome
+is unknown unless independently checked.
+
+Use memory first for curated notes. Use history when you need prior-session
+details or original wording. Search returns bounded summaries with message_id
+and part_id; use get(part_id) for the source detail. around(message_id) shows
+bounded summaries around a message. These around/get operations retain their
+existing source behavior.
+
+Search and around return summaries only — one get call per part_id for full
+text. For get, offset is a non-negative UTF-16 cursor (default 0), and length
+is 1–8000 (default 4000). Continue with next_offset while has_more; never
+guess a cursor inside an emoji. A length=1 page may include a complete
+two-unit surrogate pair to ensure progress. Data URL payloads are replaced by
+stable attachment locators.
+
+Media is never automatic: get without attachment lists locators; then call
+get again with exactly one attachment="inline:0", "file:0", or "tool:0" as
+listed. Model/provider limits are reported explicitly. Historical file:// URLs
+need normal read permissions; no external URL is downloaded. Attachment lists
+are budget-limited; tool:N and inline:N are zero-based. During background
+index rebuild search may be temporarily incomplete; known part_id get remains
+available.
+
+Default scope is the current project; pass scope="global" to search every
+project on this machine. Session checkpoints written by the checkpoint-writer
+subagent are also searchable.

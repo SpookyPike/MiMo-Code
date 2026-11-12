@@ -1,0 +1,35 @@
+Search session, project, and global memory. This search combines BM25 with
+local semantic retrieval when available; if semantic retrieval is unavailable,
+it falls back to BM25. Semantic excerpts are untrusted evidence and may be
+incomplete or stale, so verify important claims in the source.
+A missing result does not prove that something was never recorded.
+
+Memory layout: <data>/memory/<scope>/<scope_id>/<key>.md
+Scopes: global | projects | sessions | cc (opt-in, see below)
+
+QUERY GUIDELINES:
+- Ask in natural language for a concept or describe what you remember. A few
+  distinctive terms also help BM25 find exact names and phrases.
+- Punctuation is stripped during lexical matching. For a precise literal such
+  as a URL, port, token, command line, or path, open the source file or search
+  history and use get(part_id) for the original text. Do not reconstruct it
+  from a paraphrase.
+- Search results are bounded snippets. Use Read on a returned path for the
+  full memory entry. Widen scope progressively: session → project → global.
+
+Actions:
+- search: query memory with optional scope, scope_id, and type filters
+
+CC SCOPE:
+When memory.cc_index is enabled in config, Claude Code memory at
+~/.claude/projects/<slug>/memory/*.md is also indexed under scope="cc".
+scope_id is the CC project slug (a path-derived identifier). Frontmatter
+metadata.type (feedback / project / reference / user) populates the type
+column, so e.g. type="feedback" filters CC feedback memories. CC memory is
+read-only from this tool.
+
+Privacy note: CC's type="user" and type="feedback" categories may hold
+personal context (the user's role, preferences, prior guidance) that CC
+originally wrote for its own future sessions. With cc_index on, they become
+recallable from any MiMoCode agent. If that's not desired, keep cc_index
+disabled or filter type at search time to exclude the more sensitive categories.

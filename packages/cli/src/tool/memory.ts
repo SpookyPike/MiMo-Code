@@ -4,6 +4,7 @@ import { Memory } from "@/memory"
 import * as SemanticCandidates from "@/semantic/candidates"
 import { Instance } from "@/project/instance"
 import DESCRIPTION from "./memory.txt"
+import DESCRIPTION_SEMANTIC from "./memory.semantic.txt"
 import DESCRIPTION_CHECKPOINT from "./memory.checkpoint.txt"
 import { withCheckpointDescription } from "./checkpoint-description"
 import * as Tool from "./tool"
@@ -35,9 +36,15 @@ export const MemoryTool = Tool.define(
   "memory",
   Effect.gen(function* () {
     const memory = yield* Memory.Service
+    const semanticDescriptionEnabled = SemanticCandidates.enabled("memory")
+    const toolParameters = semanticDescriptionEnabled
+      ? parameters.extend({
+          query: z.string().describe("Search scoped memory with BM25 and local semantic retrieval when available; otherwise BM25 fallback."),
+        })
+      : parameters
     return {
-      description: withCheckpointDescription(DESCRIPTION, DESCRIPTION_CHECKPOINT),
-      parameters,
+      description: withCheckpointDescription(semanticDescriptionEnabled ? DESCRIPTION_SEMANTIC : DESCRIPTION, DESCRIPTION_CHECKPOINT),
+      parameters: toolParameters,
       execute: (args: z.infer<typeof parameters>, ctx) =>
         Effect.gen(function* () {
           const searchInput = {

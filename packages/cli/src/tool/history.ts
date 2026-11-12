@@ -5,6 +5,7 @@ import { Provider } from "@/provider"
 import { routeToolAttachment } from "@/session/tool-attachment"
 import { cleanDataUrls, page } from "@/history/media"
 import DESCRIPTION from "./history.txt"
+import DESCRIPTION_SEMANTIC from "./history.semantic.txt"
 import * as Tool from "./tool"
 import * as Semantic from "../semantic/candidates"
 
@@ -137,9 +138,15 @@ export const HistoryTool = Tool.define(
   Effect.gen(function* () {
     const history = yield* History.Service
     const provider = yield* Provider.Service
+    const semanticDescriptionEnabled = Semantic.enabled("history")
+    const toolParameters = semanticDescriptionEnabled
+      ? parameters.extend({
+          query: z.string().optional().describe("Search project-scoped history with BM25 and local semantic retrieval when available; otherwise BM25 fallback."),
+        })
+      : parameters
     return {
-      description: DESCRIPTION,
-      parameters,
+      description: semanticDescriptionEnabled ? DESCRIPTION_SEMANTIC : DESCRIPTION,
+      parameters: toolParameters,
       execute: (args: z.infer<typeof parameters>, ctx) =>
         Effect.gen(function* () {
           const reply = (output: string, count = 0, truncated = false, vectorSemanticHits = 0) => ({
