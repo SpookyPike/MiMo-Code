@@ -259,7 +259,15 @@ export const ActorTool = Tool.define(
         // primary agent type and are unaffected; system-spawned agents keep the
         // full surface because their authority is the actor.tools whitelist.
         const caller = yield* agent.get(ctx.agent)
-        if (caller?.mode === "subagent" && !SYSTEM_SPAWNED_AGENT_TYPES.has(caller.name)) {
+        // handleSubtask is a trusted runtime dispatch whose context.agent names
+        // the requested child. Its private context marker does not relax the
+        // send-only contract for model calls, even when bypassAgentCheck is set.
+        const trustedInternalSubtaskDispatch = ctx.extra?.trustedInternalSubtaskDispatch === true
+        if (
+          !trustedInternalSubtaskDispatch &&
+          caller?.mode === "subagent" &&
+          !SYSTEM_SPAWNED_AGENT_TYPES.has(caller.name)
+        ) {
           if (op.action !== "send") {
             return yield* Effect.fail(
               new RecoverableError(

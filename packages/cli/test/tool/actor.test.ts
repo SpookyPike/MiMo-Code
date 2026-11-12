@@ -72,6 +72,39 @@ describe("Actor tool fromExec guard", () => {
     ),
   )
 
+  it.live("subagent actor.run stays denied without the trusted internal subtask marker", () =>
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const { chat, assistant } = yield* seed()
+        const tool = yield* ActorTool
+        const def = yield* tool.init()
+        const exit = yield* Effect.exit(def.execute(
+          {
+            operation: {
+              action: "run",
+              description: "model-invoked nested delegation",
+              prompt: "must remain blocked",
+              subagent_type: "general",
+            },
+          },
+          {
+            sessionID: chat.id,
+            messageID: assistant.id,
+            agent: "general",
+            abort: new AbortController().signal,
+            extra: { bypassAgentCheck: true },
+            messages: [],
+            metadata: () => Effect.void,
+            ask: () => Effect.void,
+          },
+        ))
+
+        expect(exit._tag).toBe("Failure")
+        if (exit._tag === "Failure") expect(String(exit.cause)).toContain("Subagents can only use actor send")
+      }),
+    ),
+  )
+
   it.live("subagent calling send via exec is allowed", () =>
     provideTmpdirInstance(() =>
       Effect.gen(function* () {

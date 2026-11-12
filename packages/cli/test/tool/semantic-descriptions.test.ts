@@ -96,7 +96,10 @@ describe("semantic capability tool descriptions", () => {
         expect(history.parameters.shape.query.description).toContain("BM25 fallback")
         expect(history.description).toContain("Search and around\nreturn bounded summaries")
 
-        const compact = renderToolScriptDeclarations([memory, history])
+        const compact = renderToolScriptDeclarations([
+          { ...memory, id: "memory" },
+          { ...history, id: "history" },
+        ])
         for (const marker of ["Search curated memory", "Search history"]) {
           const line = compact.split("\n").find((item) => item.includes(marker))
           expect(line).toBeDefined()
