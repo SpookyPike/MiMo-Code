@@ -6,6 +6,8 @@ import { InstanceState } from "../effect"
 import { extract } from "./extract"
 import { makeResolver, type Resolver } from "./resolve"
 import { deleteHistoryRows, upsertHistoryBody } from "./chunk-write"
+import { basePartId } from "./chunk"
+import { Event } from "./events"
 import { Log } from "../util"
 
 const log = Log.create({ service: "history.writer" })
@@ -38,7 +40,7 @@ export const layer: Layer.Layer<Service, never, Bus.Service> = Layer.effect(
         yield* Effect.forever(
           Effect.gen(function* () {
             const job = yield* Queue.take(queue)
-            yield* handle(job, resolver).pipe(
+            yield* handle(job, resolver, bus).pipe(
               Effect.catchCause((cause) => Effect.sync(() => log.warn("write failed", { cause: String(cause) }))),
             )
           }),
@@ -56,9 +58,16 @@ export const layer: Layer.Layer<Service, never, Bus.Service> = Layer.effect(
   }),
 )
 
-function handle(job: Job, resolver: Resolver) {
+function handle(job: Job, resolver: Resolver, bus: Bus.Interface) {
+  // The event marks a completed lexical write, so a semantic consumer that
+  // reads the row after it cannot race the queue.
+  const indexed = (partID: string, deleted: boolean) =>
+    bus.publish(Event.Indexed, { partID: basePartId(partID), deleted })
   if (job.type === "delete") {
-    return Effect.sync(() => Database.use((db) => deleteHistoryRows(db, job.partID)))
+    return Effect.gen(function* () {
+      yield* Effect.sync(() => Database.use((db) => deleteHistoryRows(db, job.partID)))
+      yield* indexed(job.partID, true)
+    })
   }
   return Effect.gen(function* () {
     const part = job.part
@@ -66,7 +75,8 @@ function handle(job: Job, resolver: Resolver) {
     const summary = yield* resolver.summary(part.messageID)
     const extracted = extract(part, role, { summary })
     if (!extracted) {
-      Database.use((db) => deleteHistoryRows(db, part.id))
+      yield* Effect.sync(() => Database.use((db) => deleteHistoryRows(db, part.id)))
+      yield* indexed(part.id, true)
       return
     }
     // Preview budget is applied in extract() on original text (D7).
@@ -84,5 +94,6 @@ function handle(job: Job, resolver: Resolver) {
         time_created: job.time,
       }),
     )
+    yield* indexed(part.id, false)
   })
 }

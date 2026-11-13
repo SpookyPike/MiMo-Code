@@ -9,6 +9,7 @@ import { MessageV2 } from "../../src/session/message-v2"
 import { SessionID } from "../../src/session/schema"
 import { History } from "../../src/history"
 import * as Writer from "../../src/history/writer"
+import { Event as HistoryIndexEvent } from "../../src/history/events"
 import { Instance } from "../../src/project/instance"
 import { provideTmpdirInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
@@ -160,6 +161,47 @@ describe("History.Writer", () => {
           db.select().from(HistoryFtsTable).where(eq(HistoryFtsTable.part_id, "prt_w3")).get(),
         )
         expect(row).toBeUndefined()
+      }),
+    ),
+  )
+})
+
+describe("History.Writer index event", () => {
+  it.live("publishes Indexed only after the row is written or removed", () =>
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sessionID = seedSession()
+        const writer = yield* Writer.Service
+        yield* writer.init()
+        const bus = yield* Bus.Service
+        const seen: Array<{ partID: string; deleted: boolean; row: boolean }> = []
+        yield* bus.subscribeCallback(HistoryIndexEvent.Indexed, (evt) => {
+          const row = Database.use((db) =>
+            db.select().from(HistoryFtsTable).where(eq(HistoryFtsTable.part_id, evt.properties.partID)).get(),
+          )
+          seen.push({ partID: evt.properties.partID, deleted: evt.properties.deleted, row: !!row })
+        })
+
+        yield* bus.publish(MessageV2.Event.PartUpdated, {
+          sessionID: sessionID as any,
+          part: {
+            id: "prt_w_idx",
+            sessionID: sessionID,
+            messageID: "msg_t",
+            type: "text",
+            text: "indexed text long enough to be written to the lexical index",
+          } as any,
+          time: Date.now(),
+        })
+        yield* Effect.sleep("200 millis")
+        expect(seen).toEqual([{ partID: "prt_w_idx", deleted: false, row: true }])
+
+        yield* bus.publish(MessageV2.Event.PartRemoved, { sessionID: sessionID as any, messageID: "msg_t" as any, partID: "prt_w_idx" as any })
+        yield* Effect.sleep("200 millis")
+        expect(seen).toEqual([
+          { partID: "prt_w_idx", deleted: false, row: true },
+          { partID: "prt_w_idx", deleted: true, row: false },
+        ])
       }),
     ),
   )

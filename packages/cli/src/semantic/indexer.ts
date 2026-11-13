@@ -1,27 +1,29 @@
 /**
  * Keeps the optional semantic index level with the lexical writers.
  *
- * The lexical row is written first: the history writer's queue for `traj`, the
- * write/edit tools for `memory`. This service only observes those completed
- * writes, coalesces the affected sources, and asks the operator-provided updater
- * to re-embed exactly those sources. It never runs on the search path, never
- * blocks a turn, and never infers deletions from absence.
+ * The lexical row is written first: the history writer publishes
+ * `History.Event.Indexed` after its row lands, and the write/edit tools publish
+ * `File.Event.Edited` for memory files. This watcher only observes those
+ * completed writes, coalesces the affected sources, and asks the
+ * operator-provided updater to re-embed exactly those sources. It never runs on
+ * the search path, never blocks a turn, and never infers deletions from absence.
  */
 import { Effect, Option, Queue } from "effect"
 import { spawn } from "node:child_process"
+import fs from "node:fs"
 import path from "path"
 import { Bus } from "@/bus"
 import { File } from "@/file"
-import { basePartId } from "@/history/chunk"
-import { MessageV2 } from "@/session/message-v2"
+import { Event as HistoryEvent } from "@/history/events"
 import { Global } from "@/global"
 import { Log } from "@/util"
 
 const log = Log.create({ service: "semantic.indexer" })
-let started = false
 
 /** Quiet period after the last observed write before a flush is spawned. */
 const DEBOUNCE = "3 seconds"
+/** Backoff before a batch whose updater run failed is offered again. */
+const RETRY = "60 seconds"
 /** Above this many targets a targeted run costs more than one full reconcile. */
 export const MAX_TARGETS = 400
 const TIMEOUT_MS = 180_000
@@ -29,6 +31,11 @@ const TIMEOUT_MS = 180_000
 export type Corpus = "memory" | "traj"
 export type Plan = { corpus: Corpus; sources: Set<string>; drops: Set<string> }
 type Job = { corpus: Corpus; source: string; drop: boolean }
+
+// One queue and one worker per process: the corpora are global, while Bus
+// subscriptions are per project instance, so every instance feeds the same queue.
+let queue: Queue.Queue<Job> | undefined
+let worker = false
 
 export function enabled(): boolean {
   return (
@@ -53,30 +60,44 @@ export function memoryRoot(): string {
   return path.join(Global.Path.data, "memory")
 }
 
-/** The memory corpus source for a written file, or undefined when it is not one. */
+function real(value: string): string {
+  try {
+    return fs.realpathSync(value)
+  } catch {
+    return value
+  }
+}
+
+/**
+ * The memory corpus source for a written file, or undefined when it is not one.
+ * The containment check uses the real path so a symlink inside the memory tree
+ * cannot widen the corpus to content outside it.
+ */
 export function memorySource(file: string): string | undefined {
-  const root = path.resolve(memoryRoot())
   const resolved = path.resolve(file)
-  if (resolved !== root && !resolved.startsWith(root + path.sep)) return undefined
-  return resolved.endsWith(".md") ? resolved : undefined
+  if (!resolved.endsWith(".md")) return undefined
+  const root = real(path.resolve(memoryRoot()))
+  const target = real(resolved)
+  if (target !== root && !target.startsWith(root + path.sep)) return undefined
+  return resolved
 }
 
 /** Run the updater and wait for it, so one corpus never has two writers. */
-async function run(argv: string[]): Promise<void> {
+async function run(argv: string[]): Promise<boolean> {
   const updater = process.env.MIMOCODE_SEMINDEX_UPDATER
-  if (!updater || argv.length === 0) return
-  await new Promise<void>((resolve) => {
+  if (!updater || argv.length === 0) return true
+  return await new Promise<boolean>((resolve) => {
     const child = spawn(process.env.PYTHON ?? "python3", [updater, ...argv], { stdio: "ignore" })
     const timer = setTimeout(() => child.kill("SIGKILL"), TIMEOUT_MS)
-    const done = () => {
+    const done = (ok: boolean) => {
       clearTimeout(timer)
-      resolve()
+      resolve(ok)
     }
     child.on("error", (error) => {
       log.debug("semantic updater failed to start", { error: String(error) })
-      done()
+      done(false)
     })
-    child.on("exit", done)
+    child.on("exit", (code) => done(code === 0))
   })
 }
 
@@ -96,50 +117,65 @@ export function plan(jobs: Job[]): Plan[] {
   return [...plans.values()]
 }
 
-const drain = (queue: Queue.Queue<Job>, first: Job) =>
+const drain = (jobs: Queue.Queue<Job>, first: Job) =>
   Effect.gen(function* () {
-    const jobs = [first]
+    const batch = [first]
     // Trailing debounce: keep waiting while writes keep arriving, so a burst of
     // parts becomes one flush instead of one flush per part.
     while (true) {
-      const before = jobs.length
+      const before = batch.length
       yield* Effect.sleep(DEBOUNCE)
       while (true) {
-        const next = yield* Queue.poll(queue)
+        const next = yield* Queue.poll(jobs)
         if (Option.isNone(next)) break
-        jobs.push(next.value)
+        batch.push(next.value)
       }
-      if (jobs.length === before) break
+      if (batch.length === before) break
     }
-    for (const item of plan(jobs)) yield* Effect.promise(() => run(args(item)))
+    const failed = new Set<Corpus>()
+    for (const item of plan(batch)) {
+      const ok = yield* Effect.promise(() => run(args(item)))
+      if (!ok) failed.add(item.corpus)
+    }
+    if (failed.size === 0) return
+    // The batch is not lost: a transient lock or model failure is retried, and a
+    // permanent one keeps the previous generation published while it retries.
+    log.warn("semantic update failed; retrying", { corpora: [...failed].join(",") })
+    yield* Effect.sleep(RETRY)
+    for (const job of batch) if (failed.has(job.corpus)) Queue.offerUnsafe(jobs, job)
   })
 
 /**
- * Long-running watcher, forked detached from the instance bootstrap. It starts
- * once per process: the corpora it maintains are global, not per project.
+ * Subscribe this instance's bus and start the shared worker on first use.
+ * Forked detached from the instance bootstrap; inert without the gates.
  */
 export const start: Effect.Effect<void, never, Bus.Service> = Effect.gen(function* () {
-  if (started || !enabled()) return
-  started = true
+  if (!enabled()) return
   const bus = yield* Bus.Service
-  const queue = yield* Queue.unbounded<Job>()
+  if (!queue) queue = yield* Queue.unbounded<Job>()
+  const jobs = queue
   yield* bus.subscribeCallback(File.Event.Edited, (evt) => {
     const source = memorySource(evt.properties.file)
-    if (source) Queue.offerUnsafe(queue, { corpus: "memory", source, drop: false })
+    if (source) Queue.offerUnsafe(jobs, { corpus: "memory", source, drop: false })
   })
-  yield* bus.subscribeCallback(MessageV2.Event.PartUpdated, (evt) => {
-    Queue.offerUnsafe(queue, { corpus: "traj", source: basePartId(evt.properties.part.id), drop: false })
+  yield* bus.subscribeCallback(HistoryEvent.Indexed, (evt) => {
+    Queue.offerUnsafe(jobs, { corpus: "traj", source: evt.properties.partID, drop: evt.properties.deleted })
   })
-  yield* bus.subscribeCallback(MessageV2.Event.PartRemoved, (evt) => {
-    Queue.offerUnsafe(queue, { corpus: "traj", source: basePartId(evt.properties.partID), drop: true })
-  })
-  // Catch up on anything written while this process was not running. The full
-  // reconcile also prunes sources no targeted run can prove gone.
-  yield* Effect.promise(() => run(["update", "memory"]))
-  yield* Effect.promise(() => run(["update", "traj"]))
-  yield* Effect.forever(
+  if (worker) return
+  worker = true
+  yield* Effect.forkDetach(
     Effect.gen(function* () {
-      yield* drain(queue, yield* Queue.take(queue))
+      // Catch up on anything written while this process was not running. The
+      // full reconcile also prunes sources no targeted run can prove gone.
+      for (const corpus of ["memory", "traj"] as const) {
+        const ok = yield* Effect.promise(() => run(["update", corpus]))
+        if (!ok) log.warn("semantic catch-up failed", { corpus })
+      }
+      yield* Effect.forever(
+        Effect.gen(function* () {
+          yield* drain(jobs, yield* Queue.take(jobs))
+        }),
+      )
     }),
   )
 })
