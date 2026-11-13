@@ -105,7 +105,7 @@ python3 "$artifact_dir/semindex.py" update traj
 
 ## Write-driven maintenance
 
-When `MIMOCODE_SEMANTIC_INDEX` is enabled and the launcher supplied `MIMOCODE_SEMINDEX_UPDATER`, the running CLI keeps the index level with the lexical writers. It observes two completed writes and coalesces them: `File.Event.Edited` for files under the memory root, and the history writer's part updates and removals for trajectory rows. After a three-second quiet period it runs the updater for exactly the affected sources:
+When `MIMOCODE_SEMANTIC_INDEX` is enabled and the launcher supplied `MIMOCODE_SEMINDEX_UPDATER`, the running CLI keeps the index level with the lexical writers. It observes two completed writes and coalesces them: `File.Event.Edited` for files under the memory root, and `History.Event.Indexed`, which the history writer publishes only after its lexical row lands or is removed. After a three-second quiet period it runs the updater for exactly the affected sources:
 
 ```bash
 semindex.py update memory --source /path/to/MEMORY.md
