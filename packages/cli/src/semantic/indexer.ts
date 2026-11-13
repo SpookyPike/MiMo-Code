@@ -26,15 +26,15 @@ const DEBOUNCE = "3 seconds"
 const RETRY = "60 seconds"
 /** Upper bound on the debounce, so continuous writes still flush. */
 const MAX_WAIT_MS = 30_000
-/** Above this many targets a targeted run costs more than one full reconcile. */
+/** A batch is split into chunks of at most this many targets, one run each. */
 export const MAX_TARGETS = 400
-/** Consecutive failed attempts before a batch or a catch-up is given up. */
+/** Consecutive failed attempts before one chunk or the catch-up is given up. */
 const MAX_ATTEMPTS = 5
 const TIMEOUT_MS = 180_000
 
 export type Corpus = "memory" | "traj"
 export type Plan = { corpus: Corpus; sources: Set<string>; drops: Set<string> }
-export type Job = { corpus: Corpus; source: string; drop: boolean; seq: number }
+export type Job = { corpus: Corpus; source: string; drop: boolean; seq: number; attempts?: number }
 
 // One pending set and one worker per corpus: the corpora are global, while Bus
 // subscriptions are per project instance, so every instance feeds the same
@@ -46,7 +46,6 @@ type State = {
   worker: boolean
   catchUp: boolean
   catchUpAttempts: number
-  attempts: number
 }
 const states = new Map<Corpus, State>()
 let sequence = 0
@@ -59,38 +58,20 @@ export function enabled(): boolean {
   )
 }
 
-/**
- * Targeted argv per bounded chunk. A large batch is split instead of falling
- * back to a full reconcile, which can be impossible for an oversized corpus.
- */
-export function commands(plan: Plan): string[][] {
-  const sources = [...plan.sources]
-  const drops = [...plan.drops]
-  const out: string[][] = []
-  let source = 0
-  let drop = 0
-  while (source < sources.length || drop < drops.length) {
-    const argv = ["update", plan.corpus]
-    let room = MAX_TARGETS
-    while (source < sources.length && room > 0) {
-      argv.push("--source", sources[source++])
-      room -= 1
-    }
-    while (drop < drops.length && room > 0) {
-      argv.push("--drop", drops[drop++])
-      room -= 1
-    }
-    out.push(argv)
-  }
-  return out
+/** One targeted run for a plan, never widened to a full reconcile. */
+export function args(plan: Plan): string[] {
+  if (plan.sources.size + plan.drops.size === 0) return []
+  const argv = ["update", plan.corpus]
+  for (const source of plan.sources) argv.push("--source", source)
+  for (const source of plan.drops) argv.push("--drop", source)
+  return argv
 }
 
-/** Drop the decisions a failed attempt consumed, keeping anything newer. */
-export function abandon(pending: Map<string, Job>, batch: Job[]): void {
-  for (const job of batch) {
-    const current = pending.get(job.source)
-    if (current && current.seq <= job.seq) pending.delete(job.source)
-  }
+/** Bounded work unit: one chunk is one updater run, retried or abandoned alone. */
+export function chunks<T>(items: T[], size = MAX_TARGETS): T[][] {
+  const out: T[][] = []
+  for (let index = 0; index < items.length; index += size) out.push(items.slice(index, index + size))
+  return out
 }
 
 export function memoryRoot(): string {
@@ -175,43 +156,39 @@ const flush = (corpus: Corpus, state: State) =>
   Effect.gen(function* () {
     const batch = [...state.pending.values()]
     state.pending.clear()
-    const full = state.catchUp
-    const argv = full ? [["update", corpus]] : commands(plan(batch)[0] ?? { corpus, sources: new Set(), drops: new Set() })
-    if (argv.length === 0) return
-    let ok = true
-    for (const item of argv) {
-      ok = yield* Effect.promise(() => run(item))
-      if (!ok) break
-    }
-    if (ok) {
-      state.catchUp = false
-      state.catchUpAttempts = 0
-      state.attempts = 0
-      return
-    }
-    if (full) {
-      // A full reconcile can be permanently impossible (row, byte or chunk
-      // bound). Give up on it rather than starving targeted maintenance.
-      state.catchUpAttempts += 1
-      if (state.catchUpAttempts >= MAX_ATTEMPTS) {
+    let retry = false
+    if (state.catchUp) {
+      if (yield* Effect.promise(() => run(["update", corpus]))) {
         state.catchUp = false
-        log.warn("semantic catch-up abandoned", { corpus })
+        state.catchUpAttempts = 0
+      } else {
+        // A full reconcile can be permanently impossible (row, byte or chunk
+        // bound). Give up on it rather than starving targeted maintenance.
+        state.catchUpAttempts += 1
+        retry = true
+        if (state.catchUpAttempts >= MAX_ATTEMPTS) {
+          state.catchUp = false
+          log.warn("semantic catch-up abandoned", { corpus })
+        }
       }
-    } else {
-      state.attempts += 1
     }
-    // A retried job must not override a newer decision for the same source.
-    for (const job of batch) {
-      const current = state.pending.get(job.source)
-      if (!current || current.seq < job.seq) state.pending.set(job.source, job)
+    for (const chunk of chunks(batch)) {
+      const argv = args(plan(chunk)[0] ?? { corpus, sources: new Set(), drops: new Set() })
+      if (argv.length === 0) continue
+      if (yield* Effect.promise(() => run(argv))) continue
+      // Only this chunk's decisions are retried; the next chunk still runs.
+      retry = true
+      for (const job of chunk) {
+        const attempts = (job.attempts ?? 0) + 1
+        if (attempts >= MAX_ATTEMPTS) {
+          log.warn("semantic decision abandoned", { corpus, source: job.source })
+          continue
+        }
+        const current = state.pending.get(job.source)
+        if (!current || current.seq <= job.seq) state.pending.set(job.source, { ...job, attempts })
+      }
     }
-    if (state.attempts >= MAX_ATTEMPTS) {
-      // Abandon only the decisions this attempt consumed: writes received while
-      // the child was running stay queued for the next attempt.
-      log.warn("semantic update abandoned", { corpus })
-      abandon(state.pending, batch)
-      state.attempts = 0
-    }
+    if (!retry) return
     log.warn("semantic update failed; retrying", { corpus })
     yield* Effect.sleep(RETRY)
     Queue.offerUnsafe(state.wake, undefined)
@@ -255,7 +232,6 @@ export const start: Effect.Effect<void, never, Bus.Service> = Effect.gen(functio
       worker: false,
       catchUp: true,
       catchUpAttempts: 0,
-      attempts: 0,
     })
   }
   const memory = states.get("memory")!

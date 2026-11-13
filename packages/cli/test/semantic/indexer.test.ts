@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { abandon, commands, contained, enabled, MAX_TARGETS, memoryRoot, memorySource, plan, type Job } from "../../src/semantic/indexer"
+import { args, chunks, contained, enabled, MAX_TARGETS, memoryRoot, memorySource, plan, type Job } from "../../src/semantic/indexer"
 
 const keys = ["MIMOCODE_SEMANTIC_ENABLED", "MIMOCODE_SEMANTIC_INDEX", "MIMOCODE_SEMINDEX_UPDATER"] as const
 const original = Object.fromEntries(keys.map((key) => [key, process.env[key]]))
@@ -67,29 +67,22 @@ describe("semantic indexer planning", () => {
     expect([...(traj?.drops ?? [])]).toEqual([])
   })
 
-  test("emits targeted flags and splits a large batch instead of a full reconcile", () => {
-    expect(commands({ corpus: "memory", sources: new Set(), drops: new Set() })).toEqual([])
-    expect(commands({ corpus: "memory", sources: new Set(["/tmp/example/a.md"]), drops: new Set(["/tmp/example/b.md"]) })).toEqual([
-      ["update", "memory", "--source", "/tmp/example/a.md", "--drop", "/tmp/example/b.md"],
+  test("emits targeted flags and splits work into bounded chunks", () => {
+    expect(args({ corpus: "memory", sources: new Set(), drops: new Set() })).toEqual([])
+    expect(args({ corpus: "memory", sources: new Set(["/tmp/example/a.md"]), drops: new Set(["/tmp/example/b.md"]) })).toEqual([
+      "update",
+      "memory",
+      "--source",
+      "/tmp/example/a.md",
+      "--drop",
+      "/tmp/example/b.md",
     ])
 
-    const sources = new Set(Array.from({ length: MAX_TARGETS + 1 }, (_, index) => `/tmp/example/${index}.md`))
-    const split = commands({ corpus: "traj", sources, drops: new Set(["/tmp/example/dropped.md"]) })
+    const batch = Array.from({ length: MAX_TARGETS + 1 }, (_, index) => job(`/tmp/example/${index}.md`, false, index))
+    const split = chunks(batch)
     expect(split).toHaveLength(2)
-    expect(split[0]?.[0]).toBe("update")
-    expect(split[0]?.[1]).toBe("traj")
-    expect(split[0]?.filter((value) => value === "--source")).toHaveLength(MAX_TARGETS)
-    expect(split[1]).toEqual(["update", "traj", "--source", `/tmp/example/${MAX_TARGETS}.md`, "--drop", "/tmp/example/dropped.md"])
-  })
-
-  test("abandoning a failed attempt keeps newer decisions for the same source", () => {
-    const pending = new Map<string, Job>([
-      ["part-newer", job("part-newer", false, 9)],
-      ["part-failed", job("part-failed", false, 2)],
-      ["part-other", job("part-other", true, 4)],
-    ])
-    abandon(pending, [job("part-failed", false, 2), job("part-newer", false, 1)])
-    expect([...pending.keys()].sort()).toEqual(["part-newer", "part-other"])
+    expect(split[0]).toHaveLength(MAX_TARGETS)
+    expect(split[1]).toEqual([batch[MAX_TARGETS]!])
   })
 })
 
