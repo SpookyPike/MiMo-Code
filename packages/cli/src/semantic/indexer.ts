@@ -24,6 +24,8 @@ const log = Log.create({ service: "semantic.indexer" })
 const DEBOUNCE = "3 seconds"
 /** Backoff before a failed batch or catch-up is tried again. */
 const RETRY = "60 seconds"
+/** Upper bound on the debounce, so continuous writes still flush. */
+const MAX_WAIT_MS = 30_000
 /** Above this many targets a targeted run costs more than one full reconcile. */
 export const MAX_TARGETS = 400
 /** Consecutive failed attempts before a batch or a catch-up is given up. */
@@ -57,15 +59,38 @@ export function enabled(): boolean {
   )
 }
 
-/** Targeted argv, or one full reconcile when the batch grew past the targeted bound. */
-export function args(plan: Plan): string[] {
-  const targets = plan.sources.size + plan.drops.size
-  if (targets === 0) return []
-  if (targets > MAX_TARGETS) return ["update", plan.corpus]
-  const argv = ["update", plan.corpus]
-  for (const source of plan.sources) argv.push("--source", source)
-  for (const source of plan.drops) argv.push("--drop", source)
-  return argv
+/**
+ * Targeted argv per bounded chunk. A large batch is split instead of falling
+ * back to a full reconcile, which can be impossible for an oversized corpus.
+ */
+export function commands(plan: Plan): string[][] {
+  const sources = [...plan.sources]
+  const drops = [...plan.drops]
+  const out: string[][] = []
+  let source = 0
+  let drop = 0
+  while (source < sources.length || drop < drops.length) {
+    const argv = ["update", plan.corpus]
+    let room = MAX_TARGETS
+    while (source < sources.length && room > 0) {
+      argv.push("--source", sources[source++])
+      room -= 1
+    }
+    while (drop < drops.length && room > 0) {
+      argv.push("--drop", drops[drop++])
+      room -= 1
+    }
+    out.push(argv)
+  }
+  return out
+}
+
+/** Drop the decisions a failed attempt consumed, keeping anything newer. */
+export function abandon(pending: Map<string, Job>, batch: Job[]): void {
+  for (const job of batch) {
+    const current = pending.get(job.source)
+    if (current && current.seq <= job.seq) pending.delete(job.source)
+  }
 }
 
 export function memoryRoot(): string {
@@ -151,9 +176,14 @@ const flush = (corpus: Corpus, state: State) =>
     const batch = [...state.pending.values()]
     state.pending.clear()
     const full = state.catchUp
-    const argv = full ? ["update", corpus] : args(plan(batch)[0] ?? { corpus, sources: new Set(), drops: new Set() })
+    const argv = full ? [["update", corpus]] : commands(plan(batch)[0] ?? { corpus, sources: new Set(), drops: new Set() })
     if (argv.length === 0) return
-    if (yield* Effect.promise(() => run(argv))) {
+    let ok = true
+    for (const item of argv) {
+      ok = yield* Effect.promise(() => run(item))
+      if (!ok) break
+    }
+    if (ok) {
       state.catchUp = false
       state.catchUpAttempts = 0
       state.attempts = 0
@@ -176,8 +206,10 @@ const flush = (corpus: Corpus, state: State) =>
       if (!current || current.seq < job.seq) state.pending.set(job.source, job)
     }
     if (state.attempts >= MAX_ATTEMPTS) {
+      // Abandon only the decisions this attempt consumed: writes received while
+      // the child was running stay queued for the next attempt.
       log.warn("semantic update abandoned", { corpus })
-      state.pending.clear()
+      abandon(state.pending, batch)
       state.attempts = 0
     }
     log.warn("semantic update failed; retrying", { corpus })
@@ -190,7 +222,9 @@ const worker = (corpus: Corpus, state: State) =>
     Effect.gen(function* () {
       yield* Queue.take(state.wake)
       // Trailing debounce: keep waiting while writes keep arriving, so a burst
-      // of parts becomes one flush instead of one flush per part.
+      // of parts becomes one flush instead of one flush per part. A sustained
+      // stream must not postpone maintenance forever, so the wait is capped.
+      const deadline = Date.now() + MAX_WAIT_MS
       while (true) {
         yield* Effect.sleep(DEBOUNCE)
         let more = false
@@ -200,6 +234,7 @@ const worker = (corpus: Corpus, state: State) =>
           more = true
         }
         if (!more) break
+        if (Date.now() >= deadline || state.pending.size >= MAX_TARGETS) break
       }
       yield* flush(corpus, state)
     }),
