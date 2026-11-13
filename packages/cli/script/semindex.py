@@ -152,9 +152,12 @@ def docs_traj(since_ms: int | None, limit: int | None):
     finally:
         connection.close()
 
+    return traj_items(rows), sources
+
+
+def traj_items(rows: list[tuple]) -> list[tuple[str, dict]]:
     out: list[tuple[str, dict]] = []
     for part_id, session_id, message_id, kind, created, body in rows:
-        digest = hashlib.sha1(body.encode()).hexdigest()[:16]
         for index, piece in enumerate(chunk(body)):
             if len(out) >= MAX_TRAJ_CHUNKS:
                 raise ValueError("trajectory chunk reconciliation bound exceeded")
@@ -174,7 +177,35 @@ def docs_traj(since_ms: int | None, limit: int | None):
                     },
                 )
             )
-    return out, sources
+    return out
+
+
+def docs_traj_parts(part_ids: list[str]) -> list[tuple[str, dict]]:
+    """Targeted variant of docs_traj: only the named parts, without the reconciliation scan.
+
+    A part absent from history_fts is not an error: it may not be indexable yet, and
+    `update` treats the absence as "this source no longer contributes chunks".
+    """
+    if not part_ids:
+        return []
+    connection = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+    try:
+        connection.execute("begin")
+        rows: list[tuple] = []
+        for start in range(0, len(part_ids), 500):
+            window = part_ids[start : start + 500]
+            placeholders = ",".join("?" * len(window))
+            rows.extend(
+                connection.execute(
+                    "select part_id, session_id, message_id, kind, time_created, body "
+                    f"from history_fts where part_id in ({placeholders}) "
+                    "and kind in (?,?,?,?) and length(body) >= 200",
+                    (*window, *TRAJ_KINDS),
+                ).fetchall()
+            )
+    finally:
+        connection.close()
+    return traj_items(rows)
 
 
 def file_sig(path: Path) -> str:
@@ -204,25 +235,54 @@ def docs_memory(limit: int | None, known: dict[str, str] | None = None):
         seen[str(path)] = sig
         if known.get(str(path)) == sig:
             continue
-        heading = ""
-        for line in text.splitlines():
-            if line.startswith("#"):
-                heading = line.lstrip("# ").strip()
-                break
-        for index, piece in enumerate(chunk(text)):
-            out.append(
-                (
-                    piece,
-                    {
-                        "title": heading or path.name,
-                        "path": str(path),
-                        "source": str(path),
-                        "sig": hashlib.sha1(piece.encode()).hexdigest()[:12],
-                        "kind": "memory",
-                        "ordinal": index,
-                    },
-                )
+        out.extend(memory_items(path, text))
+    return out, seen
+
+
+def memory_items(path: Path, text: str) -> list[tuple[str, dict]]:
+    heading = ""
+    for line in text.splitlines():
+        if line.startswith("#"):
+            heading = line.lstrip("# ").strip()
+            break
+    out: list[tuple[str, dict]] = []
+    for index, piece in enumerate(chunk(text)):
+        out.append(
+            (
+                piece,
+                {
+                    "title": heading or path.name,
+                    "path": str(path),
+                    "source": str(path),
+                    "sig": hashlib.sha1(piece.encode()).hexdigest()[:12],
+                    "kind": "memory",
+                    "ordinal": index,
+                },
             )
+        )
+    return out
+
+
+def docs_memory_paths(paths: list[str]) -> tuple[list[tuple[str, dict]], dict[str, str]]:
+    """Targeted variant of docs_memory: only the named files, without the directory walk.
+
+    A missing file yields no items and no signature, so `update` drops that source's
+    chunks. A file that exists but cannot be read still fails the update, exactly as
+    the full walk does.
+    """
+    out: list[tuple[str, dict]] = []
+    seen: dict[str, str] = {}
+    for raw in sorted(set(paths)):
+        path = Path(raw)
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            continue
+        except OSError:
+            # A failed read is not deletion. Fail the update and keep the last generation.
+            raise
+        seen[str(path)] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        out.extend(memory_items(path, text))
     return out, seen
 
 
@@ -499,12 +559,17 @@ def build(corpus: str, limit: int | None) -> None:
     save(corpus, vectors, meta, extra)
 
 
-def update(corpus: str) -> None:
+def update(corpus: str, sources: list[str] | None = None, drops: list[str] | None = None) -> None:
     """Re-embed only chunks whose source changed; drop the ones that vanished.
 
     `processed` is the set of sources this run actually re-read. A chunk survives
     when its source was not re-read (or was re-read and still yields the same
     text), and when the source still exists on disk for file-backed corpora.
+
+    With `sources` the run is targeted: only those sources are re-read and only
+    their chunks can disappear. Absence of any other source proves nothing, so a
+    targeted run never prunes the rest of the generation. `drops` names sources
+    the caller knows were removed.
     """
     vector_path, meta_path, manifest_path = paths(corpus)
     if not vector_path.exists():
@@ -532,7 +597,14 @@ def update(corpus: str) -> None:
         print(f"{corpus}: migrated {migrated} legacy chunks to chunk-level signatures")
 
     file_sigs = dict(manifest.get("files", {}))
-    if corpus == "traj":
+    targeted = sources is not None or drops is not None
+    requested = sorted(set(sources or []))
+    if targeted:
+        if corpus == "traj":
+            items, seen = docs_traj_parts(requested), None
+        else:
+            items, seen = docs_memory_paths(requested)
+    elif corpus == "traj":
         # Reconcile every current source/signature. Existing vectors are reused below;
         # only changed chunk signatures reach embed_items.
         items, seen = collect("traj", since_ms=None)
@@ -540,9 +612,14 @@ def update(corpus: str) -> None:
         items, seen = collect(corpus, known=file_sigs)
 
     processed = {m["source"] for _, m in items}
-    if corpus == "memory" and seen is not None:
+    if targeted:
+        # A re-read source that now yields no chunks must lose the chunks it had.
+        processed.update(requested)
+    if drops:
+        processed.update(drops)
+    if not targeted and corpus == "memory" and seen is not None:
         processed.update(source for source, signature in seen.items() if file_sigs.get(source) != signature)
-    elif corpus == "traj" and seen is not None:
+    elif not targeted and corpus == "traj" and seen is not None:
         processed.update(seen)
     incoming = {(m["source"], m["sig"]) for _, m in items}
     existing = {(m["source"], m["sig"]) for m in meta}
@@ -559,7 +636,7 @@ def update(corpus: str) -> None:
     desired = set(incoming)
     for item in meta:
         source, sig = item["source"], item["sig"]
-        if seen is not None and source not in seen:
+        if not targeted and seen is not None and source not in seen:
             continue  # the file is gone
         if source in processed and (source, sig) not in incoming:
             continue  # re-read, and this chunk no longer exists
@@ -577,13 +654,19 @@ def update(corpus: str) -> None:
     dropped = int((~keep_mask).sum())
 
     if corpus == "memory" and seen is not None:
-        file_sigs = {source: signature for source, signature in file_sigs.items() if source in seen}
-        file_sigs.update(seen)
+        if targeted:
+            file_sigs.update(seen)
+            for source in requested + sorted(drops or []):
+                if source not in seen:
+                    file_sigs.pop(source, None)
+        else:
+            file_sigs = {source: signature for source, signature in file_sigs.items() if source in seen}
+            file_sigs.update(seen)
     elif corpus == "traj":
         file_sigs = {}
     extra: dict = {"files": file_sigs, "model_digest": model_digest}
     if corpus == "traj":
-        extra["watermark"] = max((m["time"] for _, m in items), default=0)
+        extra["watermark"] = max([manifest.get("watermark", 0)] + [m["time"] for _, m in items])
     manifest_changed = file_sigs != manifest.get("files", {})
     if corpus == "traj":
         manifest_changed = manifest_changed or extra["watermark"] != manifest.get("watermark", 0)
@@ -592,8 +675,9 @@ def update(corpus: str) -> None:
         print(f"{corpus}: already up to date ({len(meta)} chunks)")
         return
 
+    scope = f"targeted {len(requested)} sources, " if targeted else ""
     print(
-        f"{corpus}: {len(meta)} indexed, {dropped} dropped, {len(fresh)} to embed"
+        f"{corpus}: {scope}{len(meta)} indexed, {dropped} dropped, {len(fresh)} to embed"
     )
     new_vectors = embed_items(fresh, corpus) if fresh else None
     if resident_model_digest() != model_digest:
@@ -782,6 +866,10 @@ def main() -> None:
 
     update_parser = sub.add_parser("update", help="incremental refresh (only new or changed sources)")
     update_parser.add_argument("corpus", nargs="?", default="all", choices=names + ["all"])
+    update_parser.add_argument("--source", action="append", default=None,
+                               help="targeted: re-read only this source (repeatable)")
+    update_parser.add_argument("--drop", action="append", default=None,
+                               help="targeted: drop this source's chunks (repeatable)")
 
     search_parser = sub.add_parser("search", help="semantic top-k")
     search_parser.add_argument("corpus", nargs="?", default="all", choices=names + ["all"])
@@ -806,10 +894,12 @@ def main() -> None:
         with corpus_lock(args.corpus):
             build(args.corpus, args.limit)
     elif args.command == "update":
+        if args.source is not None and args.corpus == "all":
+            raise SystemExit("--source/--drop require an explicit corpus")
         targets = names if args.corpus == "all" else [args.corpus]
         for corpus in targets:
             with corpus_lock(corpus):
-                update(corpus)
+                update(corpus, args.source, args.drop)
     elif args.command == "search":
         cmd_search(
             names if args.corpus == "all" else [args.corpus],

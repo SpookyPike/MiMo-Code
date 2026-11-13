@@ -393,3 +393,112 @@ test("trajectory refresh reconciles old edits, short sources, and deletion", asy
   await invoke("update", "traj", home, dbPath)
   expect(await metadata(await generation("traj"), "traj")).toHaveLength(0)
 })
+
+async function runAt(indexRoot: string, memoryDir: string, dbPath: string, args: string[]) {
+  const child = Bun.spawn(["python3", script, ...args], {
+    env: {
+      ...globalThis.process.env,
+      SEMINDEX_HOME: indexRoot,
+      SEMINDEX_MEMORY_DIR: memoryDir,
+      SEMINDEX_DB: dbPath,
+      SEMINDEX_OLLAMA: `http://127.0.0.1:${server.port}`,
+      SEMINDEX_MODEL: "test/model",
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  })
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ])
+  return { stdout, stderr, code }
+}
+
+async function metadataAt(indexRoot: string, corpus = "memory") {
+  const id = (await readFile(join(indexRoot, `${corpus}.current`), "utf8")).trim()
+  return JSON.parse(await readFile(join(indexRoot, "generations", corpus, id, `${corpus}.json`), "utf8")) as Array<{
+    text: string
+    source: string
+  }>
+}
+
+test("targeted memory update re-embeds only the named source and prunes nothing", async () => {
+  const indexRoot = join(root, "targeted-index")
+  const memoryDir = join(root, "targeted-memory")
+  const dbPath = join(root, "targeted.db")
+  await mkdir(memoryDir, { recursive: true })
+  const a = join(memoryDir, "a.md")
+  const b = join(memoryDir, "b.md")
+  await writeFile(a, "# A\n\n" + "Alpha source content is long enough to become one indexed chunk. ".repeat(4))
+  await writeFile(b, "# B\n\n" + "Bravo source content is long enough to become one indexed chunk. ".repeat(4))
+  expect((await runAt(indexRoot, memoryDir, dbPath, ["build", "memory"])).code).toBe(0)
+  expect(await metadataAt(indexRoot)).toHaveLength(2)
+
+  const beforeTargeted = embeddingCalls
+  await writeFile(a, "# A revised\n\n" + "Alpha source content was revised and is still long enough for one chunk. ".repeat(4))
+  const targeted = await runAt(indexRoot, memoryDir, dbPath, ["update", "memory", "--source", a])
+  expect(targeted.code).toBe(0)
+  expect(targeted.stdout).toContain("targeted 1 sources")
+  expect(embeddingCalls).toBe(beforeTargeted + 1)
+  const afterTargeted = await metadataAt(indexRoot)
+  expect(afterTargeted).toHaveLength(2)
+  expect(afterTargeted.find((item) => item.source === a)?.text).toContain("A revised")
+  expect(afterTargeted.find((item) => item.source === b)?.text).toContain("Bravo")
+
+  // The targeted run must keep the other source in the manifest: a following
+  // full reconcile finds nothing to re-read and nothing to re-embed.
+  const full = await runAt(indexRoot, memoryDir, dbPath, ["update", "memory"])
+  expect(full.code).toBe(0)
+  expect(full.stdout).toContain("already up to date")
+  expect(embeddingCalls).toBe(beforeTargeted + 1)
+
+  const dropped = await runAt(indexRoot, memoryDir, dbPath, ["update", "memory", "--drop", b])
+  expect(dropped.code).toBe(0)
+  expect(embeddingCalls).toBe(beforeTargeted + 1)
+  const afterDrop = await metadataAt(indexRoot)
+  expect(afterDrop.filter((item) => item.source === b)).toHaveLength(0)
+  expect(afterDrop.filter((item) => item.source === a)).toHaveLength(1)
+
+  await Bun.$`rm ${a}`
+  const vanished = await runAt(indexRoot, memoryDir, dbPath, ["update", "memory", "--source", a])
+  expect(vanished.code).toBe(0)
+  expect(await metadataAt(indexRoot)).toHaveLength(0)
+})
+
+test("targeted trajectory update re-embeds only the named part", async () => {
+  const indexRoot = join(root, "targeted-traj-index")
+  const dbPath = join(root, "targeted-traj.db")
+  const setup = String.raw`
+import sqlite3,sys
+c=sqlite3.connect(sys.argv[1])
+c.execute('create table history_fts(part_id text,session_id text,message_id text,kind text,time_created integer,body text)')
+for part,session,message,body in (
+    ('part-target-1','session-target-1','message-target-1',sys.argv[2]),
+    ('part-target-2','session-target-2','message-target-2',sys.argv[3]),
+):
+    c.execute('insert into history_fts values(?,?,?,?,?,?)',(part,session,message,'user_text',1,body))
+c.commit(); c.close()
+`
+  const bodyA = "First synthetic trajectory message. " + "It carries enough text to become one semantic chunk. ".repeat(4)
+  const bodyB = "Second synthetic trajectory message. " + "It also carries enough text to become one semantic chunk. ".repeat(4)
+  expect(Bun.spawnSync({ cmd: ["python3", "-c", setup, dbPath, bodyA, bodyB], stdout: "pipe", stderr: "pipe" }).exitCode).toBe(0)
+  expect((await runAt(indexRoot, join(root, "unused-memory"), dbPath, ["build", "traj"])).code).toBe(0)
+  expect(await metadataAt(indexRoot, "traj")).toHaveLength(2)
+
+  const beforeTargeted = embeddingCalls
+  const edit = String.raw`import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('update history_fts set body=? where part_id=?',(sys.argv[2],'part-target-1')); c.commit(); c.close()`
+  expect(Bun.spawnSync({ cmd: ["python3", "-c", edit, dbPath, bodyA + " Edited afterwards."], stdout: "pipe", stderr: "pipe" }).exitCode).toBe(0)
+  const targeted = await runAt(indexRoot, join(root, "unused-memory"), dbPath, ["update", "traj", "--source", "part-target-1"])
+  expect(targeted.code).toBe(0)
+  expect(embeddingCalls).toBe(beforeTargeted + 1)
+  const afterTargeted = await metadataAt(indexRoot, "traj")
+  expect(afterTargeted).toHaveLength(2)
+  expect(afterTargeted.find((item) => item.source === "part-target-1")?.text).toContain("Edited afterwards")
+  expect(afterTargeted.find((item) => item.source === "part-target-2")?.text).toContain("Second synthetic")
+
+  const dropped = await runAt(indexRoot, join(root, "unused-memory"), dbPath, ["update", "traj", "--drop", "part-target-2"])
+  expect(dropped.code).toBe(0)
+  expect(embeddingCalls).toBe(beforeTargeted + 1)
+  expect((await metadataAt(indexRoot, "traj")).map((item) => item.source)).toEqual(["part-target-1"])
+})
