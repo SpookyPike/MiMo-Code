@@ -61,7 +61,7 @@ mimo-exp --launcher-help
 mimo-exp --help
 ```
 
-The default launch uses the existing MiMo configuration and shared XDG data roots. It sets the master semantic gate and all five feature gates to `true` unless an explicit environment override is supplied. The launcher points `MIMOCODE_SEMINDEX_HELPER` at the adjacent helper. `--shared-data` is a compatibility alias for the default behavior.
+The default launch uses the existing MiMo configuration and shared XDG data roots. It sets the master semantic gate and all six feature gates to `true` unless an explicit environment override is supplied. The launcher points `MIMOCODE_SEMINDEX_HELPER` at the adjacent helper and `MIMOCODE_SEMINDEX_UPDATER` at the adjacent maintained writer. `--shared-data` is a compatibility alias for the default behavior.
 
 The launcher does not run automatic binary updates. The Memory and History tool descriptions and query schemas reflect the active semantic flags: when enabled they describe BM25 plus local semantic retrieval and its lexical fallback; when disabled, their original descriptions and schemas remain in use.
 
@@ -69,7 +69,7 @@ Shared mode reads the normal config, DB, memory tree, and semindex roots. Normal
 
 Use `--isolated-data` to opt into a version-specific `MIMOCODE_HOME` under `~/.local/share/mimocode/embedding-experiment/<build-version>`. By default its DB, memory, and semindex roots start empty under that home. An explicitly supplied absolute `MIMOCODE_HOME` is respected and uses that home's existing data; relative paths are rejected. `MIMOCODE_CONFIG_DIR` and the other explicit configuration environment overrides remain effective. Isolated mode does not read the shared password file.
 
-Each of the six gates can be explicitly overridden. Setting `MIMOCODE_SEMANTIC_ENABLED=false` is the kill switch for the complete semantic stack, regardless of individual feature values. Feature gates are `MIMOCODE_SEMANTIC_MEMORY`, `_HISTORY`, `_FAILURE`, `_REBUILD`, and `_INJECT`.
+Each of the seven gates can be explicitly overridden. Setting `MIMOCODE_SEMANTIC_ENABLED=false` is the kill switch for the complete semantic stack, regardless of individual feature values. Feature gates are `MIMOCODE_SEMANTIC_MEMORY`, `_HISTORY`, `_FAILURE`, `_REBUILD`, `_INJECT`, and `_INDEX`.
 
 ## Index snapshots and manual updates
 
@@ -103,6 +103,19 @@ python3 "$artifact_dir/semindex.py" update traj
 
 `update` refuses missing indexes; use the explicit `build memory` or `build traj` command for a new full index. Trajectory updates reconcile the bounded source snapshot and reuse vectors for unchanged chunks. The resident model tag and digest must match the published generation.
 
+## Write-driven maintenance
+
+When `MIMOCODE_SEMANTIC_INDEX` is enabled and the launcher supplied `MIMOCODE_SEMINDEX_UPDATER`, the running CLI keeps the index level with the lexical writers. It observes two completed writes and coalesces them: `File.Event.Edited` for files under the memory root, and the history writer's part updates and removals for trajectory rows. After a three-second quiet period it runs the updater for exactly the affected sources:
+
+```bash
+semindex.py update memory --source /path/to/MEMORY.md
+semindex.py update traj --source <part-id> --drop <removed-part-id>
+```
+
+A targeted run re-reads only the named sources, so it costs one read and one embed per changed chunk instead of a full source scan. It never infers deletion from absence, so it cannot prune the rest of the generation; explicit removals use `--drop`, and a batch above 400 targets falls back to one full reconcile. Deletions caused by paths no targeted run can see, and anything written while the process was not running, are caught by the full `update memory` and `update traj` the watcher runs once at startup.
+
+This is maintenance, not a search side effect: search still never creates, updates or rebuilds an index, and it never waits for one. A lagging index costs recall, not correctness, because every candidate is revalidated against the live source before display. Each corpus has a single writer (the flock plus the serialized child process), and a failed or refused run leaves the previous generation published. `MIMOCODE_SEMANTIC_INDEX=false` turns the watcher off and returns the index to manual-only maintenance.
+
 ## Feature gates
 
 All gates are enabled by default in the experimental launcher. Automatic updates are disabled for this experimental command to protect the separate installed build. To explicitly enable them in the current shell:
@@ -114,6 +127,7 @@ MIMOCODE_SEMANTIC_HISTORY=true \
 MIMOCODE_SEMANTIC_FAILURE=true \
 MIMOCODE_SEMANTIC_REBUILD=true \
 MIMOCODE_SEMANTIC_INJECT=true \
+MIMOCODE_SEMANTIC_INDEX=true \
 mimo-exp
 ```
 
@@ -122,6 +136,7 @@ For the individual-disable examples below, first export the gates for this shell
 ```bash
 export MIMOCODE_SEMANTIC_ENABLED=true MIMOCODE_SEMANTIC_MEMORY=true MIMOCODE_SEMANTIC_HISTORY=true
 export MIMOCODE_SEMANTIC_FAILURE=true MIMOCODE_SEMANTIC_REBUILD=true MIMOCODE_SEMANTIC_INJECT=true
+export MIMOCODE_SEMANTIC_INDEX=true
 ```
 
 Each feature can be disabled independently while other gates remain enabled:
@@ -132,6 +147,7 @@ MIMOCODE_SEMANTIC_HISTORY=false mimo-exp
 MIMOCODE_SEMANTIC_FAILURE=false mimo-exp
 MIMOCODE_SEMANTIC_REBUILD=false mimo-exp
 MIMOCODE_SEMANTIC_INJECT=false mimo-exp
+MIMOCODE_SEMANTIC_INDEX=false  mimo-exp
 ```
 
 The master switch disables the full stack regardless of individual feature flags:
@@ -140,7 +156,7 @@ The master switch disables the full stack regardless of individual feature flags
 MIMOCODE_SEMANTIC_ENABLED=false mimo-exp
 ```
 
-Search never creates or rebuilds an index. Each consumer remains responsible for revalidating current source identity and content before it displays or injects a candidate.
+Search never creates or rebuilds an index. Index maintenance is driven by the lexical writes described above, and each consumer remains responsible for revalidating current source identity and content before it displays or injects a candidate.
 
 ## Promotion and rollback
 
