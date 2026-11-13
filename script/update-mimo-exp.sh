@@ -166,7 +166,7 @@ done
 [[ -x "$artifact/mimo-embedding" && -x "$artifact/mimo-embedding-experiment" ]] || fail 'built executable or launcher is not executable'
 [[ -s "$artifact/mimo-embedding.version" ]] || fail 'build version marker is empty'
 grep -q '^channel=embedding-experiment$' "$artifact/build-info.txt" || fail 'artifact channel validation failed'
-for feature in ENABLED MEMORY HISTORY FAILURE REBUILD INJECT; do
+for feature in ENABLED MEMORY HISTORY FAILURE REBUILD INJECT INDEX; do
   grep -q "MIMOCODE_SEMANTIC_${feature}=\"\$[{]MIMOCODE_SEMANTIC_${feature}:-true[}]\"" "$artifact/mimo-embedding-experiment" || fail "launcher default for semantic $feature is missing"
 done
 "$artifact/mimo-embedding-experiment" --launcher-help >/dev/null

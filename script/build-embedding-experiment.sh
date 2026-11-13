@@ -182,6 +182,7 @@ build_env=(
   "MIMOCODE_SEMANTIC_FAILURE=false"
   "MIMOCODE_SEMANTIC_REBUILD=false"
   "MIMOCODE_SEMANTIC_INJECT=false"
+  "MIMOCODE_SEMANTIC_INDEX=false"
 )
 
 cleanup() {

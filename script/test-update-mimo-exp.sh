@@ -71,7 +71,7 @@ set -euo pipefail
 artifact="$4"
 mkdir -p "$artifact"
 printf '#!/usr/bin/env bash\nif [[ "${1:-}" == --launcher-help ]]; then echo validated-launcher; exit 0; fi\nexit 0\n' >"$artifact/mimo-embedding-experiment"
-for feature in ENABLED MEMORY HISTORY FAILURE REBUILD INJECT; do
+for feature in ENABLED MEMORY HISTORY FAILURE REBUILD INJECT INDEX; do
   printf 'MIMOCODE_SEMANTIC_%s="${MIMOCODE_SEMANTIC_%s:-true}"\n' "$feature" "$feature" >>"$artifact/mimo-embedding-experiment"
 done
 printf '#!/usr/bin/env bash\nexit 0\n' >"$artifact/mimo-embedding"
