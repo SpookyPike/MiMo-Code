@@ -112,7 +112,7 @@ semindex.py update memory --source /path/to/MEMORY.md
 semindex.py update traj --source <part-id> --drop <removed-part-id>
 ```
 
-A targeted run re-reads only the named sources, so it costs one read and one embed per changed chunk instead of a full source scan. It never infers deletion from absence, so it cannot prune the rest of the generation; explicit removals use `--drop`, and a batch above 400 targets falls back to one full reconcile. Deletions caused by paths no targeted run can see, and anything written while the process was not running, are caught by the full `update memory` and `update traj` the watcher runs once at startup.
+A targeted run re-reads only the named sources, so it costs one read and one embed per changed chunk instead of a full source scan. It never infers deletion from absence, so it cannot prune the rest of the generation; explicit removals use `--drop`, and a batch above 400 targets is split into several targeted runs rather than widened to a full reconcile. Deletions caused by paths no targeted run can see, and anything written while the process was not running, are caught by the full `update memory` and `update traj` the watcher runs once at startup.
 
 This is maintenance, not a search side effect: search still never creates, updates or rebuilds an index, and it never waits for one. A lagging index costs recall, not correctness, because every candidate is revalidated against the live source before display. Each corpus has a single writer (the flock plus the serialized child process), and a failed or refused run leaves the previous generation published. `MIMOCODE_SEMANTIC_INDEX=false` turns the watcher off and returns the index to manual-only maintenance.
 
