@@ -26,16 +26,27 @@ const DEBOUNCE = "3 seconds"
 const RETRY = "60 seconds"
 /** Above this many targets a targeted run costs more than one full reconcile. */
 export const MAX_TARGETS = 400
+/** Consecutive failed attempts before a batch or a catch-up is given up. */
+const MAX_ATTEMPTS = 5
 const TIMEOUT_MS = 180_000
 
 export type Corpus = "memory" | "traj"
 export type Plan = { corpus: Corpus; sources: Set<string>; drops: Set<string> }
 export type Job = { corpus: Corpus; source: string; drop: boolean; seq: number }
 
-// One queue and one worker per corpus: the corpora are global, while Bus
+// One pending set and one worker per corpus: the corpora are global, while Bus
 // subscriptions are per project instance, so every instance feeds the same
-// queues. A failure in one corpus must not stall the other.
-const states = new Map<Corpus, { queue: Queue.Queue<Job>; worker: boolean }>()
+// state. A failure in one corpus must not stall the other, and coalescing at
+// enqueue keeps a sustained failure from growing without bound.
+type State = {
+  pending: Map<string, Job>
+  wake: Queue.Queue<void>
+  worker: boolean
+  catchUp: boolean
+  catchUpAttempts: number
+  attempts: number
+}
+const states = new Map<Corpus, State>()
 let sequence = 0
 
 export function enabled(): boolean {
@@ -129,47 +140,70 @@ export function plan(jobs: Job[]): Plan[] {
   }))
 }
 
-const drain = (corpus: Corpus, jobs: Queue.Queue<Job>, first: Job) =>
+const enqueue = (state: State, job: Job) => {
+  const current = state.pending.get(job.source)
+  if (!current || job.seq >= current.seq) state.pending.set(job.source, job)
+  Queue.offerUnsafe(state.wake, undefined)
+}
+
+const flush = (corpus: Corpus, state: State) =>
   Effect.gen(function* () {
-    const batch = [first]
-    // Trailing debounce: keep waiting while writes keep arriving, so a burst of
-    // parts becomes one flush instead of one flush per part.
-    while (true) {
-      const before = batch.length
-      yield* Effect.sleep(DEBOUNCE)
-      while (true) {
-        const next = yield* Queue.poll(jobs)
-        if (Option.isNone(next)) break
-        batch.push(next.value)
-      }
-      if (batch.length === before) break
+    const batch = [...state.pending.values()]
+    state.pending.clear()
+    const full = state.catchUp
+    const argv = full ? ["update", corpus] : args(plan(batch)[0] ?? { corpus, sources: new Set(), drops: new Set() })
+    if (argv.length === 0) return
+    if (yield* Effect.promise(() => run(argv))) {
+      state.catchUp = false
+      state.catchUpAttempts = 0
+      state.attempts = 0
+      return
     }
-    const [item] = plan(batch)
-    if (!item) return
-    const ok = yield* Effect.promise(() => run(args(item)))
-    if (ok) return
-    // The batch is not lost: a transient lock or model failure is retried, and a
-    // permanent one keeps the previous generation published while it retries.
+    if (full) {
+      // A full reconcile can be permanently impossible (row, byte or chunk
+      // bound). Give up on it rather than starving targeted maintenance.
+      state.catchUpAttempts += 1
+      if (state.catchUpAttempts >= MAX_ATTEMPTS) {
+        state.catchUp = false
+        log.warn("semantic catch-up abandoned", { corpus })
+      }
+    } else {
+      state.attempts += 1
+    }
+    // A retried job must not override a newer decision for the same source.
+    for (const job of batch) {
+      const current = state.pending.get(job.source)
+      if (!current || current.seq < job.seq) state.pending.set(job.source, job)
+    }
+    if (state.attempts >= MAX_ATTEMPTS) {
+      log.warn("semantic update abandoned", { corpus })
+      state.pending.clear()
+      state.attempts = 0
+    }
     log.warn("semantic update failed; retrying", { corpus })
     yield* Effect.sleep(RETRY)
-    for (const job of batch) Queue.offerUnsafe(jobs, job)
+    Queue.offerUnsafe(state.wake, undefined)
   })
 
-const worker = (corpus: Corpus, jobs: Queue.Queue<Job>) =>
-  Effect.gen(function* () {
-    // Catch up on anything written while this process was not running, and on
-    // sources no targeted run can prove gone. Retried rather than dropped.
-    while (true) {
-      if (yield* Effect.promise(() => run(["update", corpus]))) break
-      log.warn("semantic catch-up failed; retrying", { corpus })
-      yield* Effect.sleep(RETRY)
-    }
-    yield* Effect.forever(
-      Effect.gen(function* () {
-        yield* drain(corpus, jobs, yield* Queue.take(jobs))
-      }),
-    )
-  })
+const worker = (corpus: Corpus, state: State) =>
+  Effect.forever(
+    Effect.gen(function* () {
+      yield* Queue.take(state.wake)
+      // Trailing debounce: keep waiting while writes keep arriving, so a burst
+      // of parts becomes one flush instead of one flush per part.
+      while (true) {
+        yield* Effect.sleep(DEBOUNCE)
+        let more = false
+        while (true) {
+          const next = yield* Queue.poll(state.wake)
+          if (Option.isNone(next)) break
+          more = true
+        }
+        if (!more) break
+      }
+      yield* flush(corpus, state)
+    }),
+  )
 
 /**
  * Subscribe this instance's bus and start the shared workers on first use.
@@ -179,16 +213,24 @@ export const start: Effect.Effect<void, never, Bus.Service> = Effect.gen(functio
   if (!enabled()) return
   const bus = yield* Bus.Service
   for (const corpus of ["memory", "traj"] as const) {
-    if (!states.has(corpus)) states.set(corpus, { queue: yield* Queue.unbounded<Job>(), worker: false })
+    if (states.has(corpus)) continue
+    states.set(corpus, {
+      pending: new Map<string, Job>(),
+      wake: yield* Queue.dropping<void>(1),
+      worker: false,
+      catchUp: true,
+      catchUpAttempts: 0,
+      attempts: 0,
+    })
   }
   const memory = states.get("memory")!
   const traj = states.get("traj")!
   yield* bus.subscribeCallback(File.Event.Edited, (evt) => {
     const source = memorySource(evt.properties.file)
-    if (source) Queue.offerUnsafe(memory.queue, { corpus: "memory", source, drop: false, seq: ++sequence })
+    if (source) enqueue(memory, { corpus: "memory", source, drop: false, seq: ++sequence })
   })
   yield* bus.subscribeCallback(HistoryEvent.Indexed, (evt) => {
-    Queue.offerUnsafe(traj.queue, {
+    enqueue(traj, {
       corpus: "traj",
       source: evt.properties.partID,
       drop: evt.properties.deleted,
@@ -199,7 +241,10 @@ export const start: Effect.Effect<void, never, Bus.Service> = Effect.gen(functio
     const state = states.get(corpus)!
     if (state.worker) continue
     state.worker = true
-    yield* Effect.forkDetach(worker(corpus, state.queue))
+    // Catch up on anything written while this process was not running, and on
+    // sources no targeted run can prove gone.
+    Queue.offerUnsafe(state.wake, undefined)
+    yield* Effect.forkDetach(worker(corpus, state))
   }
 })
 
