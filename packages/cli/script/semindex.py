@@ -43,6 +43,8 @@ TRAJ_KINDS = ("user_text", "assistant_text", "summary_text", "compaction")
 MAX_TRAJ_ROWS = 200_000
 MAX_TRAJ_BODY_BYTES = 256 * 1024 * 1024
 MAX_TRAJ_CHUNKS = 250_000
+# Legacy search-index chunk ids (`<part>#<n>`) still name the same trajectory source.
+LEGACY_CHUNK_ID = re.compile(r"^(.*)#\d+$")
 
 
 # ── embeddings ───────────────────────────────────────────────────────────────
@@ -617,6 +619,14 @@ def update(corpus: str, sources: list[str] | None = None, drops: list[str] | Non
         processed.update(requested)
     if drops:
         processed.update(drops)
+    if targeted and corpus == "traj":
+        # A targeted run on the base id must also retire any legacy `<part>#<n>`
+        # chunks, which the exact-id collector above cannot see.
+        bases = set(requested) | set(drops or [])
+        processed.update(
+            item["source"] for item in meta
+            if (legacy := LEGACY_CHUNK_ID.match(item["source"])) and legacy.group(1) in bases
+        )
     if not targeted and corpus == "memory" and seen is not None:
         processed.update(source for source, signature in seen.items() if file_sigs.get(source) != signature)
     elif not targeted and corpus == "traj" and seen is not None:
@@ -894,8 +904,8 @@ def main() -> None:
         with corpus_lock(args.corpus):
             build(args.corpus, args.limit)
     elif args.command == "update":
-        if args.source is not None and args.corpus == "all":
-            raise SystemExit("--source/--drop require an explicit corpus")
+        if (args.source is not None or args.drop is not None) and args.corpus not in ("memory", "traj"):
+            raise SystemExit("--source/--drop require an explicit memory or traj corpus")
         targets = names if args.corpus == "all" else [args.corpus]
         for corpus in targets:
             with corpus_lock(corpus):

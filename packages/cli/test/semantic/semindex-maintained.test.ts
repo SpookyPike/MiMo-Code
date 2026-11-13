@@ -502,3 +502,52 @@ c.commit(); c.close()
   expect(embeddingCalls).toBe(beforeTargeted + 1)
   expect((await metadataAt(indexRoot, "traj")).map((item) => item.source)).toEqual(["part-target-1"])
 })
+
+test("targeted flags reject corpora they cannot scope", async () => {
+  const indexRoot = join(root, "scoped-index")
+  const memoryDir = join(root, "scoped-memory")
+  const dbPath = join(root, "scoped.db")
+  await mkdir(memoryDir, { recursive: true })
+  await writeFile(join(memoryDir, "note.md"), "# Note\n\n" + "Scoped content long enough to become one indexed chunk. ".repeat(4))
+  expect((await runAt(indexRoot, memoryDir, dbPath, ["build", "memory"])).code).toBe(0)
+
+  for (const args of [
+    ["update", "all", "--drop", "/tmp/example"],
+    ["update", "all", "--source", join(memoryDir, "note.md")],
+  ]) {
+    const result = await runAt(indexRoot, memoryDir, dbPath, args)
+    expect(result.code).not.toBe(0)
+    expect(result.stderr).toContain("explicit memory or traj corpus")
+  }
+
+  // One corpus may combine both flags: the source is re-read, the other dropped.
+  const both = await runAt(indexRoot, memoryDir, dbPath, [
+    "update",
+    "memory",
+    "--source",
+    join(memoryDir, "note.md"),
+    "--drop",
+    join(memoryDir, "gone.md"),
+  ])
+  expect(both.code).toBe(0)
+})
+
+test("targeted drop retires legacy chunk-id sources of the same part", async () => {
+  const indexRoot = join(root, "legacy-target-index")
+  const dbPath = join(root, "legacy-target.db")
+  const body = "Legacy chunked trajectory body. " + "It is long enough to become one indexed chunk. ".repeat(4)
+  const setup = String.raw`
+import sqlite3,sys
+c=sqlite3.connect(sys.argv[1])
+c.execute('create table history_fts(part_id text,session_id text,message_id text,kind text,time_created integer,body text)')
+c.execute('insert into history_fts values(?,?,?,?,?,?)',('part-legacy#0','session-legacy','message-legacy','user_text',1,sys.argv[2]))
+c.commit(); c.close()
+`
+  expect(Bun.spawnSync({ cmd: ["python3", "-c", setup, dbPath, body], stdout: "pipe", stderr: "pipe" }).exitCode).toBe(0)
+  expect((await runAt(indexRoot, join(root, "unused-memory"), dbPath, ["build", "traj"])).code).toBe(0)
+  expect((await metadataAt(indexRoot, "traj")).map((item) => item.source)).toEqual(["part-legacy#0"])
+
+  const dropped = await runAt(indexRoot, join(root, "unused-memory"), dbPath, ["update", "traj", "--drop", "part-legacy"])
+  expect(dropped.code).toBe(0)
+  expect(await metadataAt(indexRoot, "traj")).toHaveLength(0)
+})
