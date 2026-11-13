@@ -15,6 +15,7 @@ import { Config } from "@/config"
 import { Metrics } from "@/metrics"
 import { Memory } from "@/memory"
 import { WriterService } from "@/history"
+import { SemanticIndexer } from "@/semantic/indexer"
 import { sweepAbandonedZombies } from "@/actor/registry"
 
 export const InstanceBootstrap = Effect.gen(function* () {
@@ -53,6 +54,10 @@ export const InstanceBootstrap = Effect.gen(function* () {
     ),
     Effect.forkDetach,
   )
+
+  // Keep the optional semantic index level with those lexical writes. It is a
+  // no-op unless the semantic gates and an updater path are present.
+  yield* Effect.forkDetach(SemanticIndexer.start)
 
   yield* Bus.Service.use((svc) =>
     svc.subscribeCallback(Command.Event.Executed, async (payload) => {
