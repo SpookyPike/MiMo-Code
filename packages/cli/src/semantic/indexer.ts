@@ -22,7 +22,7 @@ const log = Log.create({ service: "semantic.indexer" })
 
 /** Quiet period after the last observed write before a flush is spawned. */
 const DEBOUNCE = "3 seconds"
-/** Backoff before a batch whose updater run failed is offered again. */
+/** Backoff before a failed batch or catch-up is tried again. */
 const RETRY = "60 seconds"
 /** Above this many targets a targeted run costs more than one full reconcile. */
 export const MAX_TARGETS = 400
@@ -30,12 +30,13 @@ const TIMEOUT_MS = 180_000
 
 export type Corpus = "memory" | "traj"
 export type Plan = { corpus: Corpus; sources: Set<string>; drops: Set<string> }
-type Job = { corpus: Corpus; source: string; drop: boolean }
+export type Job = { corpus: Corpus; source: string; drop: boolean; seq: number }
 
-// One queue and one worker per process: the corpora are global, while Bus
-// subscriptions are per project instance, so every instance feeds the same queue.
-let queue: Queue.Queue<Job> | undefined
-let worker = false
+// One queue and one worker per corpus: the corpora are global, while Bus
+// subscriptions are per project instance, so every instance feeds the same
+// queues. A failure in one corpus must not stall the other.
+const states = new Map<Corpus, { queue: Queue.Queue<Job>; worker: boolean }>()
+let sequence = 0
 
 export function enabled(): boolean {
   return (
@@ -60,26 +61,33 @@ export function memoryRoot(): string {
   return path.join(Global.Path.data, "memory")
 }
 
-function real(value: string): string {
+function real(value: string): string | undefined {
   try {
     return fs.realpathSync(value)
   } catch {
-    return value
+    return undefined
   }
 }
 
 /**
- * The memory corpus source for a written file, or undefined when it is not one.
- * The containment check uses the real path so a symlink inside the memory tree
- * cannot widen the corpus to content outside it.
+ * Whether a written markdown file belongs to the corpus rooted at `root`.
+ * Comparison uses real paths, so a symlink inside the tree cannot widen the
+ * corpus to content outside it. An unresolvable path is rejected rather than
+ * trusted: the write event fired for a file that no longer exists.
  */
+export function contained(root: string, file: string): boolean {
+  const resolved = path.resolve(file)
+  if (!resolved.endsWith(".md")) return false
+  const base = real(path.resolve(root))
+  const target = real(resolved)
+  if (!base || !target) return false
+  return target === base || target.startsWith(base + path.sep)
+}
+
+/** The memory corpus source for a written file, or undefined when it is not one. */
 export function memorySource(file: string): string | undefined {
   const resolved = path.resolve(file)
-  if (!resolved.endsWith(".md")) return undefined
-  const root = real(path.resolve(memoryRoot()))
-  const target = real(resolved)
-  if (target !== root && !target.startsWith(root + path.sep)) return undefined
-  return resolved
+  return contained(memoryRoot(), resolved) ? resolved : undefined
 }
 
 /** Run the updater and wait for it, so one corpus never has two writers. */
@@ -101,23 +109,27 @@ async function run(argv: string[]): Promise<boolean> {
   })
 }
 
+/**
+ * Collapse a batch to one decision per source, newest wins. Sequence numbers
+ * matter because a failed batch is re-offered after a backoff, so a stale job
+ * can sit behind a newer one for the same source.
+ */
 export function plan(jobs: Job[]): Plan[] {
-  const plans = new Map<Corpus, Plan>()
+  const plans = new Map<Corpus, Map<string, { seq: number; drop: boolean }>>()
   for (const job of jobs) {
-    const current = plans.get(job.corpus) ?? { corpus: job.corpus, sources: new Set<string>(), drops: new Set<string>() }
-    if (job.drop) {
-      current.sources.delete(job.source)
-      current.drops.add(job.source)
-    } else {
-      current.drops.delete(job.source)
-      current.sources.add(job.source)
-    }
-    plans.set(job.corpus, current)
+    const entries = plans.get(job.corpus) ?? new Map<string, { seq: number; drop: boolean }>()
+    const current = entries.get(job.source)
+    if (!current || job.seq > current.seq) entries.set(job.source, { seq: job.seq, drop: job.drop })
+    plans.set(job.corpus, entries)
   }
-  return [...plans.values()]
+  return [...plans].map(([corpus, entries]) => ({
+    corpus,
+    sources: new Set([...entries].filter(([, value]) => !value.drop).map(([source]) => source)),
+    drops: new Set([...entries].filter(([, value]) => value.drop).map(([source]) => source)),
+  }))
 }
 
-const drain = (jobs: Queue.Queue<Job>, first: Job) =>
+const drain = (corpus: Corpus, jobs: Queue.Queue<Job>, first: Job) =>
   Effect.gen(function* () {
     const batch = [first]
     // Trailing debounce: keep waiting while writes keep arriving, so a burst of
@@ -132,52 +144,63 @@ const drain = (jobs: Queue.Queue<Job>, first: Job) =>
       }
       if (batch.length === before) break
     }
-    const failed = new Set<Corpus>()
-    for (const item of plan(batch)) {
-      const ok = yield* Effect.promise(() => run(args(item)))
-      if (!ok) failed.add(item.corpus)
-    }
-    if (failed.size === 0) return
+    const [item] = plan(batch)
+    if (!item) return
+    const ok = yield* Effect.promise(() => run(args(item)))
+    if (ok) return
     // The batch is not lost: a transient lock or model failure is retried, and a
     // permanent one keeps the previous generation published while it retries.
-    log.warn("semantic update failed; retrying", { corpora: [...failed].join(",") })
+    log.warn("semantic update failed; retrying", { corpus })
     yield* Effect.sleep(RETRY)
-    for (const job of batch) if (failed.has(job.corpus)) Queue.offerUnsafe(jobs, job)
+    for (const job of batch) Queue.offerUnsafe(jobs, job)
+  })
+
+const worker = (corpus: Corpus, jobs: Queue.Queue<Job>) =>
+  Effect.gen(function* () {
+    // Catch up on anything written while this process was not running, and on
+    // sources no targeted run can prove gone. Retried rather than dropped.
+    while (true) {
+      if (yield* Effect.promise(() => run(["update", corpus]))) break
+      log.warn("semantic catch-up failed; retrying", { corpus })
+      yield* Effect.sleep(RETRY)
+    }
+    yield* Effect.forever(
+      Effect.gen(function* () {
+        yield* drain(corpus, jobs, yield* Queue.take(jobs))
+      }),
+    )
   })
 
 /**
- * Subscribe this instance's bus and start the shared worker on first use.
+ * Subscribe this instance's bus and start the shared workers on first use.
  * Forked detached from the instance bootstrap; inert without the gates.
  */
 export const start: Effect.Effect<void, never, Bus.Service> = Effect.gen(function* () {
   if (!enabled()) return
   const bus = yield* Bus.Service
-  if (!queue) queue = yield* Queue.unbounded<Job>()
-  const jobs = queue
+  for (const corpus of ["memory", "traj"] as const) {
+    if (!states.has(corpus)) states.set(corpus, { queue: yield* Queue.unbounded<Job>(), worker: false })
+  }
+  const memory = states.get("memory")!
+  const traj = states.get("traj")!
   yield* bus.subscribeCallback(File.Event.Edited, (evt) => {
     const source = memorySource(evt.properties.file)
-    if (source) Queue.offerUnsafe(jobs, { corpus: "memory", source, drop: false })
+    if (source) Queue.offerUnsafe(memory.queue, { corpus: "memory", source, drop: false, seq: ++sequence })
   })
   yield* bus.subscribeCallback(HistoryEvent.Indexed, (evt) => {
-    Queue.offerUnsafe(jobs, { corpus: "traj", source: evt.properties.partID, drop: evt.properties.deleted })
+    Queue.offerUnsafe(traj.queue, {
+      corpus: "traj",
+      source: evt.properties.partID,
+      drop: evt.properties.deleted,
+      seq: ++sequence,
+    })
   })
-  if (worker) return
-  worker = true
-  yield* Effect.forkDetach(
-    Effect.gen(function* () {
-      // Catch up on anything written while this process was not running. The
-      // full reconcile also prunes sources no targeted run can prove gone.
-      for (const corpus of ["memory", "traj"] as const) {
-        const ok = yield* Effect.promise(() => run(["update", corpus]))
-        if (!ok) log.warn("semantic catch-up failed", { corpus })
-      }
-      yield* Effect.forever(
-        Effect.gen(function* () {
-          yield* drain(jobs, yield* Queue.take(jobs))
-        }),
-      )
-    }),
-  )
+  for (const corpus of ["memory", "traj"] as const) {
+    const state = states.get(corpus)!
+    if (state.worker) continue
+    state.worker = true
+    yield* Effect.forkDetach(worker(corpus, state.queue))
+  }
 })
 
 export * as SemanticIndexer from "./indexer"

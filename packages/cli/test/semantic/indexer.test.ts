@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { args, enabled, MAX_TARGETS, memoryRoot, memorySource, plan } from "../../src/semantic/indexer"
+import { args, contained, enabled, MAX_TARGETS, memoryRoot, memorySource, plan, type Job } from "../../src/semantic/indexer"
 
 const keys = ["MIMOCODE_SEMANTIC_ENABLED", "MIMOCODE_SEMANTIC_INDEX", "MIMOCODE_SEMINDEX_UPDATER"] as const
 const original = Object.fromEntries(keys.map((key) => [key, process.env[key]]))
@@ -29,12 +31,19 @@ describe("semantic indexer gate", () => {
 })
 
 describe("semantic indexer planning", () => {
-  test("coalesces per corpus and lets the last write win", () => {
+  const job = (source: string, drop: boolean, seq: number, corpus: "memory" | "traj" = "traj"): Job => ({
+    corpus,
+    source,
+    drop,
+    seq,
+  })
+
+  test("coalesces per corpus and lets the newest write win", () => {
     const plans = plan([
-      { corpus: "traj", source: "part-a", drop: false },
-      { corpus: "traj", source: "part-b", drop: true },
-      { corpus: "traj", source: "part-a", drop: false },
-      { corpus: "memory", source: "/tmp/example/note.md", drop: false },
+      job("part-a", false, 1),
+      job("part-b", true, 2),
+      job("part-a", false, 3),
+      job("/tmp/example/note.md", false, 4, "memory"),
     ])
     const traj = plans.find((item) => item.corpus === "traj")
     expect([...(traj?.sources ?? [])]).toEqual(["part-a"])
@@ -43,11 +52,17 @@ describe("semantic indexer planning", () => {
     expect([...(memory?.sources ?? [])]).toEqual(["/tmp/example/note.md"])
   })
 
-  test("a re-added source is not also dropped", () => {
+  test("a retried stale job cannot override a newer write", () => {
     const [traj] = plan([
-      { corpus: "traj", source: "part-a", drop: true },
-      { corpus: "traj", source: "part-a", drop: false },
+      job("part-a", false, 2),
+      job("part-a", true, 1),
     ])
+    expect([...(traj?.sources ?? [])]).toEqual(["part-a"])
+    expect([...(traj?.drops ?? [])]).toEqual([])
+  })
+
+  test("a re-added source is not also dropped", () => {
+    const [traj] = plan([job("part-a", true, 1), job("part-a", false, 2)])
     expect([...(traj?.sources ?? [])]).toEqual(["part-a"])
     expect([...(traj?.drops ?? [])]).toEqual([])
   })
@@ -68,11 +83,31 @@ describe("semantic indexer planning", () => {
 })
 
 describe("semantic indexer memory scope", () => {
-  test("accepts only markdown files under the memory root", () => {
-    const root = memoryRoot()
-    expect(memorySource(join(root, "projects", "example", "MEMORY.md"))).toBe(join(root, "projects", "example", "MEMORY.md"))
-    expect(memorySource(join(root, "notes.txt"))).toBeUndefined()
-    expect(memorySource(join(root + "-elsewhere", "note.md"))).toBeUndefined()
+  test("containment compares real paths and rejects unresolvable ones", async () => {
+    const root = await mkdtemp(join(tmpdir(), "semantic-scope-"))
+    const outside = await mkdtemp(join(tmpdir(), "semantic-outside-"))
+    try {
+      const inside = join(root, "projects", "example", "MEMORY.md")
+      const outsideFile = join(outside, "secret.md")
+      await mkdir(join(root, "projects", "example"), { recursive: true })
+      await mkdir(join(root, "link"), { recursive: true })
+      await writeFile(inside, "# inside")
+      await writeFile(outsideFile, "# outside")
+      await symlink(outsideFile, join(root, "link", "note.md"))
+
+      expect(contained(root, inside)).toBe(true)
+      expect(contained(root, join(root, "link", "note.md"))).toBe(false)
+      expect(contained(root, join(root, "missing.md"))).toBe(false)
+      expect(contained(root, join(root, "notes.txt"))).toBe(false)
+      expect(contained(join(root, "projects"), inside)).toBe(true)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+      await rm(outside, { recursive: true, force: true })
+    }
+  })
+
+  test("the memory source keeps the lexical path and rejects other files", () => {
+    expect(memorySource(join(memoryRoot(), "notes.txt"))).toBeUndefined()
     expect(memorySource("/tmp/example/note.md")).toBeUndefined()
   })
 })
