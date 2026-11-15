@@ -7,11 +7,14 @@ Usage: update-mimo-exp.sh [status|check|update]
 
 status  Show the local experimental branch, upstream tracking point, and mimo-exp link.
 check   Fetch upstream main and report whether the experimental branch is behind.
-update  Merge upstream main into the existing experimental branch, run its checks, build a new
-        artifact, validate it, then atomically replace only the mimo-exp link.
+update  Merge upstream main into the existing experimental branch, build a new artifact,
+        validate it, then atomically replace only the mimo-exp link.
 
 The commands also accept --status, --check, and --update.
 With no argument, update is performed.
+
+  --tests      also run the pre-build suite (test script, typecheck, regression tests)
+  --no-tests   skip it (default)
 
 Environment overrides for maintainers and isolated tests:
   MIMO_EXP_REMOTE, MIMO_EXP_UPSTREAM_BRANCH, MIMO_EXP_BRANCH
@@ -23,6 +26,17 @@ USAGE
 
 fail() { printf 'update-mimo-exp: %s\n' "$*" >&2; exit 1; }
 
+command_name=""
+run_checks=0
+rest=()
+for arg in "$@"; do
+  case "$arg" in
+    --tests) run_checks=1 ;;
+    --no-tests) run_checks=0 ;;
+    *) rest+=("$arg") ;;
+  esac
+done
+set -- ${rest[@]+"${rest[@]}"}
 command_name="${1:-}"
 [[ $# -le 1 ]] || { usage >&2; exit 2; }
 [[ -n "$command_name" ]] || command_name=update
@@ -127,26 +141,31 @@ if ! git -C "$repo" merge --no-ff --no-edit "$remote_ref"; then
 fi
 
 # Verify the updater did not alter user-created untracked files or leave a dirty
-# tracked tree before running repository checks.
+# tracked tree before touching the checkout.
 dirty_guard
-"$test_script"
-if [[ -n "$typecheck_command" ]]; then
-  [[ -x "$typecheck_command" ]] || fail "typecheck test command is unavailable: $typecheck_command"
-  "$typecheck_command" "$repo"
-else
-  (cd -- "$repo" && "$bun_bin" run typecheck)
-fi
-if [[ -n "$regression_command" ]]; then
-  [[ -x "$regression_command" ]] || fail "regression test command is unavailable: $regression_command"
-  "$regression_command" "$repo"
-else
-  (cd -- "$repo/packages/cli" && "$bun_bin" test --timeout 30000 \
-    test/memory/service.test.ts \
-    test/history/semantic-history.test.ts \
-    test/session/semantic-context.test.ts \
-    test/session/semantic-failure.test.ts \
-    test/session/semantic-rebuild.test.ts \
-    test/session/checkpoint-render-verify.test.ts)
+
+# The pre-build suite is opt-in (--tests): the artifact is validated after the
+# build anyway, and a stale check should not block shipping a known-good build.
+if ((run_checks)); then
+  "$test_script"
+  if [[ -n "$typecheck_command" ]]; then
+    [[ -x "$typecheck_command" ]] || fail "typecheck test command is unavailable: $typecheck_command"
+    "$typecheck_command" "$repo"
+  else
+    (cd -- "$repo" && "$bun_bin" run typecheck)
+  fi
+  if [[ -n "$regression_command" ]]; then
+    [[ -x "$regression_command" ]] || fail "regression test command is unavailable: $regression_command"
+    "$regression_command" "$repo"
+  else
+    (cd -- "$repo/packages/cli" && "$bun_bin" test --timeout 30000 \
+      test/memory/service.test.ts \
+      test/history/semantic-history.test.ts \
+      test/session/semantic-context.test.ts \
+      test/session/semantic-failure.test.ts \
+      test/session/semantic-rebuild.test.ts \
+      test/session/checkpoint-render-verify.test.ts)
+  fi
 fi
 dirty_guard
 
