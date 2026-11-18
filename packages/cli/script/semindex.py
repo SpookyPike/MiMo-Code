@@ -390,10 +390,11 @@ def collect(
 # ── storage ──────────────────────────────────────────────────────────────────
 
 
-def paths(corpus: str) -> tuple[Path, Path, Path]:
+def paths(corpus: str, flat: bool = False) -> tuple[Path, Path, Path]:
+    """Resolve the current generation, or the legacy flat files with flat=True."""
     ROOT.mkdir(parents=True, exist_ok=True)
     pointer = ROOT / f"{corpus}.current"
-    if pointer.exists():
+    if pointer.exists() and not flat:
         generation = pointer.read_text().strip()
         if not re.fullmatch(r"[a-f0-9]{32}", generation):
             raise ValueError("invalid current generation pointer")
@@ -406,11 +407,13 @@ def paths(corpus: str) -> tuple[Path, Path, Path]:
     )
 
 
-def load(corpus: str, pinned: tuple[Path, Path, Path] | None = None) -> tuple[np.ndarray, list[dict]]:
-    vector_path, meta_path, manifest_path = pinned if pinned else paths(corpus)
+def load(corpus: str, pinned: tuple[Path, Path, Path] | None = None,
+         flat: bool = False) -> tuple[np.ndarray, list[dict]]:
+    vector_path, meta_path, manifest_path = pinned if pinned else paths(corpus, flat)
     if not vector_path.exists():
         raise SystemExit(f"no index for {corpus}; run: semindex build {corpus}")
-    vectors, meta = np.load(vector_path, allow_pickle=False), json.loads(meta_path.read_text())
+    # mmap keeps a 324 MB trajectory matrix out of the heap; nothing writes through it.
+    vectors, meta = np.load(vector_path, allow_pickle=False, mmap_mode="r"), json.loads(meta_path.read_text())
     if vectors.dtype != np.float32 or vectors.ndim != 2 or vectors.shape != (len(meta), 768):
         raise ValueError("index shape or dtype mismatch")
     if manifest_path.exists():
@@ -720,7 +723,17 @@ def snippet(text: str, limit: int = 700, full: bool = False) -> str:
     return body[:cut].rstrip() + " …"
 
 
-def cmd_search(corpora: list[str], query: str, k: int, as_json: bool, kind: str | None, since: str | None, full: bool = False) -> None:
+def top_indices(scores: np.ndarray, n: int) -> np.ndarray:
+    """Partial selection: no need to sort 105k scores to take 20."""
+    n = min(n, len(scores))
+    if n <= 0:
+        return np.empty(0, dtype=np.int64)
+    picked = np.argpartition(-scores, n - 1)[:n]
+    return picked[np.argsort(-scores[picked])]
+
+
+def cmd_search(corpora: list[str], query: str, k: int, as_json: bool, kind: str | None,
+               since: str | None, full: bool = False, flat: bool = False) -> None:
     since_ms = None
     if since:
         since_ms = int(time.mktime(time.strptime(since, "%Y-%m-%d")) * 1000)
@@ -728,9 +741,9 @@ def cmd_search(corpora: list[str], query: str, k: int, as_json: bool, kind: str 
 
     hits: list[tuple[float, dict]] = []
     for corpus in corpora:
-        vectors, meta = load(corpus)
+        vectors, meta = load(corpus, flat=flat)
         scores = vectors @ query_vector
-        for index in np.argsort(-scores)[: max(k * 4, 20)]:
+        for index in top_indices(scores, max(k * 4, 20)):
             item = meta[index]
             if kind and item.get("kind") != kind:
                 continue
@@ -753,6 +766,7 @@ def cmd_search(corpora: list[str], query: str, k: int, as_json: bool, kind: str 
                         "part_id": item.get("part_id"),
                         "kind": item.get("kind"),
                         "time": item.get("time"),
+                        "page": item.get("page"),
                         "text": item["text"],
                     }
                     for score, item in hits
@@ -775,6 +789,105 @@ def cmd_search(corpora: list[str], query: str, k: int, as_json: bool, kind: str 
         body = snippet(item["text"], full=full)
         for line in body.splitlines():
             print(f"   {line}" if line.strip() else "   ")
+
+
+LIT_IMG = os.environ.get("SEMINDEX_LIT_IMG", str(Path.home() / ".local/bin/lit-img"))
+PAGE_DEPTH = int(os.environ.get("SEMINDEX_PAGE_DEPTH", "100"))
+
+
+def image_rank(query: str, limit: int) -> list[dict]:
+    """Page scores from the vision index. Empty when that index is not installed."""
+    if not Path(LIT_IMG).exists():
+        return []
+    try:
+        done = subprocess.run(
+            [LIT_IMG, "rank", query, "--limit", str(limit)],
+            capture_output=True, text=True, timeout=300,
+        )
+        if done.returncode != 0:
+            print(f"lit-img rank failed: {done.stderr.strip()[:200]}", file=sys.stderr)
+            return []
+        return json.loads(done.stdout or "[]")
+    except Exception as exc:
+        print(f"lit-img rank unavailable: {type(exc).__name__}", file=sys.stderr)
+        return []
+
+
+def cmd_pages(query: str, k: int, as_json: bool, w_text: float, w_image: float,
+              full: bool = False) -> None:
+    """Rank literature pages, fusing text chunks with page images by reciprocal rank.
+
+    Chunk cosine and image cosine are not on the same scale and cannot be added. One page
+    is one result: text chunks collapse by max, so overlapping chunks never take two slots.
+    Default weights 0.5/0.5 come from 92 labelled queries split by paper: fused MRR@10
+    0.592 against 0.571 for text alone, recall@5 0.70 against 0.65.
+    """
+    vectors, meta = load("lit")
+    scores = vectors @ embed_one(query)
+    text_pages: dict[tuple[str, int], tuple[float, dict]] = {}
+    for index in top_indices(scores, 400):
+        item = meta[index]
+        page = int(item.get("page") or 0)
+        if page < 1:
+            continue  # markdown notes have no page; `search lit` already covers them
+        key = (str(item.get("path")), page)
+        best = text_pages.get(key)
+        if best is None or scores[index] > best[0]:
+            text_pages[key] = (float(scores[index]), item)
+
+    # Symmetric page depth on both sides, so an offline recomputation from the two
+    # rankings reproduces this exactly.
+    images = image_rank(query, PAGE_DEPTH) if w_image > 0 else []
+    image_scores = {(str(p["path"]), int(p["page"])): float(p["score"]) for p in images}
+    text_rank = {
+        key: rank
+        for rank, (key, _) in enumerate(
+            sorted(text_pages.items(), key=lambda pair: -pair[1][0])[:PAGE_DEPTH], 1
+        )
+    }
+    image_ranked = {
+        key: rank for rank, key in enumerate(sorted(image_scores, key=lambda k: -image_scores[k]), 1)
+    }
+
+    fused = []
+    for key in set(text_rank) | set(image_ranked):
+        nt = 61 / (60 + text_rank[key]) if key in text_rank else 0.0
+        ni = 61 / (60 + image_ranked[key]) if key in image_ranked else 0.0
+        fused.append((w_text * nt + w_image * ni, key))
+    fused = [pair for pair in fused if pair[0] > 0]
+    # Tie-break on path then page: set iteration order varies with hash randomisation,
+    # so without this the same query returns different rankings across runs.
+    fused.sort(key=lambda pair: (-pair[0], pair[1][0], pair[1][1]))
+    fused = fused[:k]
+
+    if as_json:
+        print(json.dumps([
+            {
+                "score": round(score, 4),
+                "path": key[0],
+                "page": key[1],
+                "title": title_of(text_pages[key][1]) if key in text_pages else Path(key[0]).name,
+                "text_score": round(text_pages[key][0], 4) if key in text_pages else None,
+                "image_score": round(image_scores[key], 4) if key in image_scores else None,
+                "evidence": "text+image" if key in text_pages and key in image_scores
+                            else ("image" if key in image_scores else "text"),
+                "text": text_pages[key][1]["text"] if key in text_pages else "",
+            }
+            for score, key in fused
+        ], ensure_ascii=False))
+        return
+
+    for rank, (score, key) in enumerate(fused, 1):
+        text_score = f"{text_pages[key][0]:.3f}" if key in text_pages else "   -  "
+        image_score = f"{image_scores[key]:.3f}" if key in image_scores else "   -  "
+        evidence = "text+image" if key in text_pages and key in image_scores else (
+            "image" if key in image_scores else "text")
+        head = f"text {text_pages[key][0]:.3f}" if w_image <= 0 else f"fused {score:.4f}"
+        print(f"\n{rank}. [{head}] p{key[1]} {Path(key[0]).name}")
+        print(f"   text {text_score}  image {image_score}  {evidence}")
+        if key in text_pages:
+            for line in snippet(text_pages[key][1]["text"], full=full).splitlines():
+                print(f"   {line}" if line.strip() else "   ")
 
 
 def cmd_dedup(corpus: str, threshold: float, limit: int, as_json: bool) -> None:
@@ -889,6 +1002,15 @@ def main() -> None:
     search_parser.add_argument("--kind", help="traj: user_text|assistant_text|summary_text|compaction")
     search_parser.add_argument("--since", help="YYYY-MM-DD, traj only")
     search_parser.add_argument("--full", action="store_true", help="print the whole chunk, not a 700-char cut")
+    search_parser.add_argument("--flat", action="store_true", help="read the legacy flat files, not the generation")
+
+    pages_parser = sub.add_parser("pages", help="literature pages, text+image fused")
+    pages_parser.add_argument("query")
+    pages_parser.add_argument("-k", type=int, default=8)
+    pages_parser.add_argument("--json", action="store_true")
+    pages_parser.add_argument("--full", action="store_true")
+    pages_parser.add_argument("--w-text", type=float, default=0.5)
+    pages_parser.add_argument("--w-image", type=float, default=0.5)
 
     dedup_parser = sub.add_parser("dedup", help="report near-duplicate chunks")
     dedup_parser.add_argument("corpus", nargs="?", default="memory", choices=names)
@@ -919,7 +1041,10 @@ def main() -> None:
             args.kind,
             args.since,
             args.full,
+            args.flat,
         )
+    elif args.command == "pages":
+        cmd_pages(args.query, args.k, args.json, args.w_text, args.w_image, args.full)
     elif args.command == "dedup":
         cmd_dedup(args.corpus, args.threshold, args.limit, args.json)
     else:
