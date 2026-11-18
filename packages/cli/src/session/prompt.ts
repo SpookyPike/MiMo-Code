@@ -12,10 +12,15 @@ import {
   classifyAttachment,
   fitsMediaBase64,
   isAudioAttachment,
+  isReadAudioMime,
+  isReadImageMime,
+  isReadPdfMime,
+  isReadVideoMime,
   isVideoAttachment,
   MAX_MEDIA_BASE64_BYTES,
   oversizedAttachmentNotice,
   oversizedMediaNotice,
+  sniffAttachmentMime,
 } from "@/util/media"
 import { shrinkAttachment } from "@/provider/image"
 import { classifyAssistantStep } from "./classify"
@@ -25,7 +30,7 @@ import * as Session from "./session"
 import { Agent, resolveStoredAgent } from "../agent/agent"
 import { decideAskRouting, SYSTEM_SPAWNED_AGENT_TYPES } from "@/agent/config"
 import { makeTerminalNotifier } from "@/actor/notification"
-import { inboxControllerRef, schedulerRef, type Lane } from "@/inbox"
+import { claimRunKey, inboxControllerRef, liveClaimRuns, nextClaimRunId, schedulerRef, type Lane } from "@/inbox"
 import { MAX_CLAIM_PER_STEP, type Receipt } from "@/inbox/schema"
 import { ActorExecution } from "@/actor/execution"
 import { DEFAULT_LIVENESS_STALL_MS } from "@/actor/schema"
@@ -3098,21 +3103,128 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                 return [{ ...part, messageID: info.id, sessionID: input.sessionID }]
               }
 
-              const { read } = yield* registry.named()
+              const { read, media: mediaTools } = yield* registry.named()
+              const toolContext = (abort: AbortSignal, extra?: Tool.Context["extra"]): Tool.Context => ({
+                sessionID: input.sessionID,
+                abort,
+                agent: input.agent!,
+                messageID: info.id,
+                extra: { bypassCwdCheck: true, ...extra },
+                messages: [],
+                metadata: () => Effect.void,
+                ask: () => Effect.void,
+              })
               const execRead = (args: Parameters<typeof read.execute>[0], extra?: Tool.Context["extra"]) => {
                 const controller = new AbortController()
                 return read
-                  .execute(args, {
-                    sessionID: input.sessionID,
-                    abort: controller.signal,
-                    agent: input.agent!,
-                    messageID: info.id,
-                    extra: { bypassCwdCheck: true, ...extra },
-                    messages: [],
-                    metadata: () => Effect.void,
-                    ask: () => Effect.void,
-                  })
+                  .execute(args, toolContext(controller.signal, extra))
                   .pipe(Effect.onInterrupt(() => Effect.sync(() => controller.abort())))
+              }
+
+              // An @-mention arrives as text/plain whatever the file holds, and
+              // read refuses media. Sniff it: a PDF takes the inline path below
+              // like an attached PDF when the model accepts PDF input, otherwise
+              // it stays a path reference so its bytes are never stored; image,
+              // audio and video go to their tool.
+              const mentioned =
+                part.mime === "text/plain"
+                  ? yield* Effect.scoped(
+                      Effect.gen(function* () {
+                        const file = yield* fsys.open(filepath, { flag: "r" })
+                        return Option.getOrElse(yield* file.readAlloc(4096), () => new Uint8Array())
+                      }),
+                    ).pipe(
+                      Effect.map((sample) => sniffAttachmentMime(sample, AppFileSystem.mimeType(filepath))),
+                      Effect.orElseSucceed(() => undefined),
+                    )
+                  : undefined
+              if (mentioned && isReadPdfMime(mentioned)) {
+                const mdl = yield* provider
+                  .getModel(info.model.providerID, info.model.modelID)
+                  .pipe(Effect.catchDefect(() => Effect.succeed(undefined)))
+                if (!mdl?.capabilities.input.pdf) {
+                  return [
+                    {
+                      messageID: info.id,
+                      sessionID: input.sessionID,
+                      type: "text",
+                      synthetic: true,
+                      text: `[Attached local file: ${filepath}] (a PDF; the current model has no PDF input support, so it was not attached — extract its contents from the file instead)`,
+                    },
+                    { ...part, messageID: info.id, sessionID: input.sessionID },
+                  ]
+                }
+                part.mime = mentioned
+              }
+              const mediaKind = !mentioned
+                ? undefined
+                : isReadImageMime(mentioned)
+                  ? ("image" as const)
+                  : isReadAudioMime(mentioned)
+                    ? ("audio" as const)
+                    : isReadVideoMime(mentioned)
+                      ? ("video" as const)
+                      : undefined
+
+              if (part.mime === "text/plain" && mediaKind) {
+                const tool = mediaTools[mediaKind]
+                const args = { file_path: filepath }
+                const pieces: Draft<MessageV2.Part>[] = [
+                  {
+                    messageID: info.id,
+                    sessionID: input.sessionID,
+                    type: "text",
+                    synthetic: true,
+                    text: `Called the \`${tool.id}\` tool with the following input: ${JSON.stringify(args)}`,
+                  },
+                ]
+                const exit = yield* provider.getModel(info.model.providerID, info.model.modelID).pipe(
+                  Effect.flatMap((mdl) => {
+                    const controller = new AbortController()
+                    return tool
+                      .execute(args, toolContext(controller.signal, { model: mdl }))
+                      .pipe(Effect.onInterrupt(() => Effect.sync(() => controller.abort())))
+                  }),
+                  Effect.exit,
+                )
+                if (Exit.isFailure(exit)) {
+                  const error = Cause.squash(exit.cause)
+                  log.error("failed to read media file", { error })
+                  const message = error instanceof Error ? error.message : String(error)
+                  yield* bus.publish(Session.Event.Error, {
+                    sessionID: input.sessionID,
+                    error: new NamedError.Unknown({ message }).toObject(),
+                  })
+                  pieces.push({
+                    messageID: info.id,
+                    sessionID: input.sessionID,
+                    type: "text",
+                    synthetic: true,
+                    text: `\`${tool.id}\` tool failed to read ${filepath} with the following error: ${message}`,
+                  })
+                  return pieces
+                }
+                pieces.push({
+                  messageID: info.id,
+                  sessionID: input.sessionID,
+                  type: "text",
+                  synthetic: true,
+                  text: exit.value.output,
+                })
+                if (!exit.value.attachments?.length) {
+                  pieces.push({ ...part, messageID: info.id, sessionID: input.sessionID })
+                  return pieces
+                }
+                pieces.push(
+                  ...exit.value.attachments.map((a) => ({
+                    ...a,
+                    synthetic: true,
+                    filename: a.filename ?? part.filename,
+                    messageID: info.id,
+                    sessionID: input.sessionID,
+                  })),
+                )
+                return pieces
               }
 
               if (part.mime === "text/plain") {
@@ -3244,7 +3356,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                     sessionID: input.sessionID,
                     type: "text",
                     synthetic: true,
-                    text: `Called the \`read\` tool with the following input: {"file_path":"${filepath}"}`,
+                    text: `Called the \`${isAudioAttachment(part.mime) ? "read_audio" : isVideoAttachment(part.mime) ? "read_video" : "read"}\` tool with the following input: {"file_path":"${filepath}"}`,
                   }
               // Size gate on stat, before the file is read (see classifyAttachment):
               // an under-limit file is inlined as-is, an oversized image within
@@ -3945,7 +4057,11 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           }
           receiptPrompts.delete(receipt.id)
         }
-      })
+      }).pipe(
+        // The run has ended: stop shielding its claims from boot reconciliation, even
+        // when there was nothing to ack or settling failed.
+        Effect.ensuring(Effect.sync(() => liveClaimRuns.delete(claimRunKey(lane.sessionID, lane.agentID, owner.runId)))),
+      )
 
     // Removes the retry records of the user turns this run completed successfully.
     // Called only at the run loop's success exits, never from failure, abort or
@@ -4022,7 +4138,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         claimFrontier?: MessageID,
         claimOwner?: ClaimOwner,
       ) {
-        claimOwner ??= { runId: Date.now(), receipts: [], frontier: claimFrontier }
+        claimOwner ??= { runId: nextClaimRunId(), receipts: [], frontier: claimFrontier }
         const ctx = yield* InstanceState.context
         const slog = elog.with({ sessionID })
         let structured: unknown | undefined
@@ -5032,6 +5148,20 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               ? yield* controller.claimNext(lane, claimOwner.runId)
               : yield* controller.extendClaim(lane, claimOwner.runId, claimOwner.receipts[0]?.epoch,
                 step === 0 ? MAX_CLAIM_PER_STEP - claimOwner.receipts.length : MAX_CLAIM_PER_STEP)
+            // A run keeps its claims until it settles them. If none is still claimed, a
+            // stop or boot reconciliation cancelled them while this run kept going: it
+            // can no longer claim lane input, and a waiting input would supersede every
+            // retry and start the next failing step at once. Stop like a cancelled run.
+            if (!extended && claimOwner.receipts.length > 0) {
+              const ids = claimOwner.receipts.map((receipt) => receipt.id)
+              const held = yield* Effect.sync(() => Database.use((db) => db.select({ id: InboxTable.id }).from(InboxTable).where(and(
+                inArray(InboxTable.id, ids), eq(InboxTable.state, "claimed"), eq(InboxTable.run_id, claimOwner.runId),
+              )).get()))
+              if (!held) {
+                yield* slog.warn("run lost its claimed input; stopping", { step, receipts: ids.length })
+                return yield* Effect.interrupt
+              }
+            }
             if (extended) {
               const lease = claimOwner.receipts.map((receipt) => receiptLeases.get(receipt.id)).find((value) => value !== undefined)
               if (lease) for (const receipt of extended.receipts) {
@@ -7702,7 +7832,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               const controller = inboxControllerRef.current
               if (!controller) return undefined
               yield* guard!
-              const runId = Date.now()
+              const runId = nextClaimRunId()
               const claim = yield* controller.claimNext(lane, runId, accepted[0].epoch).pipe(Effect.onExit((exit) => Exit.isFailure(exit)
                 ? Effect.gen(function* () {
                     const receipts = Database.use((db) => db.select({ id: InboxTable.id }).from(InboxTable)
