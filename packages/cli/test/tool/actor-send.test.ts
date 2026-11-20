@@ -17,6 +17,7 @@ import { TaskRegistry } from "../../src/task/registry"
 import { ActorWaiter } from "../../src/actor/waiter"
 import { Inbox } from "../../src/inbox"
 import { InboxTable } from "../../src/inbox/inbox.sql"
+import { ActorRegistryTable } from "../../src/actor/actor.sql"
 import { Team } from "../../src/team"
 import { Truncate } from "../../src/tool"
 import { ToolRegistry } from "../../src/tool"
@@ -475,6 +476,68 @@ describe("actor tool — subagent contract", () => {
   )
 
   it.live(
+    "a peer spawned mid-walk at the cursor's own timestamp is still reached",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const registry = yield* ActorRegistry.Service
+        const chat = yield* sessions.create({ title: "tied" })
+        const register = (index: number) =>
+          Effect.gen(function* () {
+            const actorID = yield* registry.allocateActorID(chat.id, "explore")
+            yield* registry.register({
+              sessionID: chat.id,
+              actorID,
+              mode: "subagent",
+              parentActorID: "main",
+              agent: "explore",
+              description: `worker ${index}`,
+              contextMode: "none",
+              background: true,
+              lifecycle: "ephemeral",
+            })
+            return actorID
+          })
+        // A burst spawn: every row shares one millisecond. Ordering by
+        // time_created cannot page this correctly — a later insert carrying the
+        // cursor's own stamp would sort behind it and never be seen.
+        const tie = 1_700_000_000_000
+        const ids = yield* Effect.forEach(Array.from({ length: 65 }, (_, index) => index), register, {
+          concurrency: 1,
+        })
+        const setCreated = (actorID: string) =>
+          Effect.sync(() =>
+            Database.use((db) =>
+              db
+                .update(ActorRegistryTable)
+                .set({ time_created: tie })
+                .where(and(eq(ActorRegistryTable.session_id, chat.id), eq(ActorRegistryTable.actor_id, actorID)))
+                .run(),
+            ),
+          )
+        for (const actorID of ids) yield* setCreated(actorID)
+
+        const tool = yield* ActorTool
+        const def = yield* tool.init()
+        const first = JSON.parse(
+          (yield* def.execute({ operation: { action: "list" } }, ctxFor(chat.id))).output,
+        ) as ListPage
+        expect(first.actors).toHaveLength(60)
+        expect(first.next_after).toBeDefined()
+
+        const latecomer = yield* register(999)
+        yield* setCreated(latecomer)
+
+        const rest = yield* walkList(def, ctxFor(chat.id), { cursor: first.next_after })
+        const collected = [...first.actors.map((actor) => actor.actor_id), ...rest.ids]
+        expect(collected).toContain(latecomer)
+        expect(new Set(collected).size).toBe(collected.length)
+        expect(collected).toHaveLength(67) // 65 + main + latecomer
+      }),
+    ),
+  )
+
+  it.live(
     "list keeps every page parseable when actor rows are pathologically large",
     provideTmpdirInstance(() =>
       Effect.gen(function* () {
@@ -514,6 +577,8 @@ describe("actor tool — subagent contract", () => {
           expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(50 * 1024)
           expect(page.actors.length).toBeGreaterThan(0)
         }
+        // A configured agent name cannot inflate the address a peer has to copy.
+        for (const actor of pages.flatMap((page) => page.actors)) expect(actor.actor_id.length).toBeLessThanOrEqual(64)
         expect(new Set(ids).size).toBe(81) // 80 + main
         for (const actorID of registered) expect(ids).toContain(actorID)
       }),

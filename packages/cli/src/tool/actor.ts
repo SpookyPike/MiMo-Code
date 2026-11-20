@@ -335,13 +335,11 @@ export const ActorTool = Tool.define(
           // nested children — with the registry's derived liveness, so a worker
           // can find a peer to address without being told its id up front.
           const self = ctx.actorID ?? "main"
-          // The registry query carries no ORDER BY, so its row order is whatever
-          // the planner returns. Sort here by (created, actor_id): a stable total
-          // order is what makes the keyset cursor below skip nothing when a peer
-          // spawns between two pages.
-          const ordered = [...(yield* actorRegistry.listBySession(ctx.sessionID))].sort(
-            (left, right) => left.time.created - right.time.created || left.actorID.localeCompare(right.actorID),
-          )
+          // listBySession orders by rowid (insertion order), so a peer spawned
+          // between two pages can only append — never land behind the cursor.
+          // Ordering by time_created would not: timestamps tie at millisecond
+          // granularity, and a later insert can carry the cursor's own stamp.
+          const ordered = yield* actorRegistry.listBySession(ctx.sessionID)
           let start = 0
           if (op.after !== undefined) {
             const index = ordered.findIndex((entry) => entry.actorID === op.after)
@@ -389,7 +387,16 @@ export const ActorTool = Tool.define(
                 // `liveness` re-reads the row, so status comes from THAT read:
                 // mixing it with the earlier listBySession row can report "idle"
                 // next to "progressing" for one actor in one response.
-                Effect.map((live) => ({ ...candidate, status: live?.actor.status ?? candidate.status, liveness: live?.liveness })),
+                // Every field that feeds a staleness judgement comes from the same
+                // read: mixing an earlier activity stamp with a later liveness can
+                // claim "progressing" next to an activity age past the stall window.
+                Effect.map((live) => ({
+                  ...candidate,
+                  status: live?.actor.status ?? candidate.status,
+                  liveness: live?.liveness,
+                  turn_count: live?.actor.turnCount ?? candidate.turn_count,
+                  last_activity_time: live?.actor.lastActivityTime ?? candidate.last_activity_time,
+                })),
               ),
             { concurrency: "unbounded" },
           )

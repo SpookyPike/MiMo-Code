@@ -4,8 +4,9 @@ Launch a new actor (subagent) to handle complex, multi-step tasks autonomously.
 carries two actions, `list` and `send`. Spawn, run, status, wait, cancel and
 models are restricted to primary agents, and no subagent may spawn a further
 subagent. `list` returns this session's actors (id, agent, status, description,
-parent); `send` reaches the parent (to_actor_id="main") or any peer in that list,
-and never crosses the session boundary. The message lands in the receiver's inbox
+parent); `send` reaches any actor in that list — `main` when the main agent is
+your parent, otherwise the `parent_actor_id` of your own row — and never crosses
+the session boundary. The message lands in the receiver's inbox
 and is read at its next step — an idle peer is woken for another turn — so the
 receiver does not have to wait for your turn to end. Use it for a blocker, a
 question a peer can answer, or a finding that changes the plan; routine progress
