@@ -24,10 +24,11 @@ export function hasActorTool(agent: Pick<Info, "name" | "mode" | "toolAllowlist"
  *    authority is the actor.tools whitelist), and any agent whose allowlist omits
  *    `actor` never reaching this branch.
  *  - `send`: subagents. They may not spawn further subagents, so the spawn/run/
- *    cancel/status/wait/models actions stay unavailable, but a worker needs one
- *    live channel back to report a blocker or a plan-changing finding instead of
- *    waiting for its turn to end. The registry swaps in a send-only schema and the
- *    tool re-checks the contract at runtime.
+ *    cancel/status/wait/models actions stay unavailable, but a worker needs a
+ *    live channel to its peers and its parent: report a blocker, ask a sibling
+ *    for a fact, or find one with `list` instead of waiting for its turn to end.
+ *    The registry swaps in a send/list schema and the tool re-checks the contract
+ *    at runtime.
  *  - `none`: an agent whose toolAllowlist omits `actor` (dream, distill).
  */
 export function actorToolVariant(

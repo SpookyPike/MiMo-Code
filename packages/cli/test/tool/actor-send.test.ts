@@ -17,6 +17,7 @@ import { TaskRegistry } from "../../src/task/registry"
 import { ActorWaiter } from "../../src/actor/waiter"
 import { Inbox } from "../../src/inbox"
 import { InboxTable } from "../../src/inbox/inbox.sql"
+import { ActorRegistryTable } from "../../src/actor/actor.sql"
 import { Team } from "../../src/team"
 import { Truncate } from "../../src/tool"
 import { ToolRegistry } from "../../src/tool"
@@ -208,7 +209,7 @@ describe("actor tool — send action", () => {
 describe("actor tool — subagent contract", () => {
   // A subagent's own session id is the parent session: subagent actors live under
   // ctx.sessionID, so "main" resolves inside it.
-  const subagentCtx = (sessionID: SessionID) => ({ ...ctxFor(sessionID), agent: "general" })
+  const subagentCtx = (sessionID: SessionID) => ({ ...ctxFor(sessionID), agent: "general", actorID: "general-1" })
 
   it.live(
     "a subagent may send to main",
@@ -253,7 +254,7 @@ describe("actor tool — subagent contract", () => {
         const tool = yield* ActorTool
         const def = yield* tool.init()
 
-        // cast: the send-only schema rejects this shape at parse time; the cast
+        // cast: the send/list schema rejects this shape at parse time; the cast
         // drives the runtime guard, which is the second barrier.
         const exit = yield* def
           .execute(
@@ -268,7 +269,7 @@ describe("actor tool — subagent contract", () => {
   )
 
   it.live(
-    "a subagent may not send to a sibling or another session",
+    "a subagent may send to a sibling in its session and is rejected outside it",
     provideTmpdirInstance(() =>
       Effect.gen(function* () {
         const sessions = yield* Session.Service
@@ -288,10 +289,45 @@ describe("actor tool — subagent contract", () => {
         const tool = yield* ActorTool
         const def = yield* tool.init()
 
-        const toSibling = yield* def
-          .execute({ operation: { action: "send", to_actor_id: sibling, content: "hi" } }, subagentCtx(chat.id))
-          .pipe(Effect.exit)
-        expect(toSibling._tag).toBe("Failure")
+        const toSibling = yield* def.execute(
+          { operation: { action: "send", to_actor_id: sibling, content: "do you have the parser map?" } },
+          subagentCtx(chat.id),
+        )
+        expect(toSibling.title).toBe(`Sent to ${sibling}`)
+        const rows = yield* Effect.sync(() =>
+          Database.use((db) =>
+            db
+              .select()
+              .from(InboxTable)
+              .where(and(eq(InboxTable.receiver_session_id, chat.id), eq(InboxTable.receiver_actor_id, sibling)))
+              .all(),
+          ),
+        )
+        expect(rows).toHaveLength(1)
+        expect(rows[0]?.state).toBe("accepted")
+        // The receiver must be able to reply: the recorded sender is the actor id,
+        // not the agent name ("general").
+        expect(rows[0]?.sender_actor_id).toBe("general-1")
+
+        // Same-session to_session_id is tolerated; a foreign session is not.
+        const explicitSame = yield* def.execute(
+          { operation: { action: "send", to_actor_id: sibling, to_session_id: chat.id, content: "again" } },
+          subagentCtx(chat.id),
+        )
+        // "Success" alone would also cover the structured receiver-not-found
+        // result, so assert the delivery: a second accepted row for the sibling.
+        expect(explicitSame.title).toBe(`Sent to ${sibling}`)
+        const delivered = yield* Effect.sync(() =>
+          Database.use((db) =>
+            db
+              .select()
+              .from(InboxTable)
+              .where(and(eq(InboxTable.receiver_session_id, chat.id), eq(InboxTable.receiver_actor_id, sibling)))
+              .all(),
+          ),
+        )
+        expect(delivered).toHaveLength(2)
+        expect(delivered.every((row) => row.input_message_id !== null)).toBe(true)
 
         const toOtherSession = yield* def
           .execute(
@@ -300,6 +336,314 @@ describe("actor tool — subagent contract", () => {
           )
           .pipe(Effect.exit)
         expect(toOtherSession._tag).toBe("Failure")
+      }),
+    ),
+  )
+
+  type ListPage = {
+    actors: Array<{ actor_id: string; description: string; agent: string; self: boolean }>
+    total: number
+    next_after?: string
+  }
+
+  // Walks `list` to exhaustion the way a model must: follow next_after until it
+  // stops, collecting ids. Returns every page so a caller can assert the walk
+  // parsed, stayed bounded and duplicated nothing.
+  type WalkResult = { pages: ListPage[]; ids: string[] }
+  const walkList = (
+    def: { execute: (input: any, ctx: any) => Effect.Effect<{ output: string }, any, any> },
+    ctx: any,
+    options: { cursor?: string; limit?: number } = {},
+  ): Effect.Effect<WalkResult, any, any> =>
+    Effect.gen(function* () {
+      const pages: ListPage[] = []
+      const ids: string[] = []
+      let cursor: string | undefined = options.cursor
+      const limit = options.limit ?? 30
+      for (let step = 0; step < limit; step++) {
+        const result = yield* def.execute(
+          { operation: { action: "list", ...(cursor !== undefined ? { after: cursor } : {}) } },
+          ctx,
+        )
+        // The tool wrapper truncates an oversized output into unparsable text, so
+        // every page has to survive JSON.parse on its own.
+        const page = JSON.parse(result.output) as ListPage
+        pages.push(page)
+        ids.push(...page.actors.map((actor) => actor.actor_id))
+        cursor = page.next_after
+        if (cursor === undefined) break
+      }
+      return { pages, ids } satisfies WalkResult
+    }) as Effect.Effect<WalkResult, any, any>
+
+  it.live(
+    "list pages a crowded session so every peer stays reachable",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const registry = yield* ActorRegistry.Service
+        const chat = yield* sessions.create({ title: "crowded" })
+        const longDescription = "worker with a very long brief: " + "x".repeat(600)
+        const registered: string[] = []
+        yield* Effect.forEach(
+          Array.from({ length: 65 }, (_, index) => index),
+          (index) =>
+            Effect.gen(function* () {
+              const actorID = yield* registry.allocateActorID(chat.id, "explore")
+              yield* registry.register({
+                sessionID: chat.id,
+                actorID,
+                mode: "subagent",
+                parentActorID: "main",
+                agent: "explore",
+                description: index === 64 ? longDescription : `worker ${index}`,
+                contextMode: "none",
+                background: true,
+                lifecycle: "ephemeral",
+              })
+              registered.push(actorID)
+            }),
+          { concurrency: 1 },
+        )
+        const tool = yield* ActorTool
+        const def = yield* tool.init()
+
+        const { pages, ids } = yield* walkList(def, ctxFor(chat.id))
+        expect(pages[0]?.total).toBe(66) // 65 workers + main
+        expect(pages[0]?.actors).toHaveLength(60)
+        expect(new Set(ids).size).toBe(66)
+        expect(ids).toHaveLength(66) // no duplicate across the page boundary
+        expect(ids).toContain("main")
+        for (const actorID of registered) expect(ids).toContain(actorID)
+
+        // A long spawn description must not blow the per-response byte budget.
+        const longest = pages.flatMap((page) => page.actors).find((actor) =>
+          actor.description.startsWith("worker with a very long brief"),
+        )
+        expect(longest?.description.length).toBeLessThanOrEqual(160)
+
+        // An unusable cursor is recoverable, not a silent empty page.
+        const unknown = yield* def
+          .execute({ operation: { action: "list", after: "no-such-actor" } }, ctxFor(chat.id))
+          .pipe(Effect.exit)
+        expect(unknown._tag).toBe("Failure")
+      }),
+    ),
+  )
+
+  it.live(
+    "a peer spawned between pages does not make the walk skip or repeat one",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const registry = yield* ActorRegistry.Service
+        const chat = yield* sessions.create({ title: "growing" })
+        const register = (index: number) =>
+          Effect.gen(function* () {
+            const actorID = yield* registry.allocateActorID(chat.id, "explore")
+            yield* registry.register({
+              sessionID: chat.id,
+              actorID,
+              mode: "subagent",
+              parentActorID: "main",
+              agent: "explore",
+              description: `worker ${index}`,
+              contextMode: "none",
+              background: true,
+              lifecycle: "ephemeral",
+            })
+            return actorID
+          })
+        yield* Effect.forEach(Array.from({ length: 65 }, (_, index) => index), register, { concurrency: 1 })
+        const tool = yield* ActorTool
+        const def = yield* tool.init()
+
+        const first = JSON.parse(
+          (yield* def.execute({ operation: { action: "list" } }, ctxFor(chat.id))).output,
+        ) as ListPage
+        expect(first.next_after).toBeDefined()
+
+        // A spawn lands mid-walk. The cursor is keyed on the last row seen, so the
+        // new actor must appear exactly once and no earlier row may repeat.
+        const latecomer = yield* register(999)
+        const rest = yield* walkList(def, ctxFor(chat.id), { cursor: first.next_after })
+        const collected = [...first.actors.map((actor) => actor.actor_id), ...rest.ids]
+        expect(new Set(collected).size).toBe(collected.length)
+        expect(collected).toContain(latecomer)
+        expect(collected).toHaveLength(67) // 65 + main + latecomer
+      }),
+    ),
+  )
+
+  it.live(
+    "a peer spawned mid-walk at the cursor's own timestamp is still reached",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const registry = yield* ActorRegistry.Service
+        const chat = yield* sessions.create({ title: "tied" })
+        const register = (index: number) =>
+          Effect.gen(function* () {
+            const actorID = yield* registry.allocateActorID(chat.id, "explore")
+            yield* registry.register({
+              sessionID: chat.id,
+              actorID,
+              mode: "subagent",
+              parentActorID: "main",
+              agent: "explore",
+              description: `worker ${index}`,
+              contextMode: "none",
+              background: true,
+              lifecycle: "ephemeral",
+            })
+            return actorID
+          })
+        // A burst spawn: every row shares one millisecond. Ordering by
+        // time_created cannot page this correctly — a later insert carrying the
+        // cursor's own stamp would sort behind it and never be seen.
+        const tie = 1_700_000_000_000
+        const ids = yield* Effect.forEach(Array.from({ length: 65 }, (_, index) => index), register, {
+          concurrency: 1,
+        })
+        const setCreated = (actorID: string) =>
+          Effect.sync(() =>
+            Database.use((db) =>
+              db
+                .update(ActorRegistryTable)
+                .set({ time_created: tie })
+                .where(and(eq(ActorRegistryTable.session_id, chat.id), eq(ActorRegistryTable.actor_id, actorID)))
+                .run(),
+            ),
+          )
+        for (const actorID of ids) yield* setCreated(actorID)
+
+        const tool = yield* ActorTool
+        const def = yield* tool.init()
+        const first = JSON.parse(
+          (yield* def.execute({ operation: { action: "list" } }, ctxFor(chat.id))).output,
+        ) as ListPage
+        expect(first.actors).toHaveLength(60)
+        expect(first.next_after).toBeDefined()
+
+        const latecomer = yield* register(999)
+        yield* setCreated(latecomer)
+
+        const rest = yield* walkList(def, ctxFor(chat.id), { cursor: first.next_after })
+        const collected = [...first.actors.map((actor) => actor.actor_id), ...rest.ids]
+        expect(collected).toContain(latecomer)
+        expect(new Set(collected).size).toBe(collected.length)
+        expect(collected).toHaveLength(67) // 65 + main + latecomer
+      }),
+    ),
+  )
+
+  it.live(
+    "list keeps every page parseable when actor rows are pathologically large",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const registry = yield* ActorRegistry.Service
+        const chat = yield* sessions.create({ title: "bulky" })
+        const longAgent = "a".repeat(700)
+        const controlDescription = "\u0001".repeat(200)
+        const registered: string[] = []
+        yield* Effect.forEach(
+          Array.from({ length: 80 }, (_, index) => index),
+          (index) =>
+            Effect.gen(function* () {
+              // A long agent type also lengthens the allocated actor_id.
+              const actorType = index % 5 === 0 ? `${longAgent}${index}` : "explore"
+              const actorID = yield* registry.allocateActorID(chat.id, actorType)
+              yield* registry.register({
+                sessionID: chat.id,
+                actorID,
+                mode: "subagent",
+                parentActorID: "main",
+                agent: actorType,
+                description: controlDescription,
+                contextMode: "none",
+                background: true,
+                lifecycle: "ephemeral",
+              })
+              registered.push(actorID)
+            }),
+          { concurrency: 1 },
+        )
+        const tool = yield* ActorTool
+        const def = yield* tool.init()
+
+        const { pages, ids } = yield* walkList(def, ctxFor(chat.id), { limit: 40 })
+        for (const page of pages) {
+          expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(50 * 1024)
+          expect(page.actors.length).toBeGreaterThan(0)
+        }
+        // A configured agent name cannot inflate the address a peer has to copy.
+        for (const actor of pages.flatMap((page) => page.actors)) expect(actor.actor_id.length).toBeLessThanOrEqual(64)
+        expect(new Set(ids).size).toBe(81) // 80 + main
+        for (const actorID of registered) expect(ids).toContain(actorID)
+      }),
+    ),
+  )
+
+  it.live(
+    "a subagent lists the session's actors and sees itself",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const registry = yield* ActorRegistry.Service
+        const chat = yield* sessions.create({ title: "chat" })
+        const sibling = yield* registry.allocateActorID(chat.id, "explore")
+        yield* registry.register({
+          sessionID: chat.id,
+          actorID: sibling,
+          mode: "subagent",
+          parentActorID: "main",
+          agent: "explore",
+          description: "sibling",
+          contextMode: "none",
+          background: true,
+          lifecycle: "ephemeral",
+        })
+        const tool = yield* ActorTool
+        const def = yield* tool.init()
+
+        // ctx.actorID is the caller's own actor id; main is registered by the
+        // session itself, so the list carries both ends of the session.
+        const result = yield* def.execute({ operation: { action: "list" } }, {
+          ...subagentCtx(chat.id),
+          actorID: sibling,
+        })
+        const actors = JSON.parse(result.output).actors as Array<{
+          actor_id: string
+          self: boolean
+          parent_actor_id?: string
+        }>
+        const ids = actors.map((actor) => actor.actor_id)
+        expect(ids).toContain("main")
+        expect(ids).toContain(sibling)
+        expect(actors.find((actor) => actor.actor_id === sibling)?.self).toBe(true)
+        expect(actors.find((actor) => actor.actor_id === "main")?.self).toBe(false)
+        // the parent link survives into the roster, so a worker can tell whose
+        // child a peer is
+        expect(actors.find((actor) => actor.actor_id === sibling)?.parent_actor_id).toBe("main")
+
+        // A list never leaks another session's actors.
+        const other = yield* sessions.create({ title: "other" })
+        const otherActor = yield* registry.allocateActorID(other.id, "general")
+        yield* registry.register({
+          sessionID: other.id,
+          actorID: otherActor,
+          mode: "subagent",
+          agent: "general",
+          description: "elsewhere",
+          contextMode: "none",
+          background: true,
+          lifecycle: "ephemeral",
+        })
+        const scoped = yield* def.execute({ operation: { action: "list" } }, subagentCtx(chat.id))
+        expect(JSON.parse(scoped.output).actors.map((actor: { actor_id: string }) => actor.actor_id)).not.toContain(
+          otherActor,
+        )
       }),
     ),
   )

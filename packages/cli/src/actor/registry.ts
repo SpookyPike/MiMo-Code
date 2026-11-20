@@ -17,7 +17,7 @@ import type {
 import { deriveLiveness, DEFAULT_LIVENESS_ABANDON_MS } from "./schema"
 import * as Events from "./events"
 import { SYSTEM_SPAWNED_AGENT_TYPES } from "@/agent/config"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 
 // Identifies the registering process; a different token does not prove termination.
 const PROCESS_INSTANCE_ID = randomUUID()
@@ -367,7 +367,17 @@ export const layer: Layer.Layer<Service, never, Bus.Service> = Layer.effect(
     const listBySession = Effect.fn("ActorRegistry.listBySession")(function* (sessionID: SessionID) {
       const rows = yield* Effect.sync(() =>
         Database.use((db) =>
-          db.select().from(ActorRegistryTable).where(eq(ActorRegistryTable.session_id, sessionID)).all(),
+          db
+            .select()
+            .from(ActorRegistryTable)
+            .where(eq(ActorRegistryTable.session_id, sessionID))
+            // Insertion order, which is what makes `actor list` paging correct:
+            // rowid is strictly increasing per insert, so a peer spawned mid-walk
+            // can only append. Ordering by time_created cannot promise that — two
+            // rows can share a millisecond, and a later insert may carry the same
+            // stamp as the cursor and sort before it.
+            .orderBy(sql`rowid`)
+            .all(),
         ),
       )
       return rows.map(fromRow)
@@ -511,7 +521,14 @@ export const layer: Layer.Layer<Service, never, Bus.Service> = Layer.effect(
             .all(),
         ),
       )
-      const prefix = `${agentType}-`
+      // The id is the address a peer copies out of `list`, so it must stay short
+      // enough that a page of them still fits the tool budget. Ordinary agent names
+      // are untouched; a pathologically long configured name keeps a bounded prefix
+      // plus a short hash of the full name, so two such names cannot collide.
+      const bounded = agentType.length > 48
+        ? `${agentType.slice(0, 48)}-${createHash("sha1").update(agentType).digest("hex").slice(0, 6)}`
+        : agentType
+      const prefix = `${bounded}-`
       let max = 0
       for (const row of existing) {
         if (row.actor_id.startsWith(prefix)) {
@@ -519,7 +536,7 @@ export const layer: Layer.Layer<Service, never, Bus.Service> = Layer.effect(
           if (Number.isFinite(n) && n > max) max = n
         }
       }
-      return `${agentType}-${max + 1}`
+      return `${prefix}${max + 1}`
     })
 
     // Initialization cannot infer execution failure from another instance ID.

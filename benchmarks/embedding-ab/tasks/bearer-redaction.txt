@@ -1,0 +1,8 @@
+Audit the previous-error recovery path for credential disclosure. A security report
+found that a credential embedded in a tool error can survive into stored or recalled
+failure evidence. Trace the full path from tool error to persistence and prompt
+context; remove secret material while retaining useful diagnostics and existing
+bounds. Add adversarial regression coverage in the focused session tests, run those
+tests, and report remaining leak paths. Check relevant project memory for prior
+security work when useful, then verify recalled details against current source.
+Treat current source and tests as authoritative.

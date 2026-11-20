@@ -401,7 +401,7 @@ export const layer = Layer.effect(
       }
 
       // No subagent may spawn further subagents. `actor` is the only tool that
-      // spawns/runs child agents, so a subagent gets the send-only variant: the
+      // spawns/runs child agents, so a subagent gets the send/list variant: the
       // action union collapses to `send`, which keeps the recursion surface closed
       // while giving a worker one live channel back to its parent. Gate on mode
       // rather than agent name so a user-config subagent (which defaults to

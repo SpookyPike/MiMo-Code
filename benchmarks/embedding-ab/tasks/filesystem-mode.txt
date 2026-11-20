@@ -1,0 +1,7 @@
+Review the stream-creation path in `packages/cli/src/util/filesystem.ts` for a
+permission window when creating a new file. Ensure a newly created file is never
+briefly exposed with broader permissions than the intended mode, including when
+creation races with another writer. Add focused regression coverage in
+`packages/cli/test/util/filesystem.test.ts` and preserve existing behavior for
+already-existing files and stream errors. Run the focused filesystem tests and
+summarize the change.
