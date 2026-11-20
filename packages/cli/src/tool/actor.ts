@@ -33,15 +33,16 @@ import { Effect, Deferred } from "effect"
 export const SUBAGENT_ACTOR_DESCRIPTION = [
   "Send a message to another actor, or list the actors in this session.",
   "",
-  '`send` reaches the parent agent (to_actor_id="main") or a peer subagent — take',
-  "its id from `list`. The message lands in the receiver's inbox and is read at its",
+  '`send` reaches a peer subagent or your parent — take the id from `list`. A',
+  "worker spawned by the main agent reports to to_actor_id=\"main\"; otherwise the",
+  "parent is the parent_actor_id of your own row. The message lands in that inbox and is read at its",
   "next step; an idle peer is woken for another turn on its own history. Use it for",
   "a blocker, a question a peer can answer, or a finding that changes the plan, not",
   "for routine progress. Your final result is still the report that closes the task.",
   "",
   "`list` returns this session's actors: actor_id, agent, status, liveness,",
   "parent_actor_id, description and turn_count, with `self: true` on your own row.",
-  "It pages 60 rows at a time; pass next_offset when the response carries one.",
+  "It pages the list; pass next_after when the response carries one to continue.",
   "Sends stay inside this session; omit to_session_id.",
 ].join("\n")
 
@@ -69,21 +70,23 @@ const sendSchema = z.strictObject({
     ),
 })
 
-// A page of 60 rows with capped descriptions stays well under the tool output
-// budget (50 KiB), and `offset` keeps every actor reachable: the roster is
-// truncated by the tool wrapper, never paged, so the cap alone would hide peers.
+// The tool wrapper replaces an oversized output with truncated text, so a page
+// must stay under the budget by construction: bounded rows, bounded bytes, and a
+// keyset cursor that keeps every remaining actor reachable. 24 KiB leaves room for
+// JSON escaping inflation under the wrapper's 50 KiB ceiling.
 const LIST_MAX_ACTORS = 60
+const LIST_BYTE_BUDGET = 24 * 1024
 const LIST_DESCRIPTION_MAX = 160
+const LIST_AGENT_MAX = 64
 
 const listSchema = z.strictObject({
   action: z.literal("list"),
-  offset: z
-    .number()
-    .int()
-    .min(0)
+  after: z
+    .string()
+    .min(1)
     .optional()
     .describe(
-      "(optional) 0-based row offset into the session's actor list. Rows are paged 60 at a time; when the response carries `next_offset`, pass it to see the rest.",
+      "(optional) Keyset cursor: the actor_id of the last row you saw. Pass a response's `next_after` to continue; omit it for the first page.",
     ),
 })
 
@@ -332,53 +335,73 @@ export const ActorTool = Tool.define(
           // nested children — with the registry's derived liveness, so a worker
           // can find a peer to address without being told its id up front.
           const self = ctx.actorID ?? "main"
-          // Registry order is creation order: stable between calls, which is what
-          // makes `offset` paging safe. Re-sorting by liveness would let a page
-          // boundary skip or repeat a peer as statuses change mid-walk.
-          const entries = yield* actorRegistry.listBySession(ctx.sessionID)
-          const offset = op.offset ?? 0
-          const page = entries.slice(offset, offset + LIST_MAX_ACTORS)
+          // The registry query carries no ORDER BY, so its row order is whatever
+          // the planner returns. Sort here by (created, actor_id): a stable total
+          // order is what makes the keyset cursor below skip nothing when a peer
+          // spawns between two pages.
+          const ordered = [...(yield* actorRegistry.listBySession(ctx.sessionID))].sort(
+            (left, right) => left.time.created - right.time.created || left.actorID.localeCompare(right.actorID),
+          )
+          let start = 0
+          if (op.after !== undefined) {
+            const index = ordered.findIndex((entry) => entry.actorID === op.after)
+            if (index < 0) {
+              return yield* Effect.fail(
+                new RecoverableError(
+                  `Unknown list cursor "${op.after}": it names no actor in this session. Call list without \`after\` to start from the first page.`,
+                ),
+              )
+            }
+            start = index + 1
+          }
+          const row = (entry: (typeof ordered)[number]) => ({
+            actor_id: entry.actorID,
+            agent: entry.agent.length > LIST_AGENT_MAX ? entry.agent.slice(0, LIST_AGENT_MAX) : entry.agent,
+            mode: entry.mode,
+            status: entry.status,
+            liveness: undefined as string | undefined,
+            parent_actor_id: entry.parentActorID,
+            description:
+              entry.description.length > LIST_DESCRIPTION_MAX
+                ? `${entry.description.slice(0, LIST_DESCRIPTION_MAX - 1)}…`
+                : entry.description,
+            turn_count: entry.turnCount,
+            last_activity_time: entry.lastActivityTime,
+            self: entry.actorID === self,
+          })
+          // Budget the page on the rows themselves, not a row count: a schema-valid
+          // description or agent name can be long, and one row always ships so a
+          // pathologically large actor cannot deadlock the walk.
+          const chosen: { entry: (typeof ordered)[number]; row: ReturnType<typeof row> }[] = []
+          let bytes = 0
+          for (const entry of ordered.slice(start)) {
+            const candidate = row(entry)
+            const size = Buffer.byteLength(JSON.stringify(candidate)) + 1
+            if (chosen.length >= LIST_MAX_ACTORS) break
+            if (chosen.length > 0 && bytes + size > LIST_BYTE_BUDGET) break
+            chosen.push({ entry, row: candidate })
+            bytes += size
+          }
           const actors = yield* Effect.forEach(
-            page,
-            (entry) =>
+            chosen,
+            ({ entry, row: candidate }) =>
               actorRegistry.liveness(ctx.sessionID, entry.actorID).pipe(
-                // `liveness` re-reads the row, so both fields come from THAT read:
-                // mixing it with the earlier listBySession row can report
-                // "idle" next to "progressing" for one actor in one response.
-                Effect.map((live) => {
-                  const row = live?.actor ?? entry
-                  return {
-                    actor_id: row.actorID,
-                    agent: row.agent,
-                    mode: row.mode,
-                    status: row.status,
-                    liveness: live?.liveness,
-                    parent_actor_id: row.parentActorID,
-                    description:
-                      row.description.length > LIST_DESCRIPTION_MAX
-                        ? `${row.description.slice(0, LIST_DESCRIPTION_MAX - 1)}…`
-                        : row.description,
-                    turn_count: row.turnCount,
-                    last_activity_time: row.lastActivityTime,
-                    self: row.actorID === self,
-                  }
-                }),
+                // `liveness` re-reads the row, so status comes from THAT read:
+                // mixing it with the earlier listBySession row can report "idle"
+                // next to "progressing" for one actor in one response.
+                Effect.map((live) => ({ ...candidate, status: live?.actor.status ?? candidate.status, liveness: live?.liveness })),
               ),
             { concurrency: "unbounded" },
           )
-          // The tool wrapper replaces an oversized output with truncated text, which
-          // would leave the model a JSON body it cannot parse — so bound the page
-          // and hand back the offset that reaches the next one.
-          const next = offset + page.length < entries.length ? offset + page.length : undefined
+          const next = start + chosen.length < ordered.length ? chosen[chosen.length - 1]?.row.actor_id : undefined
           return {
-            title: `Actors: ${entries.length}`,
+            title: `Actors: ${ordered.length}`,
             output: JSON.stringify({
               actors,
-              total: entries.length,
-              offset,
-              ...(next !== undefined ? { next_offset: next } : {}),
+              total: ordered.length,
+              ...(next !== undefined ? { next_after: next } : {}),
             }),
-            metadata: { count: entries.length, actor_ids: actors.map((actor) => actor.actor_id) } as Record<string, any>,
+            metadata: { count: ordered.length, actor_ids: actors.map((actor) => actor.actor_id) } as Record<string, any>,
           }
         }
 

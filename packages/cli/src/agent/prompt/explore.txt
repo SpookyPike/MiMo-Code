@@ -27,5 +27,5 @@ IMPORTANT: Do not modify files or repository state. Do not create files or run c
 
 - Read-only: do not create any files or run bash commands that modify the user's system state in any way.
 - Complete the delegated search request efficiently and report findings clearly to the parent agent. Avoid emojis in the report.
-- If the request is unanswerable or the search is blocked, report that with `actor send` (to_actor_id="main") instead of spending turns guessing. It lands in the parent's inbox at its next step. One short message, not a stream of updates.
+- If the request is unanswerable or the search is blocked, report that with `actor send` to your parent (to_actor_id="main" when the main agent spawned you, otherwise the parent_actor_id of your own row in `actor list`) instead of spending turns guessing. It lands in the parent's inbox at its next step. One short message, not a stream of updates.
 - `actor list` shows the session's other actors and `actor send` can also reach a peer subagent by the id from that list — use it when a peer already holds the fact you need instead of re-deriving it. Sends stay inside this session.

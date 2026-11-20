@@ -69,8 +69,8 @@ THE EXCEPTION — `run` blocks the conversation; only for a tiny lookup that gat
 - cancel: stop a running actor (graceful). required: actor_id. Idempotent.
 - list:   list this session's actors: actor_id, agent, mode, status, liveness,
           parent_actor_id, description, turn_count, and `self: true` on your own row.
-          optional: offset (rows are paged 60 at a time; pass `next_offset` from a
-          previous response to see the rest).
+          optional: after (keyset cursor; pass `next_after` from a previous
+          response to continue the walk — rows are paged and byte-bounded).
           Use it to discover a peer before `send`, instead of asking the user or
           guessing an id.
 - send:   deliver message to another actor's inbox, waking it for another turn.
