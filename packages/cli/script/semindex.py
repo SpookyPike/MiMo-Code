@@ -343,7 +343,18 @@ def docs_lit(limit: int | None, known: dict[str, str] | None = None):
                     )
                 )
     pdf_stems = {path.stem for path in pdfs}
-    for path in sorted((LIT_ROOT / "docs").rglob("*.md")):
+    # `docs/` is always indexed. SEMINDEX_LIT_MD_DIRS adds colon-separated roots
+    # relative to LIT_ROOT, for repositories that keep documentation beside the
+    # code rather than under docs/ (flash/, hydro/docs/, .mimocode/skills/).
+    md_roots = [LIT_ROOT / "docs"]
+    extra_md = os.environ.get("SEMINDEX_LIT_MD_DIRS", "")
+    if extra_md:
+        md_roots += [LIT_ROOT / d.strip() for d in extra_md.split(":") if d.strip()]
+    md_paths = set()
+    for root in md_roots:
+        if root.is_dir():
+            md_paths.update(root.rglob("*.md"))
+    for path in sorted(md_paths):
         if "/.worktrees/" in str(path) or path.stem in pdf_stems:
             continue  # duplicate of an indexed PDF
         try:
