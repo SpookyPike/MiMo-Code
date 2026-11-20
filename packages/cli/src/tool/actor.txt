@@ -1,17 +1,22 @@
 Launch a new actor (subagent) to handle complex, multi-step tasks autonomously.
 
 **Subagent restriction:** When you are running as a subagent, your `actor` tool
-carries one action, `send`. Spawn, run, status, wait, cancel and models are
-restricted to primary agents, and no subagent may spawn a further subagent. Use
-`send` with to_actor_id="main" to report a blocker or a finding that changes the
-plan; it lands in the parent's inbox and is read at its next step, so the parent
-does not have to wait for your turn to end. Your final result is still the report
-that closes the task, and routine progress does not need a message.
+carries two actions, `list` and `send`. Spawn, run, status, wait, cancel and
+models are restricted to primary agents, and no subagent may spawn a further
+subagent. `list` returns this session's actors (id, agent, status, description,
+parent); `send` reaches the parent (to_actor_id="main") or any peer in that list,
+and never crosses the session boundary. The message lands in the receiver's inbox
+and is read at its next step — an idle peer is woken for another turn — so the
+receiver does not have to wait for your turn to end. Use it for a blocker, a
+question a peer can answer, or a finding that changes the plan; routine progress
+does not need a message. Your final result is still the report that closes the
+task.
 
-**Parent side:** a subagent may send to you mid-run. Those messages arrive as an
-`<inbox from="...">` block between steps, never inside a running tool call, and
-they cost your context, so a well-briefed worker sends few of them. A message is
-not a deliverable: the task closes on the worker's final result.
+**Parent side:** a subagent may send to you mid-run, and two subagents may
+message each other. Those messages arrive as an `<inbox from="...">` block
+between steps, never inside a running tool call, and they cost context, so a
+well-briefed worker sends few of them. A message is not a deliverable: the task
+closes on the worker's final result.
 
 JSON calls wrap the action payload inside an `operation` object; `action` is the discriminator field.
 
@@ -27,6 +32,7 @@ Examples:
 {"operation":{"action":"wait","actor_id":"<existing>"}}
 {"operation":{"action":"cancel","actor_id":"<existing>"}}
 {"operation":{"action":"send","to_actor_id":"<existing>","content":"<message>"}}
+{"operation":{"action":"list"}}
 THE EXCEPTION — `run` blocks the conversation; only for a tiny lookup that gates this very turn:
 {"operation":{"action":"run","subagent_type":"explore","description":"One tiny blocking lookup","prompt":"<full task>"}}
 
@@ -61,6 +67,10 @@ THE EXCEPTION — `run` blocks the conversation; only for a tiny lookup that gat
           required: actor_id. optional: timeout_ms.
           Returns: { status, executionState?, actor_id, result?, error? }; the same completion rules apply.
 - cancel: stop a running actor (graceful). required: actor_id. Idempotent.
+- list:   list this session's actors: actor_id, agent, mode, status, liveness,
+          parent_actor_id, description, turn_count, and `self: true` on your own row.
+          No parameters. Use it to discover a peer before `send`, instead of
+          asking the user or guessing an id.
 - send:   deliver message to another actor's inbox, waking it for another turn.
           required: to_actor_id, content.
           optional: to_session_id, type (default "text").

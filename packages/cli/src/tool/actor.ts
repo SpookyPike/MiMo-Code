@@ -24,18 +24,24 @@ import { inboxServiceRef } from "@/inbox/inbox-ref"
 import { inboxControllerRef } from "@/inbox"
 import { Effect, Deferred } from "effect"
 
-// Subagents get `actor` for exactly one purpose: reporting back to the parent
-// agent mid-run. They must not spawn, run, cancel, inspect or enumerate, so the
-// registry swaps in a send-only schema for them (see actorToolVariant in
-// agent/config.ts and the variant branch in tool/registry.ts). The runtime guard
-// in `run` below rejects everything except `send` to "main" even if a model
-// reaches for an action the schema no longer offers.
+// Subagents get `actor` for one purpose: talking to other actors while they work.
+// They may not spawn, run, cancel, wait on, or inspect actors, so the registry
+// swaps in a send/list schema for them (see actorToolVariant in agent/config.ts
+// and the variant branch in tool/registry.ts). The runtime guard in `run` below
+// re-checks the same contract even if a model reaches for an action the schema no
+// longer offers.
 export const SUBAGENT_ACTOR_DESCRIPTION = [
-  'Send an intermediate message to the parent agent (to_actor_id="main").',
-  "This is your only live channel back: the message lands in the parent's inbox and",
-  "is read at its next step. Use it for a blocker, or for a finding that changes the",
-  "plan, not for routine progress. Your final result is still the report that closes",
-  "the task.",
+  "Send a message to another actor, or list the actors in this session.",
+  "",
+  '`send` reaches the parent agent (to_actor_id="main") or a peer subagent — take',
+  "its id from `list`. The message lands in the receiver's inbox and is read at its",
+  "next step; an idle peer is woken for another turn on its own history. Use it for",
+  "a blocker, a question a peer can answer, or a finding that changes the plan, not",
+  "for routine progress. Your final result is still the report that closes the task.",
+  "",
+  "`list` returns this session's actors: actor_id, agent, status, liveness,",
+  "parent_actor_id, description and turn_count, with `self: true` on your own row.",
+  "Sends stay inside this session; omit to_session_id.",
 ].join("\n")
 
 const sendSchema = z.strictObject({
@@ -62,8 +68,12 @@ const sendSchema = z.strictObject({
     ),
 })
 
+const listSchema = z.strictObject({
+  action: z.literal("list"),
+})
+
 export const subagentParameters = z.strictObject({
-  operation: z.discriminatedUnion("action", [sendSchema]).meta({ type: "object" }),
+  operation: z.discriminatedUnion("action", [sendSchema, listSchema]).meta({ type: "object" }),
 })
 
 export interface ActorPromptOps {
@@ -239,6 +249,7 @@ export const ActorTool = Tool.define(
             spawnSchema,
             runSchema,
             statusSchema,
+            listSchema,
             waitSchema,
             cancelSchema,
             sendSchema,
@@ -252,25 +263,26 @@ export const ActorTool = Tool.define(
         const bridge = yield* EffectBridge.make()
         const cfg = yield* config.get()
 
-        // A subagent may only report to its parent. The registry already hands it a
-        // send-only schema (subagentParameters), but a model can still emit an
+        // A subagent may list this session's actors and message any of them, but
+        // never across a session boundary. The registry already hands it a
+        // send/list schema (subagentParameters), but a model can still emit an
         // action the schema no longer offers, or reach the tool through the exec
         // gateway, so the contract is enforced here as well. Peer actors have a
         // primary agent type and are unaffected; system-spawned agents keep the
         // full surface because their authority is the actor.tools whitelist.
         const caller = yield* agent.get(ctx.agent)
         if (caller?.mode === "subagent" && !SYSTEM_SPAWNED_AGENT_TYPES.has(caller.name)) {
-          if (op.action !== "send") {
+          if (op.action !== "send" && op.action !== "list") {
             return yield* Effect.fail(
               new RecoverableError(
-                `Subagents can only use actor send to communicate with the parent agent. You are running as "${caller.name}"; use actor send with to_actor_id="main" to report progress or findings.`,
+                `Subagents can only use actor list and actor send. You are running as "${caller.name}"; use actor list to find a peer, then actor send with to_actor_id="main" or a peer id from that list.`,
               ),
             )
           }
-          if (op.to_actor_id !== "main" || op.to_session_id !== undefined) {
+          if (op.action === "send" && op.to_session_id !== undefined && op.to_session_id !== ctx.sessionID) {
             return yield* Effect.fail(
               new RecoverableError(
-                'A subagent may only send to its parent: use to_actor_id="main" and omit to_session_id.',
+                'A subagent may only send inside its own session: omit to_session_id, or pass the id of the session you are running in.',
               ),
             )
           }
@@ -300,6 +312,38 @@ export const ActorTool = Tool.define(
           return undefined
         })
 
+        if (op.action === "list") {
+          // Discovery surface: every actor of this session — main, siblings and
+          // nested children — with the registry's derived liveness, so a worker
+          // can find a peer to address without being told its id up front.
+          const self = ctx.actorID ?? "main"
+          const entries = yield* actorRegistry.listBySession(ctx.sessionID)
+          const actors = yield* Effect.forEach(
+            entries,
+            (entry) =>
+              actorRegistry.liveness(ctx.sessionID, entry.actorID).pipe(
+                Effect.map((live) => ({
+                  actor_id: entry.actorID,
+                  agent: entry.agent,
+                  mode: entry.mode,
+                  status: entry.status,
+                  liveness: live?.liveness,
+                  parent_actor_id: entry.parentActorID,
+                  description: entry.description,
+                  turn_count: entry.turnCount,
+                  last_activity_time: entry.lastActivityTime,
+                  self: entry.actorID === self,
+                })),
+              ),
+            { concurrency: "unbounded" },
+          )
+          return {
+            title: `Actors: ${actors.length}`,
+            output: JSON.stringify({ actors }),
+            metadata: { count: actors.length, actor_ids: actors.map((actor) => actor.actor_id) } as Record<string, any>,
+          }
+        }
+
         if (op.action ==="send") {
           const inboxSvc = inboxServiceRef.current
           if (!inboxSvc) {
@@ -313,7 +357,9 @@ export const ActorTool = Tool.define(
               receiverSessionID: targetSid,
               receiverActorID: op.to_actor_id,
               senderSessionID: ctx.sessionID,
-              senderActorID: ctx.agent ?? "main",
+              // The precise actor id ("explore-1"), not the agent name, so a peer
+              // can see who asked and reply to that id.
+              senderActorID: ctx.actorID ?? ctx.agent ?? "main",
               content: op.content,
               ...(op.type !== undefined ? { type: op.type } : {}),
             })

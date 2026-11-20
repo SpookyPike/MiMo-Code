@@ -253,7 +253,7 @@ describe("actor tool — subagent contract", () => {
         const tool = yield* ActorTool
         const def = yield* tool.init()
 
-        // cast: the send-only schema rejects this shape at parse time; the cast
+        // cast: the send/list schema rejects this shape at parse time; the cast
         // drives the runtime guard, which is the second barrier.
         const exit = yield* def
           .execute(
@@ -268,7 +268,7 @@ describe("actor tool — subagent contract", () => {
   )
 
   it.live(
-    "a subagent may not send to a sibling or another session",
+    "a subagent may send to a sibling in its session and is rejected outside it",
     provideTmpdirInstance(() =>
       Effect.gen(function* () {
         const sessions = yield* Session.Service
@@ -288,10 +288,31 @@ describe("actor tool — subagent contract", () => {
         const tool = yield* ActorTool
         const def = yield* tool.init()
 
-        const toSibling = yield* def
-          .execute({ operation: { action: "send", to_actor_id: sibling, content: "hi" } }, subagentCtx(chat.id))
+        const toSibling = yield* def.execute(
+          { operation: { action: "send", to_actor_id: sibling, content: "do you have the parser map?" } },
+          subagentCtx(chat.id),
+        )
+        expect(toSibling.title).toBe(`Sent to ${sibling}`)
+        const rows = yield* Effect.sync(() =>
+          Database.use((db) =>
+            db
+              .select()
+              .from(InboxTable)
+              .where(and(eq(InboxTable.receiver_session_id, chat.id), eq(InboxTable.receiver_actor_id, sibling)))
+              .all(),
+          ),
+        )
+        expect(rows).toHaveLength(1)
+        expect(rows[0]?.state).toBe("accepted")
+
+        // Same-session to_session_id is tolerated; a foreign session is not.
+        const explicitSame = yield* def
+          .execute(
+            { operation: { action: "send", to_actor_id: sibling, to_session_id: chat.id, content: "again" } },
+            subagentCtx(chat.id),
+          )
           .pipe(Effect.exit)
-        expect(toSibling._tag).toBe("Failure")
+        expect(explicitSame._tag).toBe("Success")
 
         const toOtherSession = yield* def
           .execute(
@@ -300,6 +321,65 @@ describe("actor tool — subagent contract", () => {
           )
           .pipe(Effect.exit)
         expect(toOtherSession._tag).toBe("Failure")
+      }),
+    ),
+  )
+
+  it.live(
+    "a subagent lists the session's actors and sees itself",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const registry = yield* ActorRegistry.Service
+        const chat = yield* sessions.create({ title: "chat" })
+        const sibling = yield* registry.allocateActorID(chat.id, "explore")
+        yield* registry.register({
+          sessionID: chat.id,
+          actorID: sibling,
+          mode: "subagent",
+          agent: "explore",
+          description: "sibling",
+          contextMode: "none",
+          background: true,
+          lifecycle: "ephemeral",
+        })
+        const tool = yield* ActorTool
+        const def = yield* tool.init()
+
+        // ctx.actorID is the caller's own actor id; main is registered by the
+        // session itself, so the list carries both ends of the session.
+        const result = yield* def.execute({ operation: { action: "list" } }, {
+          ...subagentCtx(chat.id),
+          actorID: sibling,
+        })
+        const actors = JSON.parse(result.output).actors as Array<{
+          actor_id: string
+          self: boolean
+          parent_actor_id?: string
+        }>
+        const ids = actors.map((actor) => actor.actor_id)
+        expect(ids).toContain("main")
+        expect(ids).toContain(sibling)
+        expect(actors.find((actor) => actor.actor_id === sibling)?.self).toBe(true)
+        expect(actors.find((actor) => actor.actor_id === "main")?.self).toBe(false)
+
+        // A list never leaks another session's actors.
+        const other = yield* sessions.create({ title: "other" })
+        const otherActor = yield* registry.allocateActorID(other.id, "general")
+        yield* registry.register({
+          sessionID: other.id,
+          actorID: otherActor,
+          mode: "subagent",
+          agent: "general",
+          description: "elsewhere",
+          contextMode: "none",
+          background: true,
+          lifecycle: "ephemeral",
+        })
+        const scoped = yield* def.execute({ operation: { action: "list" } }, subagentCtx(chat.id))
+        expect(JSON.parse(scoped.output).actors.map((actor: { actor_id: string }) => actor.actor_id)).not.toContain(
+          otherActor,
+        )
       }),
     ),
   )

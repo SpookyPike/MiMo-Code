@@ -36,7 +36,7 @@ const get = (name: string) =>
   })
 
 // `actor` is the only tool that spawns child agents, so no `mode: "subagent"`
-// agent gets the spawn surface: it receives the send-only variant instead. The
+// agent gets the spawn surface: it receives the send/list variant instead. The
 // gate is on mode, not name, so a user-config subagent (which defaults to
 // `"*": "allow"`) cannot opt itself back into spawning.
 describe("ToolRegistry.tools: actor tool subagent gating", () => {
@@ -48,7 +48,7 @@ describe("ToolRegistry.tools: actor tool subagent gating", () => {
     ),
   )
 
-  it.live("native subagents see the send-only actor tool", () =>
+  it.live("native subagents see the send/list actor tool", () =>
     provideTmpdirInstance(() =>
       Effect.gen(function* () {
         for (const name of ["general", "explore"]) {
@@ -70,12 +70,15 @@ describe("ToolRegistry.tools: actor tool subagent gating", () => {
             operation: { action: "send", to_actor_id: "main", content: "blocked on X" },
           })
           expect(send?.success).toBe(true)
+          // discovery rides the same surface: a subagent can list its peers
+          const list = actor?.parameters.safeParse({ operation: { action: "list" } })
+          expect(list?.success).toBe(true)
         }
       }),
     ),
   )
 
-  it.live("user-config subagents get the send-only variant too", () =>
+  it.live("user-config subagents get the send/list variant too", () =>
     provideTmpdirInstance(
       () =>
         Effect.gen(function* () {
@@ -142,7 +145,7 @@ describe("actorToolVariant", () => {
     expect(actorToolVariant(undefined)).toBe("full")
   })
 
-  test("other subagents get send only", () => {
+  test("other subagents get the send/list surface", () => {
     expect(actorToolVariant({ name: "general", mode: "subagent" })).toBe("send")
     expect(actorToolVariant({ name: "explore", mode: "subagent" })).toBe("send")
   })
