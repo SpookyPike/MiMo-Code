@@ -208,7 +208,7 @@ describe("actor tool — send action", () => {
 describe("actor tool — subagent contract", () => {
   // A subagent's own session id is the parent session: subagent actors live under
   // ctx.sessionID, so "main" resolves inside it.
-  const subagentCtx = (sessionID: SessionID) => ({ ...ctxFor(sessionID), agent: "general" })
+  const subagentCtx = (sessionID: SessionID) => ({ ...ctxFor(sessionID), agent: "general", actorID: "general-1" })
 
   it.live(
     "a subagent may send to main",
@@ -304,15 +304,29 @@ describe("actor tool — subagent contract", () => {
         )
         expect(rows).toHaveLength(1)
         expect(rows[0]?.state).toBe("accepted")
+        // The receiver must be able to reply: the recorded sender is the actor id,
+        // not the agent name ("general").
+        expect(rows[0]?.sender_actor_id).toBe("general-1")
 
         // Same-session to_session_id is tolerated; a foreign session is not.
-        const explicitSame = yield* def
-          .execute(
-            { operation: { action: "send", to_actor_id: sibling, to_session_id: chat.id, content: "again" } },
-            subagentCtx(chat.id),
-          )
-          .pipe(Effect.exit)
-        expect(explicitSame._tag).toBe("Success")
+        const explicitSame = yield* def.execute(
+          { operation: { action: "send", to_actor_id: sibling, to_session_id: chat.id, content: "again" } },
+          subagentCtx(chat.id),
+        )
+        // "Success" alone would also cover the structured receiver-not-found
+        // result, so assert the delivery: a second accepted row for the sibling.
+        expect(explicitSame.title).toBe(`Sent to ${sibling}`)
+        const delivered = yield* Effect.sync(() =>
+          Database.use((db) =>
+            db
+              .select()
+              .from(InboxTable)
+              .where(and(eq(InboxTable.receiver_session_id, chat.id), eq(InboxTable.receiver_actor_id, sibling)))
+              .all(),
+          ),
+        )
+        expect(delivered).toHaveLength(2)
+        expect(delivered.every((row) => row.input_message_id !== null)).toBe(true)
 
         const toOtherSession = yield* def
           .execute(
@@ -321,6 +335,47 @@ describe("actor tool — subagent contract", () => {
           )
           .pipe(Effect.exit)
         expect(toOtherSession._tag).toBe("Failure")
+      }),
+    ),
+  )
+
+  it.live(
+    "list stays parseable when the session has more actors than the cap",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const registry = yield* ActorRegistry.Service
+        const chat = yield* sessions.create({ title: "crowded" })
+        yield* Effect.forEach(
+          Array.from({ length: 65 }, (_, index) => index),
+          (index) =>
+            Effect.gen(function* () {
+              const actorID = yield* registry.allocateActorID(chat.id, "explore")
+              yield* registry.register({
+                sessionID: chat.id,
+                actorID,
+                mode: "subagent",
+                parentActorID: "main",
+                agent: "explore",
+                description: `worker ${index}`,
+                contextMode: "none",
+                background: true,
+                lifecycle: "ephemeral",
+              })
+            }),
+          { concurrency: 1 },
+        )
+        const tool = yield* ActorTool
+        const def = yield* tool.init()
+        const result = yield* def.execute({ operation: { action: "list" } }, ctxFor(chat.id))
+
+        // The tool wrapper swaps an oversized output for truncated text, so the
+        // roster must stay under the budget instead of relying on the caller.
+        const body = JSON.parse(result.output) as { actors: unknown[]; total: number; omitted: number }
+        expect(body.actors).toHaveLength(60)
+        expect(body.total).toBe(66) // 65 workers + main
+        expect(body.omitted).toBe(6)
+        expect(result.title).toBe("Actors: 66")
       }),
     ),
   )
@@ -337,6 +392,7 @@ describe("actor tool — subagent contract", () => {
           sessionID: chat.id,
           actorID: sibling,
           mode: "subagent",
+          parentActorID: "main",
           agent: "explore",
           description: "sibling",
           contextMode: "none",
@@ -362,6 +418,9 @@ describe("actor tool — subagent contract", () => {
         expect(ids).toContain(sibling)
         expect(actors.find((actor) => actor.actor_id === sibling)?.self).toBe(true)
         expect(actors.find((actor) => actor.actor_id === "main")?.self).toBe(false)
+        // the parent link survives into the roster, so a worker can tell whose
+        // child a peer is
+        expect(actors.find((actor) => actor.actor_id === sibling)?.parent_actor_id).toBe("main")
 
         // A list never leaks another session's actors.
         const other = yield* sessions.create({ title: "other" })

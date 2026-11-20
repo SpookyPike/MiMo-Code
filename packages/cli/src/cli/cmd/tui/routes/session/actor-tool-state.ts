@@ -22,6 +22,8 @@ export function actorToolPendingLabel(action?: string): string {
       return "Waiting..."
     case "status":
       return "Checking status..."
+    case "list":
+      return "Listing actors..."
     case "cancel":
       return "Cancelling..."
     case "models":
@@ -54,6 +56,8 @@ export function actorToolCompleteKey(input: {
     case "status":
     case "cancel":
       return input.actorId ?? input.title ?? true
+    case "list":
+      return input.title ?? true
     case "models":
       return input.title ?? true
     case "spawn":
@@ -127,6 +131,10 @@ export function actorToolBody(input: {
 
   if (input.action === "models") {
     return failed ? "List models failed" : "List models"
+  }
+
+  if (input.action === "list") {
+    return failed ? "List actors failed" : input.title ?? "List actors"
   }
 
   if (input.action === "spawn") {

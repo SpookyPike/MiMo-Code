@@ -68,6 +68,9 @@ const sendSchema = z.strictObject({
     ),
 })
 
+// 60 rows of ~200 bytes stays well under the tool output budget (50 KiB).
+const LIST_MAX_ACTORS = 60
+
 const listSchema = z.strictObject({
   action: z.literal("list"),
 })
@@ -322,25 +325,42 @@ export const ActorTool = Tool.define(
             entries,
             (entry) =>
               actorRegistry.liveness(ctx.sessionID, entry.actorID).pipe(
-                Effect.map((live) => ({
-                  actor_id: entry.actorID,
-                  agent: entry.agent,
-                  mode: entry.mode,
-                  status: entry.status,
-                  liveness: live?.liveness,
-                  parent_actor_id: entry.parentActorID,
-                  description: entry.description,
-                  turn_count: entry.turnCount,
-                  last_activity_time: entry.lastActivityTime,
-                  self: entry.actorID === self,
-                })),
+                // `liveness` re-reads the row, so both fields come from THAT read:
+                // mixing it with the earlier listBySession row can report
+                // "idle" next to "progressing" for one actor in one response.
+                Effect.map((live) => {
+                  const row = live?.actor ?? entry
+                  return {
+                    actor_id: row.actorID,
+                    agent: row.agent,
+                    mode: row.mode,
+                    status: row.status,
+                    liveness: live?.liveness,
+                    parent_actor_id: row.parentActorID,
+                    description: row.description,
+                    turn_count: row.turnCount,
+                    last_activity_time: row.lastActivityTime,
+                    self: row.actorID === self,
+                  }
+                }),
               ),
             { concurrency: "unbounded" },
           )
+          // The tool wrapper replaces an oversized output with truncated text, which
+          // would leave the model a JSON body it cannot parse. Bound the roster and
+          // say how much was left out; self, main and working peers sort first.
+          const rank = (actor: (typeof actors)[number]) =>
+            actor.self ? 0 : actor.actor_id === "main" ? 1 : actor.liveness === "progressing" ? 2 : 3
+          const ordered = [...actors].sort((left, right) => rank(left) - rank(right))
+          const shown = ordered.slice(0, LIST_MAX_ACTORS)
           return {
             title: `Actors: ${actors.length}`,
-            output: JSON.stringify({ actors }),
-            metadata: { count: actors.length, actor_ids: actors.map((actor) => actor.actor_id) } as Record<string, any>,
+            output: JSON.stringify({
+              actors: shown,
+              total: actors.length,
+              ...(ordered.length > shown.length ? { omitted: ordered.length - shown.length } : {}),
+            }),
+            metadata: { count: actors.length, actor_ids: shown.map((actor) => actor.actor_id) } as Record<string, any>,
           }
         }
 
@@ -629,6 +649,9 @@ export const ActorTool = Tool.define(
           // run owns an interruptible wait; the child must outlive it and still notify.
           background: true,
           notifyOnCompletion,
+          // Record the parent so `list` can show the link and completion delivery
+          // resolves it instead of falling back to "main" by guess.
+          parentActorID: ctx.actorID ?? "main",
           task_id: effectiveTaskId,
           onActorID: (id) => {
             actorID = id
