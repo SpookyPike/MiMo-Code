@@ -41,6 +41,7 @@ export const SUBAGENT_ACTOR_DESCRIPTION = [
   "",
   "`list` returns this session's actors: actor_id, agent, status, liveness,",
   "parent_actor_id, description and turn_count, with `self: true` on your own row.",
+  "It pages 60 rows at a time; pass next_offset when the response carries one.",
   "Sends stay inside this session; omit to_session_id.",
 ].join("\n")
 
@@ -68,11 +69,22 @@ const sendSchema = z.strictObject({
     ),
 })
 
-// 60 rows of ~200 bytes stays well under the tool output budget (50 KiB).
+// A page of 60 rows with capped descriptions stays well under the tool output
+// budget (50 KiB), and `offset` keeps every actor reachable: the roster is
+// truncated by the tool wrapper, never paged, so the cap alone would hide peers.
 const LIST_MAX_ACTORS = 60
+const LIST_DESCRIPTION_MAX = 160
 
 const listSchema = z.strictObject({
   action: z.literal("list"),
+  offset: z
+    .number()
+    .int()
+    .min(0)
+    .optional()
+    .describe(
+      "(optional) 0-based row offset into the session's actor list. Rows are paged 60 at a time; when the response carries `next_offset`, pass it to see the rest.",
+    ),
 })
 
 export const subagentParameters = z.strictObject({
@@ -320,9 +332,14 @@ export const ActorTool = Tool.define(
           // nested children — with the registry's derived liveness, so a worker
           // can find a peer to address without being told its id up front.
           const self = ctx.actorID ?? "main"
+          // Registry order is creation order: stable between calls, which is what
+          // makes `offset` paging safe. Re-sorting by liveness would let a page
+          // boundary skip or repeat a peer as statuses change mid-walk.
           const entries = yield* actorRegistry.listBySession(ctx.sessionID)
+          const offset = op.offset ?? 0
+          const page = entries.slice(offset, offset + LIST_MAX_ACTORS)
           const actors = yield* Effect.forEach(
-            entries,
+            page,
             (entry) =>
               actorRegistry.liveness(ctx.sessionID, entry.actorID).pipe(
                 // `liveness` re-reads the row, so both fields come from THAT read:
@@ -337,7 +354,10 @@ export const ActorTool = Tool.define(
                     status: row.status,
                     liveness: live?.liveness,
                     parent_actor_id: row.parentActorID,
-                    description: row.description,
+                    description:
+                      row.description.length > LIST_DESCRIPTION_MAX
+                        ? `${row.description.slice(0, LIST_DESCRIPTION_MAX - 1)}…`
+                        : row.description,
                     turn_count: row.turnCount,
                     last_activity_time: row.lastActivityTime,
                     self: row.actorID === self,
@@ -347,20 +367,18 @@ export const ActorTool = Tool.define(
             { concurrency: "unbounded" },
           )
           // The tool wrapper replaces an oversized output with truncated text, which
-          // would leave the model a JSON body it cannot parse. Bound the roster and
-          // say how much was left out; self, main and working peers sort first.
-          const rank = (actor: (typeof actors)[number]) =>
-            actor.self ? 0 : actor.actor_id === "main" ? 1 : actor.liveness === "progressing" ? 2 : 3
-          const ordered = [...actors].sort((left, right) => rank(left) - rank(right))
-          const shown = ordered.slice(0, LIST_MAX_ACTORS)
+          // would leave the model a JSON body it cannot parse — so bound the page
+          // and hand back the offset that reaches the next one.
+          const next = offset + page.length < entries.length ? offset + page.length : undefined
           return {
-            title: `Actors: ${actors.length}`,
+            title: `Actors: ${entries.length}`,
             output: JSON.stringify({
-              actors: shown,
-              total: actors.length,
-              ...(ordered.length > shown.length ? { omitted: ordered.length - shown.length } : {}),
+              actors,
+              total: entries.length,
+              offset,
+              ...(next !== undefined ? { next_offset: next } : {}),
             }),
-            metadata: { count: actors.length, actor_ids: shown.map((actor) => actor.actor_id) } as Record<string, any>,
+            metadata: { count: entries.length, actor_ids: actors.map((actor) => actor.actor_id) } as Record<string, any>,
           }
         }
 

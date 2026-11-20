@@ -340,12 +340,14 @@ describe("actor tool — subagent contract", () => {
   )
 
   it.live(
-    "list stays parseable when the session has more actors than the cap",
+    "list pages a crowded session instead of hiding peers, and bounds row size",
     provideTmpdirInstance(() =>
       Effect.gen(function* () {
         const sessions = yield* Session.Service
         const registry = yield* ActorRegistry.Service
         const chat = yield* sessions.create({ title: "crowded" })
+        const longDescription = "worker with a very long brief: " + "x".repeat(600)
+        const registered: string[] = []
         yield* Effect.forEach(
           Array.from({ length: 65 }, (_, index) => index),
           (index) =>
@@ -357,25 +359,41 @@ describe("actor tool — subagent contract", () => {
                 mode: "subagent",
                 parentActorID: "main",
                 agent: "explore",
-                description: `worker ${index}`,
+                description: index === 64 ? longDescription : `worker ${index}`,
                 contextMode: "none",
                 background: true,
                 lifecycle: "ephemeral",
               })
+              registered.push(actorID)
             }),
           { concurrency: 1 },
         )
         const tool = yield* ActorTool
         const def = yield* tool.init()
-        const result = yield* def.execute({ operation: { action: "list" } }, ctxFor(chat.id))
+        type Page = { actors: Array<{ actor_id: string; description: string }>; total: number; offset: number; next_offset?: number }
 
-        // The tool wrapper swaps an oversized output for truncated text, so the
-        // roster must stay under the budget instead of relying on the caller.
-        const body = JSON.parse(result.output) as { actors: unknown[]; total: number; omitted: number }
-        expect(body.actors).toHaveLength(60)
-        expect(body.total).toBe(66) // 65 workers + main
-        expect(body.omitted).toBe(6)
-        expect(result.title).toBe("Actors: 66")
+        // The tool wrapper swaps an oversized output for truncated text, so each
+        // page must stay parseable AND the walk must reach every actor.
+        const first = JSON.parse((yield* def.execute({ operation: { action: "list" } }, ctxFor(chat.id))).output) as Page
+        expect(first.actors).toHaveLength(60)
+        expect(first.total).toBe(66) // 65 workers + main
+        expect(first.offset).toBe(0)
+        expect(first.next_offset).toBe(60)
+
+        const second = JSON.parse(
+          (yield* def.execute({ operation: { action: "list", offset: first.next_offset! } }, ctxFor(chat.id))).output,
+        ) as Page
+        expect(second.actors).toHaveLength(6)
+        expect(second.next_offset).toBeUndefined()
+
+        const walked = new Set([...first.actors, ...second.actors].map((actor) => actor.actor_id))
+        expect(walked.size).toBe(66)
+        expect(walked).toContain("main")
+        for (const actorID of registered) expect(walked).toContain(actorID)
+
+        // A long spawn description must not blow the per-response byte budget.
+        const longest = [...first.actors, ...second.actors].find((actor) => actor.description.startsWith("worker with a very long brief"))
+        expect(longest?.description.length).toBeLessThanOrEqual(160)
       }),
     ),
   )
