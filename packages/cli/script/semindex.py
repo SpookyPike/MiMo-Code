@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -31,6 +32,9 @@ import numpy as np
 OLLAMA = os.environ.get("SEMINDEX_OLLAMA", "http://localhost:11434")
 MODEL = os.environ.get("SEMINDEX_MODEL", "embeddinggemma2")
 ROOT = Path(os.environ.get("SEMINDEX_HOME", Path.home() / ".local/share/semindex"))
+# Сколько поколений хранить. Каждое поколение это ПОЛНЫЙ снапшот корпуса,
+# поэтому история стоит одного полного копирования на каждый пересчёт.
+KEEP_GENERATIONS = max(1, int(os.environ.get("SEMINDEX_KEEP_GENERATIONS", "1")))
 DB = Path(os.environ.get("SEMINDEX_DB", Path.home() / ".local/share/mimocode/mimocode.db"))
 MEMORY_DIR = Path(os.environ.get("SEMINDEX_MEMORY_DIR", Path.home() / ".local/share/mimocode/memory"))
 LIT_ROOT = Path(os.environ["SEMINDEX_LIT_ROOT"]) if os.environ.get("SEMINDEX_LIT_ROOT") else None
@@ -405,7 +409,10 @@ def paths(corpus: str, flat: bool = False) -> tuple[Path, Path, Path]:
     """Resolve the current generation, or the legacy flat files with flat=True."""
     ROOT.mkdir(parents=True, exist_ok=True)
     pointer = ROOT / f"{corpus}.current"
-    if pointer.exists() and not flat:
+    # flat-файлы это легаси: их писал старый код. Если их нет, --flat просто
+    # читает текущее поколение, чтобы флаг не ломался после чистки.
+    flat_vectors = ROOT / f"{corpus}.npy"
+    if pointer.exists() and (not flat or not flat_vectors.exists()):
         generation = pointer.read_text().strip()
         if not re.fullmatch(r"[a-f0-9]{32}", generation):
             raise ValueError("invalid current generation pointer")
@@ -446,6 +453,80 @@ def load(corpus: str, pinned: tuple[Path, Path, Path] | None = None,
     return vectors, meta
 
 
+def _dir_bytes(path: Path) -> int:
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def _chmod_tree(path: Path) -> None:
+    """Поколения публикуются с правами 0500/0400, удалять их так нельзя."""
+    for root, dirs, files in os.walk(path):
+        for name in dirs + files:
+            try:
+                os.chmod(os.path.join(root, name), 0o700)
+            except OSError:
+                pass
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def prune_generations(corpus: str, keep: int | None = None,
+                      dry_run: bool = False) -> tuple[int, int]:
+    """Удалить все поколения корпуса, кроме текущего.
+
+    Каждое поколение это полный снапшот всего корпуса, а не дельта, поэтому
+    история стоит одного полного копирования на каждый пересчёт. Читается
+    только то поколение, на которое указывает `*.current`: paths() резолвит
+    корпус через указатель, старые снапшоты недостижимы, если не пиновать их
+    по имени. Возвращает (сколько удалено, сколько байт освобождено).
+    """
+    if keep is None:
+        keep = KEEP_GENERATIONS
+    keep = max(1, keep)
+    root = ROOT / "generations" / corpus
+    if not root.is_dir():
+        return (0, 0)
+    pointer = ROOT / f"{corpus}.current"
+    current = pointer.read_text().strip() if pointer.exists() else ""
+    entries = []
+    for entry in root.iterdir():
+        if not entry.is_dir() or not re.fullmatch(r"[a-f0-9]{32}", entry.name):
+            continue
+        try:
+            mode = entry.stat().st_mode
+        except OSError:
+            continue
+        # Промежуточный каталог записи создаётся как 0700 и права записи владельца
+        # сохраняет; опубликованное поколение chmod-ится в 0500 (старые версии
+        # ставили 0555). Поэтому признак staging это бит записи владельца, а не
+        # «есть права у группы»: иначе поколения от старых версий не удаляются.
+        if mode & 0o200:
+            continue
+        entries.append(entry)
+    entries.sort(key=lambda item: item.stat().st_mtime, reverse=True)
+    others = [entry for entry in entries if entry.name != current]
+    keep_others = keep - 1
+    if current and not any(entry.name == current for entry in entries):
+        # указатель битый: не вычищаем всё, оставляем самое свежее как запас
+        keep_others = max(keep_others, 1)
+    removed = freed = 0
+    for entry in others[keep_others:]:
+        freed += _dir_bytes(entry)
+        if not dry_run:
+            _chmod_tree(entry)
+            shutil.rmtree(entry, ignore_errors=True)
+        removed += 1
+    return (removed, freed)
+
+
 def save(corpus: str, vectors: np.ndarray, meta: list[dict], extra: dict) -> None:
     if vectors.dtype != np.float32 or vectors.ndim != 2 or vectors.shape != (len(meta), 768):
         raise ValueError("invalid vector matrix")
@@ -456,7 +537,7 @@ def save(corpus: str, vectors: np.ndarray, meta: list[dict], extra: dict) -> Non
     generation = uuid.uuid4().hex
     generations_root = ROOT / "generations"
     generation_root = ROOT / "generations" / corpus
-    generations_root.mkdir(exist_ok=True)
+    generations_root.mkdir(parents=True, exist_ok=True)
     fsync_path(ROOT, directory=True)
     generation_root.mkdir(exist_ok=True)
     fsync_path(generations_root, directory=True)
@@ -512,6 +593,9 @@ def save(corpus: str, vectors: np.ndarray, meta: list[dict], extra: dict) -> Non
     os.replace(pointer_tmp, ROOT / f"{corpus}.current")
     fsync_path(ROOT, directory=True)
     print(f"published {corpus} generation ({vectors.nbytes / 1e6:.1f} MB), {len(meta)} chunks")
+    removed, freed = prune_generations(corpus)
+    if removed:
+        print(f"pruned {removed} old {corpus} generation(s), freed {freed / 1e9:.2f} GB")
 
 
 def file_digest(path: Path) -> str:
@@ -1031,6 +1115,12 @@ def main() -> None:
 
     status_parser = sub.add_parser("status", help="what is built and how fresh")
     status_parser.add_argument("--json", action="store_true")
+    gc_parser = sub.add_parser("gc", aliases=["gen-gc"],
+                               help="delete old generations, keep only the current one")
+    gc_parser.add_argument("corpus", nargs="?", choices=names, default=None, help="one corpus, or all")
+    gc_parser.add_argument("--keep", type=int, default=None,
+                           help=f"generations to keep per corpus (default {KEEP_GENERATIONS})")
+    gc_parser.add_argument("--dry-run", action="store_true", help="report what would be deleted")
 
     args = parser.parse_args()
     if args.command == "build":
@@ -1058,6 +1148,22 @@ def main() -> None:
         cmd_pages(args.query, args.k, args.json, args.w_text, args.w_image, args.full)
     elif args.command == "dedup":
         cmd_dedup(args.corpus, args.threshold, args.limit, args.json)
+    elif args.command in ("gc", "gen-gc"):
+        targets = names if args.corpus is None else [args.corpus]
+        total_removed = total_freed = 0
+        for corpus in targets:
+            if args.dry_run:
+                # без блокировки: ничего не меняем, а writer может быть активен
+                removed, freed = prune_generations(corpus, args.keep, dry_run=True)
+            else:
+                with corpus_lock(corpus):
+                    removed, freed = prune_generations(corpus, args.keep)
+            verb = "would delete" if args.dry_run else "deleted"
+            print(f"{corpus:8s} {verb}={removed} freed={freed / 1e9:.2f} GB")
+            total_removed += removed
+            total_freed += freed
+        print(f"total: {'would delete' if args.dry_run else 'deleted'} "
+              f"{total_removed} generation(s), {total_freed / 1e9:.2f} GB")
     else:
         cmd_status(args.json)
 
