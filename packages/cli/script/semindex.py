@@ -446,10 +446,16 @@ def load(corpus: str, pinned: tuple[Path, Path, Path] | None = None,
             for path in (vector_path, meta_path):
                 expected = manifest.get("file_stats", {}).get(path.name, {})
                 actual = path.stat()
-                recorded = (expected.get("size"), expected.get("mtime_ns"), expected.get("ctime_ns"), expected.get("inode"), expected.get("mode"))
-                current = (actual.st_size, actual.st_mtime_ns, actual.st_ctime_ns, actual.st_ino, actual.st_mode & 0o777)
-                if recorded != current or actual.st_mode & 0o222:
-                    raise ValueError(f"generation file changed: {path.name} {recorded} != {current}")
+                # Identity is content, not the inode. A copy, a restore or a chmod
+                # changes inode, ctime and mtime without touching a byte, and keying
+                # on them freezes the corpus for good: every later run reads a
+                # generation whose recorded stats can never match again, so no run
+                # can ever publish a fresh one. Size still catches truncation or a
+                # foreign file, and a writable file still means "not sealed".
+                if expected.get("size") is not None and expected["size"] != actual.st_size:
+                    raise ValueError(f"generation file size changed: {path.name} {expected['size']} != {actual.st_size}")
+                if actual.st_mode & 0o222:
+                    raise ValueError(f"generation file is writable: {path.name} {oct(actual.st_mode & 0o777)}")
     return vectors, meta
 
 
@@ -527,9 +533,45 @@ def prune_generations(corpus: str, keep: int | None = None,
     return (removed, freed)
 
 
+def duplicate_chunks(meta: list[dict]) -> int:
+    """How many rows repeat a (source, sig) pair already present earlier in `meta`.
+
+    The generation is keyed by that pair, so a repeat is a second copy of one chunk:
+    the chunker emits it when a body repeats a block (a running header, a pasted
+    log), and every later run would then keep both copies forever.
+    """
+    seen = set()
+    repeats = 0
+    for item in meta:
+        key = (item.get("source"), item.get("sig"))
+        if key in seen:
+            repeats += 1
+            continue
+        seen.add(key)
+    return repeats
+
+
+def unique_chunks(vectors: np.ndarray, meta: list[dict]) -> tuple[np.ndarray, list[dict]]:
+    """Drop repeated (source, sig) rows, keeping the first and its vector."""
+    keep = []
+    seen = set()
+    for item in meta:
+        key = (item.get("source"), item.get("sig"))
+        keep.append(key not in seen)
+        seen.add(key)
+    if all(keep):
+        return vectors, meta
+    mask = np.array(keep, dtype=bool)
+    return vectors[mask], [item for item, kept in zip(meta, keep) if kept]
+
+
 def save(corpus: str, vectors: np.ndarray, meta: list[dict], extra: dict) -> None:
     if vectors.dtype != np.float32 or vectors.ndim != 2 or vectors.shape != (len(meta), 768):
         raise ValueError("invalid vector matrix")
+    before_dedupe = len(meta)
+    vectors, meta = unique_chunks(vectors, meta)
+    if len(meta) != before_dedupe:
+        print(f"dropped {before_dedupe - len(meta)} duplicate chunk(s) from {corpus}")
     if not np.isfinite(vectors).all():
         raise ValueError("non-finite vector matrix")
     if len(vectors) and not np.allclose(np.linalg.norm(vectors, axis=1), 1.0, atol=0.015):
@@ -688,6 +730,9 @@ def update(corpus: str, sources: list[str] | None = None, drops: list[str] | Non
     if manifest.get("model") != MODEL or manifest.get("model_digest") != model_digest:
         raise ValueError(f"{corpus}: resident embedding model changed; refusing mixed generation")
     vectors, meta = load(corpus, (vector_path, meta_path, manifest_path))
+    # A generation published before duplicates were collapsed still carries them;
+    # any run that loads it republishes it deduplicated instead of keeping them.
+    repeats = duplicate_chunks(meta)
     migrated = 0
     if meta and "sig" not in meta[0]:
         for item in meta:
@@ -779,7 +824,7 @@ def update(corpus: str, sources: list[str] | None = None, drops: list[str] | Non
     if corpus == "traj":
         manifest_changed = manifest_changed or extra["watermark"] != manifest.get("watermark", 0)
 
-    if not fresh and not dropped and not migrated and not metadata_changed and not manifest_changed:
+    if not fresh and not dropped and not migrated and not metadata_changed and not manifest_changed and not repeats:
         print(f"{corpus}: already up to date ({len(meta)} chunks)")
         return
 

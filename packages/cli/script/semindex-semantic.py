@@ -200,13 +200,17 @@ def search(request, root):
     if manifest.get("corpus") != corpus or manifest.get("model") != model or manifest.get("dimension") != 768 or manifest.get("dtype") != "float32" or manifest.get("normalization") != "l2" or manifest.get("query_prefix") != "task-search-v1" or manifest.get("document_prefix") != "title-text-v1" or manifest.get("chunker") != "semindex-chars-1200-150-v1":
         raise ValueError("index identity mismatch")
     meta_path, vector_path = genroot / f"{corpus}.json", genroot / f"{corpus}.npy"
-    # Publication hashes once, then seals files read-only. Per-query stat checks avoid
-    # re-hashing hundreds of megabytes; owners who can alter the directory can bypass mode bits.
+    # Publication hashes once, then seals files read-only. Per-query checks compare size
+    # and the seal, never the inode, ctime or mtime: a copy or a restore rewrites those
+    # without changing a byte, and treating that as corruption fails every query for good.
+    # Owners who can alter the directory can bypass mode bits anyway.
     for path in (meta_path, vector_path):
         expected = manifest.get("file_stats", {}).get(path.name, {})
         actual = path.stat()
-        if (expected.get("size"), expected.get("mtime_ns"), expected.get("ctime_ns"), expected.get("inode"), expected.get("mode")) != (actual.st_size, actual.st_mtime_ns, actual.st_ctime_ns, actual.st_ino, actual.st_mode & 0o777) or actual.st_mode & 0o222:
-            raise ValueError("generation file changed")
+        if expected.get("size") is not None and expected["size"] != actual.st_size:
+            raise ValueError("generation file size changed")
+        if actual.st_mode & 0o222:
+            raise ValueError("generation file is writable")
     meta = json.loads(meta_path.read_text())
     vectors = np.load(vector_path, allow_pickle=False, mmap_mode="r")
     if vectors.dtype != np.float32 or len(meta) != len(vectors) or manifest.get("chunks") != len(meta) or vectors.ndim != 2 or vectors.shape[1] != 768:

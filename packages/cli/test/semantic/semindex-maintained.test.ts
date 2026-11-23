@@ -551,3 +551,68 @@ c.commit(); c.close()
   expect(dropped.code).toBe(0)
   expect(await metadataAt(indexRoot, "traj")).toHaveLength(0)
 })
+
+test("a generation keeps loading after a copy drops its sub-second timestamps", async () => {
+  const indexRoot = join(root, "copied-index")
+  const memoryDir = join(root, "copied-memory")
+  const dbPath = join(root, "copied.db")
+  await mkdir(memoryDir, { recursive: true })
+  const source = join(memoryDir, "copied.md")
+  await writeFile(source, "# Copied\n\n" + "Copied source content is long enough to become one indexed chunk. ".repeat(4))
+  expect((await runAt(indexRoot, memoryDir, dbPath, ["build", "memory"])).code).toBe(0)
+  const published = (await readFile(join(indexRoot, "memory.current"), "utf8")).trim()
+  const generationDir = join(indexRoot, "generations", "memory", published)
+
+  // A copy through a filesystem without sub-second timestamps, or any chmod, rewrites
+  // mtime_ns and ctime_ns without changing a byte. Treating that as corruption froze
+  // the corpus permanently: no later run could ever publish a fresh generation.
+  const drift = String.raw`import os,sys
+for path in sys.argv[1:]:
+    stat=os.stat(path); os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns - stat.st_mtime_ns % 1_000_000_000))`
+  const drifted = Bun.spawnSync({
+    cmd: ["python3", "-c", drift, join(generationDir, "memory.npy"), join(generationDir, "memory.json")],
+    stdout: "pipe",
+    stderr: "pipe",
+  })
+  expect(drifted.stderr.toString()).toBe("")
+
+  await writeFile(source, "# Copied again\n\n" + "Revised copied source content is still long enough for one chunk. ".repeat(4))
+  const updated = await runAt(indexRoot, memoryDir, dbPath, ["update", "memory"])
+  expect(updated.stderr).not.toContain("generation file")
+  expect(updated.code).toBe(0)
+  expect((await metadataAt(indexRoot))[0]?.text).toContain("Copied again")
+})
+
+test("a repeated chunk is published once and cannot accumulate", async () => {
+  const dedupeRoot = join(root, "dedupe-index")
+  await mkdir(dedupeRoot, { recursive: true })
+  const repeat = String.raw`
+import importlib.util,sys
+from pathlib import Path
+import numpy as np
+source,root=sys.argv[1],Path(sys.argv[2])
+spec=importlib.util.spec_from_file_location('maintained',source); module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+vectors=np.zeros((3,768),dtype=np.float32); vectors[0,0]=1; vectors[1,1]=1; vectors[2,2]=1
+meta=[{'source':'/tmp/a','sig':'same','text':'repeated block'},
+      {'source':'/tmp/a','sig':'same','text':'repeated block'},
+      {'source':'/tmp/a','sig':'other','text':'distinct block'}]
+assert module.duplicate_chunks(meta)==1
+module.save('memory',vectors,meta,{'model_digest':'fixture-digest'})
+loaded,published=module.load('memory')
+assert len(published)==2, published
+assert module.duplicate_chunks(published)==0
+assert loaded.shape==(2,768) and loaded[0,0]==1 and loaded[1,2]==1, loaded
+`
+  const child = Bun.spawn(["python3", "-c", repeat, script, dedupeRoot], {
+    env: { ...globalThis.process.env, SEMINDEX_HOME: dedupeRoot },
+    stdout: "pipe",
+    stderr: "pipe",
+  })
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ])
+  if (exitCode !== 0) throw new Error(`${stdout}\n${stderr}`)
+  expect(stdout).toContain("dropped 1 duplicate chunk(s) from memory")
+})
