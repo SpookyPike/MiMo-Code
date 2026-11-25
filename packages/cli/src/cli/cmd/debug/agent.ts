@@ -1,6 +1,7 @@
 import { EOL } from "os"
 import { basename } from "path"
 import { Effect } from "effect"
+import { redactConfig } from "@/config/redact"
 import { Agent } from "../../../agent/agent"
 import { Provider } from "../../../provider"
 import { Session } from "../../../session"
@@ -68,7 +69,7 @@ export const AgentCommand = cmd({
         ...agent,
         tools: resolvedTools,
       }
-      process.stdout.write(JSON.stringify(output, null, 2) + EOL)
+      process.stdout.write(JSON.stringify(redactConfig(output), null, 2) + EOL)
     })
   },
 })

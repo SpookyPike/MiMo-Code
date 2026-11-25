@@ -1,6 +1,7 @@
 import { APICallError, RetryError } from "ai"
 import { STATUS_CODES } from "http"
 import { iife } from "@/util/iife"
+import { redactBody, redactMap, redactString } from "@/config/redact"
 import type { ProviderID } from "./schema"
 
 // Transport failures are identified by *shape*, not a closed allow-list of codes.
@@ -251,21 +252,21 @@ const FRIENDLY_GATEWAY_CODES: Record<string, string> = {
   "441": "Request blocked by risk control",
 }
 
-function message(providerID: ProviderID, e: APICallError) {
+function message(providerID: ProviderID, e: APICallError, responseBody: string | undefined) {
   return iife(() => {
     // MiMo gateway: relabel known block codes and surface error.param (the real
     // reason often lives there while error.message stays generic). json() returns
     // undefined for non-JSON, so HTML/proxy error pages fall through to the
     // original handling below.
-    const gw = isMimoGatewayProvider(providerID) ? json(e.responseBody)?.error : undefined
+    const gw = isMimoGatewayProvider(providerID) ? json(responseBody)?.error : undefined
     if (gw && typeof gw === "object") {
       const base = FRIENDLY_GATEWAY_CODES[String(gw.code)] ?? (typeof gw.message === "string" ? gw.message : "")
       if (base) return typeof gw.param === "string" && gw.param !== base ? `${base}: ${gw.param}` : base
     }
 
-    const msg = e.message
+    const msg = redactBody(e.message)
     if (msg === "") {
-      if (e.responseBody) return e.responseBody
+      if (responseBody) return responseBody
       if (e.statusCode) {
         const err = STATUS_CODES[e.statusCode]
         if (err) return err
@@ -273,12 +274,12 @@ function message(providerID: ProviderID, e: APICallError) {
       return "Unknown error"
     }
 
-    if (!e.responseBody || (e.statusCode && msg !== STATUS_CODES[e.statusCode])) {
+    if (!responseBody || (e.statusCode && msg !== STATUS_CODES[e.statusCode])) {
       return msg
     }
 
     try {
-      const body = JSON.parse(e.responseBody)
+      const body = JSON.parse(responseBody)
       // try to extract common error message fields
       const errMsg = body.message || body.error || body.error?.message
       if (errMsg && typeof errMsg === "string") {
@@ -288,7 +289,7 @@ function message(providerID: ProviderID, e: APICallError) {
 
     // If responseBody is HTML (e.g. from a gateway or proxy error page),
     // provide a human-readable message instead of dumping raw markup
-    if (/^\s*<!doctype|^\s*<html/i.test(e.responseBody)) {
+    if (/^\s*<!doctype|^\s*<html/i.test(responseBody)) {
       if (e.statusCode === 401) {
         return "Unauthorized: request was blocked by a gateway or proxy. Your authentication token may be missing or expired — try running `mimo auth login <your provider URL>` to re-authenticate."
       }
@@ -298,7 +299,7 @@ function message(providerID: ProviderID, e: APICallError) {
       return msg
     }
 
-    return `${msg}: ${e.responseBody}`
+    return `${msg}: ${responseBody}`
   }).trim()
 }
 
@@ -336,8 +337,8 @@ export function parseStreamError(input: unknown): ParsedStreamError | undefined 
   const body = raw?.type === "error" ? raw : json(raw?.data)
   if (!body) return
 
-  const responseBody = JSON.stringify(body)
   if (body.type !== "error") return
+  const responseBody = redactBody(JSON.stringify(body))
 
   if ([body.error?.code, body.error?.type].some((value) =>
     value === "context_length_exceeded" || value === "context_window_exceeded",
@@ -354,7 +355,7 @@ export function parseStreamError(input: unknown): ParsedStreamError | undefined 
     case "stream_read_error":
       return {
         type: "api_error",
-        message: typeof body?.error?.message === "string" ? body.error.message : "OpenAI server error",
+        message: typeof body?.error?.message === "string" ? redactBody(body.error.message) : "OpenAI server error",
         isRetryable: true,
         responseBody,
       }
@@ -375,7 +376,7 @@ export function parseStreamError(input: unknown): ParsedStreamError | undefined 
     case "invalid_prompt":
       return {
         type: "api_error",
-        message: typeof body?.error?.message === "string" ? body?.error?.message : "Invalid prompt.",
+        message: typeof body?.error?.message === "string" ? redactBody(body.error.message) : "Invalid prompt.",
         isRetryable: false,
         responseBody,
       }
@@ -398,8 +399,26 @@ export type ParsedAPICallError =
       metadata?: Record<string, string>
     }
 
+function redactResponseHeaders(headers: Record<string, string> | undefined) {
+  if (!headers) return undefined
+  const redacted = redactMap(headers)
+  // Session retry reads these headers after the error is serialized.
+  for (const name of ["retry-after", "retry-after-ms"]) {
+    const value = headers[name]?.trim()
+    if (!value) continue
+    if (/^\d+(?:\.\d+)?$/.test(value)) {
+      redacted[name] = value
+    } else if (name === "retry-after") {
+      const date = Date.parse(value)
+      if (Number.isFinite(date)) redacted[name] = new Date(date).toISOString()
+    }
+  }
+  return redacted
+}
+
 export function parseAPICallError(input: { providerID: ProviderID; error: APICallError; allow404Retry?: boolean }): ParsedAPICallError {
-  const m = message(input.providerID, input.error)
+  const responseBody = input.error.responseBody == null ? undefined : redactBody(input.error.responseBody)
+  const m = message(input.providerID, input.error, responseBody)
   const body = json(input.error.responseBody)
   if (
     isOverflow(m) ||
@@ -413,22 +432,22 @@ export function parseAPICallError(input: { providerID: ProviderID; error: APICal
     return {
       type: "context_overflow",
       message: m,
-      responseBody: input.error.responseBody,
+      responseBody,
     }
   }
 
   const metadata = {
     providerID: input.providerID,
     allow404Retry: input.allow404Retry ? "true" : "false",
-    ...(input.error.url ? { url: input.error.url } : {}),
+    ...(input.error.url ? { url: redactString(input.error.url) } : {}),
   }
   return {
     type: "api_error",
     message: m,
     statusCode: input.error.statusCode,
     isRetryable: isApiErrorRetryable(input.error, input.allow404Retry),
-    responseHeaders: input.error.responseHeaders,
-    responseBody: input.error.responseBody,
+    responseHeaders: redactResponseHeaders(input.error.responseHeaders),
+    responseBody,
     metadata,
   }
 }

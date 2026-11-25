@@ -237,3 +237,29 @@ describe("provider stream error", () => {
     })
   })
 })
+
+test("redacts provider error diagnostics while preserving retry hints", () => {
+  const secret = "sk-test-provider-error"
+  const parsed = parseAPICallError({
+    providerID: openai,
+    error: new APICallError({
+      message: "",
+      url: `https://user:${secret}@example.com/v1/${secret}`,
+      statusCode: 429,
+      requestBodyValues: {},
+      responseHeaders: { "x-credential": secret, "set-cookie": secret, "retry-after-ms": "250" },
+      responseBody: JSON.stringify({ error: { api_key: secret, message: `Invalid credential ${secret}` } }),
+    }),
+  })
+
+  expect(parsed).toMatchObject({
+    type: "api_error",
+    responseHeaders: {
+      "x-credential": "<redacted: set>",
+      "set-cookie": "<redacted: set>",
+      "retry-after-ms": "250",
+    },
+    metadata: { url: "https://example.com/v1/<redacted: set>" },
+  })
+  expect(JSON.stringify(parsed)).not.toContain(secret)
+})

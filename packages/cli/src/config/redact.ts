@@ -1,0 +1,157 @@
+import { ConfigMCP } from "./mcp"
+import { isRecord } from "@/util/record"
+
+const credentialKeys = new Set([
+  "apikey",
+  "token",
+  "accesstoken",
+  "refreshtoken",
+  "idtoken",
+  "secret",
+  "clientsecret",
+  "password",
+  "credential",
+  "authorization",
+  "cookie",
+])
+
+const safeStrings = new Set(["project", "location", "region"])
+const safeBooleans = new Set(["setcachekey", "timeout", "headertimeout", "disabled"])
+const safeNumbers = new Set(["timeout", "headertimeout", "chunktimeout", "maxtokens", "tokenbudget", "contextlimit"])
+const tokenPattern =
+  /\b(?:sk[-_]|hf_|gh[pousr]_|github_pat_|xox[baprs]-)[a-z\d_-]+\b|\beyJ[a-z\d_-]+\.[a-z\d_-]+\.[a-z\d_-]+\b/gi
+const urlPattern = /([a-z][a-z\d+.-]*:\/\/)([^/\s?#"'<>]+)([^?\s#"'<>]*)(\?[^\s#"'<>]*)?/gi
+
+function normalize(key: string) {
+  return key.toLowerCase().replace(/[-_]/g, "")
+}
+
+function presence(value: unknown) {
+  return value == null || value === "" ? "<redacted: empty>" : "<redacted: set>"
+}
+
+function decodeSegment(segment: string) {
+  try {
+    return decodeURIComponent(segment)
+  } catch {
+    return segment
+  }
+}
+
+function scrubURLPath(path: string) {
+  const segments = path.split("/")
+  return segments
+    .map((segment, index) => {
+      if (!segment) return segment
+      const previous = normalize(decodeSegment(segments[index - 1] ?? ""))
+      const decoded = decodeSegment(segment)
+      if (previous === "key" || credentialKeys.has(previous)) return presence(segment)
+      if (/^(?=[\w-]{24,}$)(?=.*[a-z])(?=.*\d)/i.test(decoded)) return presence(segment)
+      return decoded.replace(tokenPattern, presence(segment)) === decoded ? segment : presence(segment)
+    })
+    .join("/")
+}
+
+export function redactString(input: string): string {
+  const command = input.replace(
+    /(--[a-z][\w-]*)(?:=(?=\s|$)|(?:=|[ \t]+(?![ \t]|--))("(?:\\.|[^"\\])*"|'[^']*'|[^\s"']+))/gi,
+    (match, flag: string, value?: string) =>
+      credentialKeys.has(normalize(flag.slice(2)))
+        ? `${flag} ${presence(value === '""' || value === "''" ? "" : value)}`
+        : match,
+  )
+  const urls = command.replace(urlPattern, (_, scheme: string, authority: string, path: string, query: string = "") => {
+    const search = query.replace(/([?&])([^=&]+)=([^&]*)/g, (match, separator: string, key: string, value: string) => {
+      const name = normalize(decodeSegment(key))
+      return credentialKeys.has(name) || name === "key" ? `${separator}${key}=${value ? "****" : ""}` : match
+    })
+    return scheme + authority.slice(authority.lastIndexOf("@") + 1) + scrubURLPath(path) + search
+  })
+  return ConfigMCP.redactString(urls).replace(tokenPattern, () => presence(true))
+}
+
+export function redactBaseURL(input: string): string {
+  if (!input) return input
+  const url = URL.canParse(input) ? new URL(input) : undefined
+  if (!url || (url.protocol !== "http:" && url.protocol !== "https:")) return presence(input)
+  return redactString(url.origin)
+}
+
+export function redactMap(input: Record<string, unknown>) {
+  return Object.fromEntries(Object.entries(input).map(([key, value]) => [key, presence(value)]))
+}
+
+function redactOptions(input: Record<string, unknown>) {
+  return Object.fromEntries(
+    Object.entries(input).map(([key, value]) => {
+      const name = normalize(key)
+      if (typeof value === "string" && name === "baseurl") return [key, redactBaseURL(value)]
+      if (typeof value === "string" && safeStrings.has(name)) return [key, redactString(value)]
+      if (typeof value === "number" && safeNumbers.has(name)) return [key, value]
+      if (typeof value === "boolean" && safeBooleans.has(name)) return [key, value]
+      if (isRecord(value) && (name === "headers" || name === "environment" || name === "env"))
+        return [key, redactMap(value)]
+      return [key, presence(value)]
+    }),
+  )
+}
+
+function redactCommand(input: unknown[]) {
+  return input.map((value, index) => {
+    const previous: unknown = input[index - 1]
+    if (
+      typeof value === "string" &&
+      !value.startsWith("--") &&
+      typeof previous === "string" &&
+      previous.startsWith("--") &&
+      credentialKeys.has(normalize(previous.slice(2)))
+    )
+      return presence(value)
+    return redactConfig(value)
+  })
+}
+
+export function redactConfig(input: Record<string, unknown>): Record<string, unknown>
+export function redactConfig(input: unknown): unknown
+export function redactConfig(input: unknown): unknown {
+  if (typeof input === "string") return redactString(input)
+  if (Array.isArray(input)) return input.map(redactConfig)
+  if (!isRecord(input)) return input
+
+  return Object.fromEntries(
+    Object.entries(input).map(([key, value]) => {
+      const name = normalize(key)
+      if (!Array.isArray(value) && !isRecord(value) && credentialKeys.has(name)) return [key, presence(value)]
+      if (isRecord(value) && (name === "headers" || name === "environment" || name === "env"))
+        return [key, redactMap(value)]
+      if (isRecord(value) && name === "options") return [key, redactOptions(value)]
+      if (isRecord(value) && name === "variants") {
+        return [
+          key,
+          Object.fromEntries(
+            Object.entries(value).map(([variant, options]) => [
+              variant,
+              isRecord(options) ? redactOptions(options) : presence(options),
+            ]),
+          ),
+        ]
+      }
+      if (typeof value === "string" && name === "baseurl") return [key, redactBaseURL(value)]
+      if (Array.isArray(value) && name === "env" && value.every((item) => typeof item === "string"))
+        return [key, [...value]]
+      if (Array.isArray(value) && name === "command") return [key, redactCommand(value)]
+      return [key, redactConfig(value)]
+    }),
+  )
+}
+
+export function redactBody(input: string): string {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(input)
+  } catch {
+    return redactString(input)
+  }
+  // Serialize the parsed copy so duplicate JSON keys cannot leave an earlier value in the original text.
+  return JSON.stringify(redactConfig(parsed))
+}

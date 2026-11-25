@@ -7,6 +7,7 @@ import { Format } from "@/format"
 import { TuiRoutes } from "./tui"
 import { Instance } from "@/project/instance"
 import { Vcs } from "@/project"
+import { redactConfig } from "@/config/redact"
 import { Agent } from "@/agent/agent"
 import { Skill } from "@/skill"
 import { Global } from "@/global"
@@ -228,7 +229,7 @@ export const InstanceRoutes = (upgrade: UpgradeWebSocket): Hono => {
       async (c) =>
         jsonRequest("InstanceRoutes.agent.list", c, function* () {
           const svc = yield* Agent.Service
-          return yield* svc.list()
+          return redactConfig(yield* svc.list())
         }),
     )
     .get(
