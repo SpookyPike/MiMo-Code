@@ -50,6 +50,34 @@ const FIRST_TURN_WAIT = 3_000
  * sampling, default to ask rather than silently inheriting the covered user field.
  * Exported for unit tests that pin the same-snapshot ownership binding.
  */
+/**
+ * The failure sentence `mcp list` prints for a local server that never started:
+ * the transport error, the exit or signal, then the server's own last words.
+ *
+ * A child's stderr is third-party text and can quote a credential pair —
+ * `failed {"api_key_value":"…"}` — so the composed sentence goes through the
+ * redactor. What makes the diagnostic readable survives: the transport error,
+ * `exit=1`, `provider said:`, and the rest of the server's sentence. Only the
+ * value is masked.
+ */
+export function startupFailureDetail(parts: {
+  message: string
+  exitCode?: number | null
+  signalCode?: NodeJS.Signals | string | null
+  stderr?: string
+}): string {
+  return redactString(
+    [
+      parts.message,
+      parts.exitCode != null ? `exit=${parts.exitCode}` : undefined,
+      parts.signalCode ? `signal=${parts.signalCode}` : undefined,
+      parts.stderr || undefined,
+    ]
+      .filter(Boolean)
+      .join("; "),
+  )
+}
+
 export function hostEffectiveSampling(mcp: ConfigMCP.Info | undefined, hostOwned: boolean) {
   if (!mcp) return undefined
   if (hostOwned) return mcp.sampling ?? ("ask" as const)
@@ -708,11 +736,13 @@ export const layer = Layer.effect(
           ...mcp.environment,
         },
       })
+      // Both of these reach the session log, and a child's own words are the
+      // likeliest place for a credential pair to appear in clear.
       transport.onerror = (error) => {
-        log.info(`mcp transport error: ${error.message}`, { key })
+        log.info(`mcp transport error: ${redactString(error.message)}`, { key })
       }
       transport.onStderr = (text) => {
-        log.info(`mcp stderr: ${text}`, { key })
+        log.info(`mcp stderr: ${redactString(text)}`, { key })
       }
 
       const connectTimeout = mcp.timeout ?? DEFAULT_TIMEOUT
@@ -728,24 +758,24 @@ export const layer = Layer.effect(
           // hostShutdown means close() tore the child down; that signal is our cleanup,
           // not the child's startup-failure cause.
           const natural = exit && !exit.hostShutdown ? exit : undefined
+          // `status.error` is what `mcp list` prints, so the composition owns the
+          // redaction: the child's stderr is quoted there verbatim.
+          const detail = startupFailureDetail({
+            message: msg,
+            exitCode: natural?.exitCode ?? null,
+            signalCode: natural?.signalCode,
+            stderr: stderrTail,
+          })
           log.error("local mcp startup failed", {
             key,
             command: ConfigMCP.redactCommand(mcp.command),
             cwd,
-            error: msg,
+            error: redactString(msg),
             pid: exit?.pid ?? null,
             exitCode: natural?.exitCode ?? null,
             signalCode: natural?.signalCode ?? null,
-            stderr: stderrTail || undefined,
+            stderr: stderrTail ? redactString(stderrTail) : undefined,
           })
-          const detail = [
-            msg,
-            natural?.exitCode != null ? `exit=${natural.exitCode}` : undefined,
-            natural?.signalCode ? `signal=${natural.signalCode}` : undefined,
-            stderrTail || undefined,
-          ]
-            .filter(Boolean)
-            .join("; ")
           return Effect.succeed({ client: undefined, status: { status: "failed", error: detail } })
         }),
       )

@@ -100,6 +100,23 @@ function isSensitive(input: string) {
   return sensitive.some((item) => input.toLowerCase().includes(item))
 }
 
+/**
+ * Short aliases carry no name for the list above to match: `-k` is the
+ * conventional form of `--key`. `config/redact` cannot be imported here — it
+ * imports this module — so the single-dash rule lives locally, with the same
+ * names, and covers both the separated form (`-k <value>`) and the `=` form
+ * (`-k=<value>`, see `redactString`).
+ */
+const sensitiveShortFlags = new Set(["k"])
+
+/** Is this argv token a credential flag, with one dash or two, `=` form included? */
+function isSensitiveFlag(token: string) {
+  if (!token.startsWith("-")) return false
+  const body = token.replace(/^-+/, "").replace(/=.*$/, "").toLowerCase()
+  if (!body) return false
+  return sensitiveShortFlags.has(body) || sensitive.some((item) => body.includes(item))
+}
+
 function oauth(input: unknown) {
   if (input === false) return false
   if (!isRecord(input)) return undefined
@@ -183,11 +200,15 @@ export function redactString(input: string) {
     // value swallows every following query parameter (`?token=a&next=y` came out
     // as `?token=****`, dropping `next`). A value ends at `&`.
     .replace(/((?:authorization|token|api[_-]?key|apikey|key|secret|password|credential)=)[^\s&]+/gi, "$1****")
+    // The `-k` alias has no name for the rules above. `(?:^|[^-\w])` keeps a
+    // hyphenated word (`my-k=…`) out of it: a flag starts a token.
+    .replace(/((?:^|[^-\w])-k=)[^\s&]+/gi, "$1****")
 }
 
 export function redactCommand(command: string[]) {
   return command.map((item, index) => {
-    if (index > 0 && isSensitive(command[index - 1])) return "****"
+    const previous = command[index - 1]
+    if (index > 0 && (isSensitive(previous) || isSensitiveFlag(previous))) return "****"
     return redactString(item)
   })
 }
