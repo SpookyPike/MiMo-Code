@@ -17,6 +17,7 @@ import { SyncEvent } from "../sync"
 import { Database, NotFoundError, and, desc, eq, inArray, lt, or, sql } from "@/storage"
 import { MessageTable, PartTable, SessionTable } from "./session.sql"
 import { ProviderError } from "@/provider"
+import { redactBody } from "@/config/redact"
 import { errorMessage } from "@/util/error"
 import { HostErrorRegistry } from "@/error/host-registry"
 import { isMedia } from "@/util/media"
@@ -46,14 +47,23 @@ function causeMetadata(error: unknown): Record<string, string> | undefined {
   if (error === null || typeof error !== "object") return undefined
   const source = error as { cause?: unknown; errors?: unknown }
   if (source.cause === undefined && !Array.isArray(source.errors)) return undefined
-  const causeChain = ProviderError.summarizeCause(error)
-  const history = ProviderError.summarizeCause(error, { includeRetryHistory: true })
-  const retryHistory = JSON.stringify(history) !== JSON.stringify(causeChain) ? JSON.stringify(history) : undefined
+  const chain = ProviderError.summarizeCause(error)
+  const causeChain = serializeCauses(chain)
+  const history = serializeCauses(ProviderError.summarizeCause(error, { includeRetryHistory: true }))
   const metadata = {
-    ...(causeChain.length > 0 ? { causeChain: JSON.stringify(causeChain) } : {}),
-    ...(retryHistory ? { retryHistory } : {}),
+    ...(chain.length > 0 ? { causeChain } : {}),
+    ...(history !== causeChain ? { retryHistory: history } : {}),
   }
   return Object.keys(metadata).length > 0 ? metadata : undefined
+}
+
+function serializeCauses(causes: ProviderError.CauseSummary[]) {
+  return JSON.stringify(
+    causes.map((cause) => ({
+      ...cause,
+      message: cause.message == null ? undefined : redactBody(cause.message),
+    })),
+  )
 }
 
 export const SYNTHETIC_ATTACHMENT_PROMPT = "Attached file(s) from tool result:"
@@ -1677,7 +1687,7 @@ function normalizeError(e: unknown, ctx: ErrorContext, requireBinding: boolean):
   const metadata = causeMetadata(e)
   if (metadata) error.data.metadata = { ...error.data.metadata, ...metadata }
   if (HostErrorRegistry.isSafetyTerminal(e) && !HostErrorRegistry.isSafetyTerminal(error)) {
-    error.data.metadata = { ...error.data.metadata, causeChain: JSON.stringify(ProviderError.summarizeCause(e)) }
+    error.data.metadata = { ...error.data.metadata, causeChain: serializeCauses(ProviderError.summarizeCause(e)) }
   }
   return HostErrorRegistry.copyHostError(error, e, ctx, { requireBinding })
 }
@@ -1834,9 +1844,10 @@ function fromErrorCore(
       const stream = response && ProviderError.parseStreamError(response.responseBody)
       if (stream) return fromParsedStreamError(stream, original)
       if (response) return new APIError({
-        message: errorMessage(e) || response.responseBody || "Provider API error",
+        message: redactBody(errorMessage(e) || response.responseBody || "Provider API error"),
         isRetryable: false,
-        ...response,
+        statusCode: response.statusCode,
+        responseBody: response.responseBody == null ? undefined : redactBody(response.responseBody),
       }, { cause: original }).toObject()
       // 字符串直接用原文:JSON.stringify("Internal Server Error") 会多包一层引号,
       // 让 SessionRetry and client isOpaqueError 精确匹配失效,错误卡把带引号原文吐给用户。

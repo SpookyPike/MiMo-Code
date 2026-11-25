@@ -142,14 +142,13 @@ export type CredentialProvider = {
 /**
  * Show `/login` only when no computed provider carries credentials.
  *
- * One rule, any source: env keys land as `key` / `source === "env"`, config and
- * auth-store API keys as `options.apiKey` / `key`. Bare list membership does
- * not count — mimo is always listed. Keyless local-only config is the accepted
- * gap (still recommends `/login`).
+ * Current servers report a credential presence flag. Older servers can return
+ * credentials through `key` or `options.apiKey`, and environment-backed providers
+ * can be identified by their source even when there is no single API key.
  */
 export function hasUsableCredentials(providers: readonly CredentialProvider[]): boolean {
   return providers.some((provider) => {
-    if (provider.key) return true
+    if (provider.options?.hasCredentials === true || provider.key) return true
     if (provider.source === "env") return true
     const apiKey = provider.options?.apiKey
     return typeof apiKey === "string" && apiKey.length > 0

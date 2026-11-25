@@ -14,6 +14,7 @@ import { Installation } from "@/installation"
 import { InstallationVersion } from "@/installation/version"
 import { Log } from "../../util"
 import { lazy } from "../../util/lazy"
+import { redactConfig } from "@/config/redact"
 import { Config } from "../../config"
 import { ExternalImport } from "../../session/external-import"
 import { errors } from "../error"
@@ -191,7 +192,8 @@ export const GlobalRoutes = lazy(() =>
         },
       }),
       async (c) => {
-        return c.json(await AppRuntime.runPromise(Config.Service.use((cfg) => cfg.getGlobal())))
+        const config = await AppRuntime.runPromise(Config.Service.use((cfg) => cfg.getGlobal()))
+        return c.json(redactConfig(config))
       },
     )
     .patch(
@@ -216,7 +218,7 @@ export const GlobalRoutes = lazy(() =>
       async (c) => {
         const config = c.req.valid("json")
         const next = await AppRuntime.runPromise(Config.Service.use((cfg) => cfg.updateGlobal(config)))
-        return c.json(next)
+        return c.json(redactConfig(next))
       },
     )
     .post(

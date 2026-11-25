@@ -53,7 +53,7 @@ export const ProviderRoutes = lazy(() =>
             connected,
           )
           return {
-            all: Object.values(providers),
+            all: Object.values(providers).map(Provider.publicInfo),
             default: Provider.defaultModelIDs(providers),
             connected: Object.keys(connected),
             authenticated: Object.keys(yield* auth.all().pipe(Effect.orDie)),

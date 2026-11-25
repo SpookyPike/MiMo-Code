@@ -1,4 +1,5 @@
 import { EOL } from "os"
+import { redactConfig } from "@/config/redact"
 import { Config } from "../../../config"
 import { AppRuntime } from "@/effect/app-runtime"
 import { bootstrap } from "../../bootstrap"
@@ -11,7 +12,7 @@ export const ConfigCommand = cmd({
   async handler() {
     await bootstrap(process.cwd(), async () => {
       const config = await AppRuntime.runPromise(Config.Service.use((cfg) => cfg.get()))
-      process.stdout.write(JSON.stringify(config, null, 2) + EOL)
+      process.stdout.write(JSON.stringify(redactConfig(config), null, 2) + EOL)
     })
   },
 })

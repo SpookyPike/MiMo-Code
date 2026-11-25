@@ -94,7 +94,7 @@ export const providerHandlers = Layer.unwrap(
         connected,
       )
       return {
-        all: Object.values(providers),
+        all: Object.values(providers).map(Provider.publicInfo),
         default: Provider.defaultModelIDs(providers),
         connected: Object.keys(connected),
         authenticated: Object.keys(yield* authStore.all().pipe(Effect.orDie)),

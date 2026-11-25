@@ -3,6 +3,7 @@ import z from "zod"
 import os from "os"
 import fuzzysort from "fuzzysort"
 import { Config } from "../config"
+import { redactBaseURL, redactString } from "@/config/redact"
 import { mapValues, mergeDeep, sortBy } from "remeda"
 import { NoSuchModelError, type Provider as SDK } from "ai"
 import { Log } from "../util"
@@ -1078,6 +1079,38 @@ export const Info = Schema.Struct({
   .annotate({ identifier: "Provider" })
   .pipe(withStatics((s) => ({ zod: zod(s) })))
 export type Info = Types.DeepMutable<Schema.Schema.Type<typeof Info>>
+
+export function publicInfo(provider: Info): Omit<Info, "key"> {
+  const baseURL = provider.options.baseURL
+  const apiKey = provider.options.apiKey
+  return {
+    id: provider.id,
+    name: redactString(provider.name),
+    source: provider.source,
+    env: [...provider.env],
+    options: {
+      hasCredentials: Boolean(provider.key || (typeof apiKey === "string" && apiKey)),
+      ...(typeof baseURL === "string" ? { baseURL: redactBaseURL(baseURL) } : {}),
+    },
+    models: mapValues(provider.models, (model) => ({
+      id: model.id,
+      providerID: model.providerID,
+      api: { id: model.api.id, npm: model.api.npm, url: redactBaseURL(model.api.url) },
+      name: redactString(model.name),
+      family: model.family,
+      capabilities: model.capabilities,
+      cost: model.cost,
+      limit: model.limit,
+      status: model.status,
+      options: {},
+      headers: {},
+      release_date: model.release_date,
+      ...(model.variants && { variants: mapValues(model.variants, () => ({})) }),
+      cacheTTL: model.cacheTTL,
+      cachePromptTTL: model.cachePromptTTL,
+    })),
+  }
+}
 
 const DefaultModelIDs = Schema.Record(Schema.String, Schema.String)
 

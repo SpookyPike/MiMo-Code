@@ -41,7 +41,7 @@ export const configHandlers = Layer.unwrap(
     const providers = Effect.fn("ConfigHttpApi.providers")(function* () {
       const providers = yield* svc.list()
       return {
-        providers: Object.values(providers),
+        providers: Object.values(providers).map(Provider.publicInfo),
         default: Provider.defaultModelIDs(providers),
       }
     })

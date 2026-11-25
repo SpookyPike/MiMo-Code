@@ -1,6 +1,7 @@
 import { Hono } from "hono"
 import { describeRoute, validator, resolver } from "hono-openapi"
 import z from "zod"
+import { redactConfig } from "@/config/redact"
 import { Config } from "@/config"
 import { Provider } from "@/provider"
 import { errors } from "../../error"
@@ -29,7 +30,7 @@ export const ConfigRoutes = lazy(() =>
       async (c) =>
         jsonRequest("ConfigRoutes.get", c, function* () {
           const cfg = yield* Config.Service
-          return yield* cfg.get()
+          return redactConfig(yield* cfg.get())
         }),
     )
     .patch(
@@ -56,7 +57,7 @@ export const ConfigRoutes = lazy(() =>
           const config = c.req.valid("json")
           const cfg = yield* Config.Service
           yield* cfg.update(config)
-          return config
+          return redactConfig(config)
         }),
     )
     .get(
@@ -81,7 +82,7 @@ export const ConfigRoutes = lazy(() =>
           const svc = yield* Provider.Service
           const providers = yield* svc.list()
           return {
-            providers: Object.values(providers),
+            providers: Object.values(providers).map(Provider.publicInfo),
             default: Provider.defaultModelIDs(providers),
           }
         }),

@@ -56,7 +56,9 @@ export function initial(
 const PREFERRED_DEFAULT: Selection = { providerID: "xiaomi", modelID: "mimo-v2.6-pro" }
 
 function hasCredential(provider: Provider | undefined) {
-  return Boolean(provider?.key || (provider?.options?.apiKey as string | undefined))
+  return Boolean(
+    provider?.options?.hasCredentials === true || provider?.key || (provider?.options?.apiKey as string | undefined),
+  )
 }
 
 /** Post-login pick: first family provider holding credentials and models (token-plan clusters → xiaomi), pro preferred. */
