@@ -150,6 +150,24 @@ test("redacts the message and stack of an error that carries a resolved credenti
   expect(redactString(error.stack)).not.toContain(plain)
 })
 
+test("masks a credential pair embedded in a larger string, in a message and in a stack frame", () => {
+  // SessionProcessor.halt logs this before `parse(e)`; the body is JSON only in
+  // the fragment, so `redactBody`'s parse never runs over it.
+  const message = `failed {"api_key_value":"${plain}"}`
+  expect(redactString(message)).toBe(`failed {"api_key_value":"${set}"}`)
+
+  const error = new Error(message)
+  error.stack = `Error: ${message}\n    at callProvider (/srv/example/handler.ts:10:5)`
+  expect(redactString(error.stack)).toBe(
+    `Error: failed {"api_key_value":"${set}"}\n    at callProvider (/srv/example/handler.ts:10:5)`,
+  )
+
+  // A quoted pair whose name is not credential-bearing stays readable.
+  expect(redactString(`failed {"model":"test/example-tokenizer"}`)).toBe(
+    `failed {"model":"test/example-tokenizer"}`,
+  )
+})
+
 test("removes overwritten credential-bearing JSON entries from diagnostic bodies", () => {
   expect(redactBody(`{"error":{"api_key":"${secret}"},"error":{"message":"failed"}}`)).toBe(
     '{"error":{"message":"failed"}}',
