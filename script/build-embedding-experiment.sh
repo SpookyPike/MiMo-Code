@@ -6,7 +6,8 @@ readonly OVERLAY_COMMIT="b3a93f68"
 readonly BUNDLE_ROOT="packages/cli/src/skill/builtin/.bundle"
 readonly CODEX_SKILL="$BUNDLE_ROOT/codex/SKILL.md"
 readonly CODEX_MARKER="<!-- mimo-local:codex-run-contract -->"
-readonly PRUNED_SKILLS=(claude-code grok-build modern-python-toolchain loop mate sales)
+readonly PRUNED_SKILLS=(claude-code grok-build modern-python-toolchain loop mate sales
+  data-analytics product-design html-to-video-pipeline learn-everything)
 
 usage() {
   cat <<'USAGE'
