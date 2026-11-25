@@ -197,4 +197,32 @@ grep -q 'PASSWORD_INHERITED=true' "$tmp/inherited.out"
 ! grep -q 'inherited-secret' "$tmp/inherited.out"
 
 bash -n "$build_script" "$launcher"
+
+# The patch series is applied to the upstream build, not to this branch: the same
+# commits are ported here. Run the tests those patches carry, so a port that lost
+# one fails before an artifact is installed. The file list is derived from the
+# series exactly as update-mimo derives it, so a new patch needs no edit here.
+patches_dir="${MIMO_PATCHES:-$HOME/.local/share/mimo-main/patches}"
+ported=()
+if [[ -d "$patches_dir" ]]; then
+  while IFS= read -r file; do
+    if [[ -f "$repo/$file" ]]; then
+      ported+=("${file#packages/cli/}")
+    else
+      printf 'Ported patch test is absent from this branch: %s\n' "$file" >&2
+      exit 1
+    fi
+  done < <(
+    for patch in "$patches_dir"/*.patch; do
+      [[ -f "$patch" ]] || continue
+      git -C "$repo" apply --numstat "$patch" 2>/dev/null | awk 'NF >= 3 { print $3 }'
+    done | grep -E '\.test\.ts$' | sort -u || true
+  )
+fi
+if (( ${#ported[@]} )); then
+  (cd -- "$repo/packages/cli" && "$bun_bin" test --timeout 30000 "${ported[@]}")
+else
+  printf 'No patch-series tests found under %s; ported tests not run.\n' "$patches_dir" >&2
+fi
+
 printf 'Embedding experiment build and launcher checks passed.\n'
