@@ -22,6 +22,7 @@ import { ProviderError } from "@/provider"
 import type { Provider } from "@/provider"
 import { Question } from "@/question"
 import { errorMessage } from "@/util/error"
+import { redactString } from "@/config/redact"
 import { ToolGate, FAIL_CASCADE_MESSAGE } from "@/tool/gate"
 import { ResultRef } from "@/tool/settlement"
 import { isRecoverableError } from "@/tool/recoverable"
@@ -965,7 +966,13 @@ export const layer: Layer.Layer<
       })
 
       const halt = Effect.fn("SessionProcessor.halt")(function* (e: unknown) {
-        slog.error("process", { error: errorMessage(e), stack: e instanceof Error ? e.stack : undefined })
+        // This log is written before `parse(e)` runs, so it cannot rely on the
+        // error path's own redaction: a provider error whose message or stack
+        // carries a resolved credential would land in the session log verbatim.
+        slog.error("process", {
+          error: redactString(errorMessage(e)),
+          stack: e instanceof Error && e.stack ? redactString(e.stack) : undefined,
+        })
         const error = parse(e)
         if (MessageV2.ContextOverflowError.isInstance(error)) {
           ctx.needsOverflowHandling = true

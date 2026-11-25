@@ -3,6 +3,7 @@ import { isRecord } from "@/util/record"
 
 const credentialKeys = new Set([
   "apikey",
+  "key",
   "token",
   "accesstoken",
   "refreshtoken",
@@ -15,6 +16,30 @@ const credentialKeys = new Set([
   "cookie",
 ])
 
+// Exact matching misses the same secret under a diagnostic body's own naming:
+// `api_key_value` normalises to `apikeyvalue`, `X-Auth-Token` to `xauthtoken`.
+// A name is credential-bearing if it contains one of these words, or is/ends
+// with `key` — the words are long enough that substring matching is safe, `key`
+// is not, which is what the safe list below is for.
+const credentialWords = ["apikey", "token", "secret", "password", "credential", "authorization", "cookie", "signature"]
+
+// Exact-form values that contain a credential word without being one. Masking
+// these hides the diagnostic without protecting anything: a token count, a
+// budget, a model named *-tokenizer, a field literally called `keyless`.
+const nonCredentialNames = new Set([
+  "maxtokens",
+  "tokenbudget",
+  "tokenizer",
+  "contextlimit",
+  "keyless",
+  "tokens",
+  "prompttokens",
+  "completiontokens",
+  "cachedtokens",
+  "reasoningtokens",
+  "totaltokens",
+])
+
 const safeStrings = new Set(["project", "location", "region"])
 const safeBooleans = new Set(["setcachekey", "timeout", "headertimeout", "disabled"])
 const safeNumbers = new Set(["timeout", "headertimeout", "chunktimeout", "maxtokens", "tokenbudget", "contextlimit"])
@@ -24,6 +49,13 @@ const urlPattern = /([a-z][a-z\d+.-]*:\/\/)([^/\s?#"'<>]+)([^?\s#"'<>]*)(\?[^\s#
 
 function normalize(key: string) {
   return key.toLowerCase().replace(/[-_]/g, "")
+}
+
+/** Does this normalised name denote a credential, rather than merely mention one? */
+function isCredentialName(name: string) {
+  if (nonCredentialNames.has(name)) return false
+  if (credentialKeys.has(name) || name.endsWith("key")) return true
+  return credentialWords.some((word) => name.includes(word))
 }
 
 function presence(value: unknown) {
@@ -45,7 +77,7 @@ function scrubURLPath(path: string) {
       if (!segment) return segment
       const previous = normalize(decodeSegment(segments[index - 1] ?? ""))
       const decoded = decodeSegment(segment)
-      if (previous === "key" || credentialKeys.has(previous)) return presence(segment)
+      if (previous === "key" || isCredentialName(previous)) return presence(segment)
       if (/^(?=[\w-]{24,}$)(?=.*[a-z])(?=.*\d)/i.test(decoded)) return presence(segment)
       return decoded.replace(tokenPattern, presence(segment)) === decoded ? segment : presence(segment)
     })
@@ -56,15 +88,18 @@ export function redactString(input: string): string {
   const command = input.replace(
     /(--[a-z][\w-]*)(?:=(?=\s|$)|(?:=|[ \t]+(?![ \t]|--))("(?:\\.|[^"\\])*"|'[^']*'|[^\s"']+))/gi,
     (match, flag: string, value?: string) =>
-      credentialKeys.has(normalize(flag.slice(2)))
+      isCredentialName(normalize(flag.slice(2)))
         ? `${flag} ${presence(value === '""' || value === "''" ? "" : value)}`
         : match,
   )
   const urls = command.replace(urlPattern, (_, scheme: string, authority: string, path: string, query: string = "") => {
-    const search = query.replace(/([?&])([^=&]+)=([^&]*)/g, (match, separator: string, key: string, value: string) => {
-      const name = normalize(decodeSegment(key))
-      return credentialKeys.has(name) || name === "key" ? `${separator}${key}=${value ? "****" : ""}` : match
-    })
+    // Every query value on a URL handed to a remote server is a capability until
+    // proven otherwise: signed URLs sign with `sig`, `X-Amz-Signature`,
+    // `access_token` and names that cannot be enumerated. Mask the values, keep
+    // the parameter names so the URL stays diagnosable.
+    const search = query.replace(/([?&])([^=&]+)=([^&]*)/g, (_, separator: string, key: string, value: string) =>
+      `${separator}${key}=${value ? "****" : ""}`,
+    )
     return scheme + authority.slice(authority.lastIndexOf("@") + 1) + scrubURLPath(path) + search
   })
   return ConfigMCP.redactString(urls).replace(tokenPattern, () => presence(true))
@@ -104,7 +139,7 @@ function redactCommand(input: unknown[]) {
       !value.startsWith("--") &&
       typeof previous === "string" &&
       previous.startsWith("--") &&
-      credentialKeys.has(normalize(previous.slice(2)))
+      isCredentialName(normalize(previous.slice(2)))
     )
       return presence(value)
     return redactConfig(value)
@@ -121,7 +156,7 @@ export function redactConfig(input: unknown): unknown {
   return Object.fromEntries(
     Object.entries(input).map(([key, value]) => {
       const name = normalize(key)
-      if (!Array.isArray(value) && !isRecord(value) && credentialKeys.has(name)) return [key, presence(value)]
+      if (!Array.isArray(value) && !isRecord(value) && isCredentialName(name)) return [key, presence(value)]
       if (isRecord(value) && (name === "headers" || name === "environment" || name === "env"))
         return [key, redactMap(value)]
       if (isRecord(value) && name === "options") return [key, redactOptions(value)]

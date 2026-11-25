@@ -1,8 +1,12 @@
 import { expect, test } from "bun:test"
-import { redactBody, redactConfig } from "../../src/config/redact"
+import { redactBody, redactConfig, redactString } from "../../src/config/redact"
+import { errorMessage } from "../../src/util/error"
 import { ModelsDev, Provider } from "../../src/provider"
 
 const secret = "sk-test-example"
+// Not token-shaped, so a test using it proves the redaction rule under test and
+// not the sk-/hf_/ghp_ pattern sweep that would mask it anyway.
+const plain = "plaincredential"
 const set = "<redacted: set>"
 const empty = "<redacted: empty>"
 
@@ -80,7 +84,7 @@ test("strips URL userinfo and masks token-shaped and credential-labelled path se
   ).toEqual({
     url: `https://example.com/v1/${set}/api_key/${set}/example-tokenizer`,
     description: "Authenticate with Bearer ****",
-    callback: "https://example.com/callback?%63ookie=****&next=ready",
+    callback: "https://example.com/callback?%63ookie=****&next=****",
   })
 })
 
@@ -135,8 +139,79 @@ test("projects providers without runtime credentials or model request options", 
   expect(provider.key).toBe(secret)
 })
 
+test("redacts the message and stack of an error that carries a resolved credential", () => {
+  // SessionProcessor.halt logs these before `parse(e)` redacts anything, so this
+  // is the expression that has to hold: an error thrown while fetching a signed
+  // URL, with the credential in the URL and in the stack frames.
+  const url = `https://user:${plain}@example.test/v1?api_key=${plain}`
+  const error = new Error(`failed to connect to ${url}`)
+  error.stack = `Error: failed to connect to ${url}\n    at fetch (${url})`
+  expect(redactString(errorMessage(error))).not.toContain(plain)
+  expect(redactString(error.stack)).not.toContain(plain)
+})
+
 test("removes overwritten credential-bearing JSON entries from diagnostic bodies", () => {
   expect(redactBody(`{"error":{"api_key":"${secret}"},"error":{"message":"failed"}}`)).toBe(
     '{"error":{"message":"failed"}}',
   )
+})
+
+test("masks a bare --key argument in argv and in command strings, and keeps token budgets", () => {
+  expect(
+    redactConfig({
+      server: {
+        command: ["server", "--key", plain, "--api-key", plain, "--token", plain, "--secret", plain],
+      },
+      separated: `server --key ${plain} --api-key ${plain} --token ${plain} --secret ${plain}`,
+      inline: `server --key=${plain} --api-key=${plain} --token=${plain} --secret=${plain}`,
+      safe: `server --maxTokens 4096 --tokenBudget 100 --tokenizer example-tokenizer`,
+    }),
+  ).toEqual({
+    server: {
+      command: ["server", "--key", set, "--api-key", set, "--token", set, "--secret", set],
+    },
+    separated: `server --key ${set} --api-key ${set} --token ${set} --secret ${set}`,
+    inline: `server --key ${set} --api-key ${set} --token ${set} --secret ${set}`,
+    safe: "server --maxTokens 4096 --tokenBudget 100 --tokenizer example-tokenizer",
+  })
+})
+
+test("masks credential names a diagnostic body spells its own way, and keeps the safe names", () => {
+  expect(
+    redactBody(
+      JSON.stringify({
+        error: { api_key_value: plain, "X-Auth-Token": plain, clientSecretHash: plain, passwordHint: plain },
+        usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+        limits: { maxTokens: 4096, tokenBudget: 100, contextLimit: 8192 },
+        model: "test/example-tokenizer",
+        tokenizer: "example-tokenizer",
+        keyless: true,
+      }),
+    ),
+  ).toBe(
+    JSON.stringify({
+      error: { api_key_value: set, "X-Auth-Token": set, clientSecretHash: set, passwordHint: set },
+      usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+      limits: { maxTokens: 4096, tokenBudget: 100, contextLimit: 8192 },
+      model: "test/example-tokenizer",
+      tokenizer: "example-tokenizer",
+      keyless: true,
+    }),
+  )
+})
+
+test("masks every URL query value, including signed-URL parameters, and keeps the names", () => {
+  expect(
+    redactConfig({
+      signed: `https://example.test/path?sig=${plain}&X-Amz-Signature=${plain}&access_token=${plain}&token=${plain}&page=2`,
+      unsigned: `https://example.test/v1/models?page=2`,
+      empty: "https://example.test/?sig=",
+      path: `https://example.test/v1/api_key/${plain}`,
+    }),
+  ).toEqual({
+    signed: "https://example.test/path?sig=****&X-Amz-Signature=****&access_token=****&token=****&page=****",
+    unsigned: "https://example.test/v1/models?page=****",
+    empty: "https://example.test/?sig=",
+    path: "https://example.test/v1/api_key/<redacted: set>",
+  })
 })
