@@ -58,6 +58,18 @@ function isCredentialName(name: string) {
   return credentialWords.some((word) => name.includes(word))
 }
 
+// A single-letter alias carries no name to match, so the conventional `-k` for
+// `--key` needs its own entry. Everything else is matched by name under one or
+// two dashes — `-api-key` leaks exactly as `--api-key` does.
+const credentialShortFlags = new Set(["k"])
+
+/** Is this flag token (`--api-key`, `-api-key`, `-k`) a credential by name? */
+function isCredentialFlag(flag: string) {
+  const body = normalize(flag.replace(/^-+/, ""))
+  if (!body) return false
+  return credentialShortFlags.has(body) || isCredentialName(body)
+}
+
 function presence(value: unknown) {
   return value == null || value === "" ? "<redacted: empty>" : "<redacted: set>"
 }
@@ -85,12 +97,12 @@ function scrubURLPath(path: string) {
 }
 
 export function redactString(input: string): string {
+  // `(?<![\w-])` keeps a hyphenated word (`my-api-key`) out of the flag match: a
+  // single-dash flag starts a token, it does not continue one.
   const command = input.replace(
-    /(--[a-z][\w-]*)(?:=(?=\s|$)|(?:=|[ \t]+(?![ \t]|--))("(?:\\.|[^"\\])*"|'[^']*'|[^\s"']+))/gi,
+    /(?<![\w-])(-{1,2}[a-z][\w-]*)(?:=(?=\s|$)|(?:=|[ \t]+(?![ \t]|--))("(?:\\.|[^"\\])*"|'[^']*'|[^\s"']+))/gi,
     (match, flag: string, value?: string) =>
-      isCredentialName(normalize(flag.slice(2)))
-        ? `${flag} ${presence(value === '""' || value === "''" ? "" : value)}`
-        : match,
+      isCredentialFlag(flag) ? `${flag} ${presence(value === '""' || value === "''" ? "" : value)}` : match,
   )
   const urls = command.replace(urlPattern, (_, scheme: string, authority: string, path: string, query: string = "") => {
     // Every query value on a URL handed to a remote server is a capability until
@@ -138,8 +150,8 @@ function redactCommand(input: unknown[]) {
       typeof value === "string" &&
       !value.startsWith("--") &&
       typeof previous === "string" &&
-      previous.startsWith("--") &&
-      isCredentialName(normalize(previous.slice(2)))
+      previous.startsWith("-") &&
+      isCredentialFlag(previous)
     )
       return presence(value)
     return redactConfig(value)

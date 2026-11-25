@@ -176,6 +176,28 @@ test("masks a bare --key argument in argv and in command strings, and keeps toke
   })
 })
 
+test("masks single-dash credential flags and the -k short alias, in argv and in command strings", () => {
+  expect(
+    redactConfig({
+      server: {
+        command: ["server", "-api-key", plain, "-k", plain, "-token", plain, "-verbose"],
+      },
+      separated: `server -api-key ${plain} -k ${plain} -token ${plain} -verbose`,
+      inline: `server -api-key=${plain} -k=${plain} -token=${plain}`,
+      safe: "server -maxTokens 4096 -tokenizer example-tokenizer",
+      hyphenated: "the my-api-key setting is documented elsewhere",
+    }),
+  ).toEqual({
+    server: {
+      command: ["server", "-api-key", set, "-k", set, "-token", set, "-verbose"],
+    },
+    separated: `server -api-key ${set} -k ${set} -token ${set} -verbose`,
+    inline: `server -api-key ${set} -k ${set} -token ${set}`,
+    safe: "server -maxTokens 4096 -tokenizer example-tokenizer",
+    hyphenated: "the my-api-key setting is documented elsewhere",
+  })
+})
+
 test("masks credential names a diagnostic body spells its own way, and keeps the safe names", () => {
   expect(
     redactBody(
