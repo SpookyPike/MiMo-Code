@@ -114,7 +114,16 @@ export function redactString(input: string): string {
     )
     return scheme + authority.slice(authority.lastIndexOf("@") + 1) + scrubURLPath(path) + search
   })
-  return ConfigMCP.redactString(urls).replace(tokenPattern, () => presence(true))
+  // A message that embeds JSON — `failed {"api_key_value":"..."}` — carries the
+  // pair inside a larger string, so JSON.parse never sees it and only the quoted
+  // name can identify it. `redactBody` handles a whole document; this handles the
+  // fragment a provider error or a stack frame quotes.
+  const pairs = urls.replace(
+    /("([^"\\]+)"\s*:\s*)"((?:\\.|[^"\\])*)"/g,
+    (match, head: string, name: string, value: string) =>
+      isCredentialName(normalize(name)) ? `${head}"${presence(value)}"` : match,
+  )
+  return ConfigMCP.redactString(pairs).replace(tokenPattern, () => presence(true))
 }
 
 export function redactBaseURL(input: string): string {
