@@ -149,7 +149,17 @@ ln -s mimo-embedding-experiment "$fixture/launcher-link"
 test_home="$tmp/home"
 mkdir -p "$test_home/.local/share/acpbot"
 printf 'synthetic-test-secret\n' >"$test_home/.local/share/acpbot/server-password"
-base_env=(env -u MIMOCODE_HOME -u MIMOCODE_SERVER_PASSWORD HOME="$test_home" XDG_DATA_HOME="$tmp/xdg")
+# The assertions below are about the launcher's own defaults, so every knob the
+# launcher reads from the environment is cleared first: a caller running inside a
+# semantic-enabled session exports SEMINDEX_HOME and the MIMOCODE_SEMANTIC_*
+# switches, and inheriting them silently turns these checks into no-ops.
+base_env=(env -u MIMOCODE_HOME -u MIMOCODE_SERVER_PASSWORD
+  -u SEMINDEX_HOME -u SEMINDEX_DB -u SEMINDEX_MEMORY_DIR
+  -u MIMOCODE_SEMINDEX_HELPER -u MIMOCODE_SEMINDEX_UPDATER
+  -u MIMOCODE_SEMANTIC_ENABLED -u MIMOCODE_SEMANTIC_MEMORY -u MIMOCODE_SEMANTIC_HISTORY
+  -u MIMOCODE_SEMANTIC_FAILURE -u MIMOCODE_SEMANTIC_REBUILD -u MIMOCODE_SEMANTIC_INJECT
+  -u MIMOCODE_SEMANTIC_INDEX -u MIMO_EMBEDDING_BINARY -u MIMO_EMBEDDING_HOME
+  HOME="$test_home" XDG_DATA_HOME="$tmp/xdg")
 
 "${base_env[@]}" MIMOCODE_DISABLE_AUTOUPDATE=false \
   "$fixture/launcher-link" --probe >"$tmp/default-shared.out"
