@@ -179,7 +179,10 @@ export function redactString(input: string) {
   return input
     .replace(/(Bearer\s+)[^\s]+/gi, "$1****")
     .replace(/([?&][^=\s&]*(?:authorization|token|api[_-]?key|apikey|key|secret|password|credential)[^=\s&]*=)[^&\s]+/gi, "$1****")
-    .replace(/((?:authorization|token|api[_-]?key|apikey|key|secret|password|credential)=)[^\s]+/gi, "$1****")
+    // `[^\s&]` and not `[^\s]`: this rule also runs over URLs, where a greedy
+    // value swallows every following query parameter (`?token=a&next=y` came out
+    // as `?token=****`, dropping `next`). A value ends at `&`.
+    .replace(/((?:authorization|token|api[_-]?key|apikey|key|secret|password|credential)=)[^\s&]+/gi, "$1****")
 }
 
 export function redactCommand(command: string[]) {
