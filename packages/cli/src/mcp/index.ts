@@ -13,6 +13,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js"
 import { Config } from "../config"
 import { ConfigMCP } from "../config/mcp"
+import { redactString } from "@/config/redact"
 import { Log } from "../util"
 import { NamedError } from "@mimo-ai/shared/util/error"
 import z from "zod/v4"
@@ -657,13 +658,16 @@ export const layer = Layer.effect(
               }
             }
 
+            // The status message is surfaced by `mcp list` and the TUI, and a
+            // connection failure to a signed URL quotes the URL.
+            const message = redactString(lastError.message)
             log.debug("transport connection failed", {
               key,
               transport: name,
-              url: ConfigMCP.redactString(mcp.url),
-              error: lastError.message,
+              url: redactString(mcp.url),
+              error: message,
             })
-            lastStatus = { status: "failed" as const, error: lastError.message }
+            lastStatus = { status: "failed" as const, error: message }
             return Effect.succeed(undefined)
           }),
         )
