@@ -177,7 +177,10 @@ export function redactConfig(input: unknown): unknown {
   return Object.fromEntries(
     Object.entries(input).map(([key, value]) => {
       const name = normalize(key)
-      if (!Array.isArray(value) && !isRecord(value) && isCredentialName(name)) return [key, presence(value)]
+      // Type-agnostic on purpose: a credential filed under an object or an array
+      // (`{"private_key":{"value":"..."}}`) is the same secret in a wrapper, and
+      // recursing into it would publish the wrapper's every leaf.
+      if (isCredentialName(name)) return [key, presence(value)]
       if (isRecord(value) && (name === "headers" || name === "environment" || name === "env"))
         return [key, redactMap(value)]
       if (isRecord(value) && name === "options") return [key, redactOptions(value)]
