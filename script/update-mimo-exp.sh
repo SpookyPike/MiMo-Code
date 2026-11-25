@@ -64,6 +64,30 @@ bun_bin="${MIMO_EXP_BUN_BIN:-${MIMO_BUN_BIN:-$HOME/.bun/bin/bun}}"
 typecheck_command="${MIMO_EXP_TYPECHECK_COMMAND:-}"
 regression_command="${MIMO_EXP_REGRESSION_COMMAND:-}"
 
+# Bundled skills the artifact must not carry. The build script prunes them from
+# the build input, but extraction has no prune step, so an extracted copy under
+# ~/.local/share/mimocode/builtin_skills/*/skills/<name> keeps being served until
+# it is deleted. Keep this identical to PRUNED_SKILLS in
+# script/build-embedding-experiment.sh and pruned_skill_names in update-mimo;
+# prune_extracted_skills removes the stale copies after a successful install.
+# MIMO_PRUNE_DRY_RUN=1 prints what would go instead of removing it.
+pruned_skill_names=(claude-code grok-build modern-python-toolchain loop mate sales
+  data-analytics product-design html-to-video-pipeline learn-everything)
+prune_extracted_skills() {
+  local name root
+  for name in "${pruned_skill_names[@]}"; do
+    for root in "$HOME"/.local/share/mimocode/builtin_skills/*/skills/"$name"; do
+      [[ -d "$root" ]] || continue
+      if [[ ${MIMO_PRUNE_DRY_RUN:-0} == 1 ]]; then
+        printf 'Would remove extracted pruned skill %s: %s\n' "$name" "$root"
+        continue
+      fi
+      rm -rf -- "$root"
+      printf 'Removed extracted pruned skill %s: %s\n' "$name" "$root"
+    done
+  done
+}
+
 [[ "$remote" =~ ^[A-Za-z0-9._/-]+$ && "$upstream_branch" =~ ^[A-Za-z0-9._/-]+$ ]] || fail 'invalid remote or upstream branch name'
 [[ "$link" = /* && "$artifact_root" = /* ]] || fail 'link and artifact root must be absolute paths'
 [[ "$(basename -- "$link")" == mimo-exp ]] || fail 'the target link must be named mimo-exp'
@@ -119,6 +143,9 @@ actual_bun="$("$bun_bin" --version)"
 if [[ -n "$typecheck_command" ]]; then [[ -x "$typecheck_command" ]] || fail "typecheck test command is unavailable: $typecheck_command"; fi
 if [[ -n "$regression_command" ]]; then [[ -x "$regression_command" ]] || fail "regression test command is unavailable: $regression_command"; fi
 export MIMO_BUN_BIN="$bun_bin"
+# Run the pinned Bun, not whatever PATH finds first: an nvm `bun` shim ahead of
+# it has no postinstall, so the build's typecheck aborts under it.
+export PATH="$(dirname "$bun_bin"):$PATH"
 mkdir -p -- "$(dirname -- "$link")"
 link_parent="$(cd -- "$(dirname -- "$link")" && pwd -P)"
 link="$link_parent/$(basename -- "$link")"
@@ -204,3 +231,4 @@ temporary_target="$(readlink -f -- "$tmp_link" 2>/dev/null || true)"
 mv -Tf -- "$tmp_link" "$link"
 [[ "$(readlink -f -- "$link")" == "$expected_launcher" ]] || fail 'atomic link promotion validation failed'
 printf 'Updated mimo-exp to %s\n' "$expected_launcher"
+prune_extracted_skills
