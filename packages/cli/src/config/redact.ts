@@ -38,9 +38,16 @@ const nonCredentialNames = new Set([
   "cachedtokens",
   "reasoningtokens",
   "totaltokens",
+  // A cache identifier names a slot, not a capability: `cacheKey` and the
+  // prompt-cache key a provider derives from the session ID.
+  "cachekey",
+  "promptcachekey",
 ])
 
-const safeStrings = new Set(["project", "location", "region"])
+// Names whose string value is safe to print as-is (through `redactString`, so a
+// URL or a flag inside them is still handled). A name belongs here only when the
+// value carries no capability.
+const safeStrings = new Set(["project", "location", "region", "cachekey", "promptcachekey"])
 const safeBooleans = new Set(["setcachekey", "timeout", "headertimeout", "disabled"])
 const safeNumbers = new Set(["timeout", "headertimeout", "chunktimeout", "maxtokens", "tokenbudget", "contextlimit"])
 const tokenPattern =

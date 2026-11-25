@@ -188,6 +188,39 @@ test("masks a credential-named field whatever its type, object or array", () => 
   )
 })
 
+test("keeps names that mention a key or a token without carrying one", () => {
+  // A cache key names a slot, not a capability. The name heuristic matched the
+  // `key` suffix and the options whitelist knew nothing else, so both paths
+  // masked a diagnostic field that says nothing secret.
+  expect(
+    redactConfig({
+      cacheKey: "cache-id",
+      promptCacheKey: "session-id",
+      usage: { promptTokens: 10 },
+      keyless: true,
+      keyboard: "us",
+      model: "test/example-tokenizer",
+      provider: {
+        test: {
+          options: { apiKey: plain, cacheKey: "cache-id", promptCacheKey: "session-id", maxTokens: 4096, tokenBudget: 100 },
+        },
+      },
+    }),
+  ).toEqual({
+    cacheKey: "cache-id",
+    promptCacheKey: "session-id",
+    usage: { promptTokens: 10 },
+    keyless: true,
+    keyboard: "us",
+    model: "test/example-tokenizer",
+    provider: {
+      test: {
+        options: { apiKey: set, cacheKey: "cache-id", promptCacheKey: "session-id", maxTokens: 4096, tokenBudget: 100 },
+      },
+    },
+  })
+})
+
 test("removes overwritten credential-bearing JSON entries from diagnostic bodies", () => {
   expect(redactBody(`{"error":{"api_key":"${secret}"},"error":{"message":"failed"}}`)).toBe(
     '{"error":{"message":"failed"}}',
