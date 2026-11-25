@@ -23,7 +23,11 @@ const POINTER = /SECRET EXCLUSION/i
 const NEVER_WRITE = /credentials?\s+(?:are|is)\s+(?:never|not)\s+written\b/i
 /** The operative replacement: write `<redacted: KIND>` in place of the value. */
 const REPLACEMENT = /write `<redacted: KIND>` in place of the value/i
-const KINDS = /\(KIND = [a-z-]+(?:, [a-z-]+)*\)/
+/** The KIND values the replacement promises. Each is asserted by name: a list
+ * that has shrunk to `api-key` still matches any "enumerates the KIND values"
+ * pattern, and drops the label the writer needs for a private key. */
+const REQUIRED_KINDS = ["api-key", "token", "password", "dsn-password", "client-secret", "private-key", "cookie"]
+const KINDS = /\(KIND = ([a-z-]+(?:, [a-z-]+)*)\)/
 /** Shapes the exclusion tells the writer to keep; each is promised verbatim elsewhere. */
 const SAFE_SHAPES = ["file path", "port", "hostname", "version pin", "checksum", "seed", "ID", "command line"]
 const PROTECTED_FILES = ["checkpoint.md", "MEMORY.md", "progress.md", "notes.md"]
@@ -56,7 +60,11 @@ function violations(text: string): string[] {
   if (!/OVERRIDES EVERY/.test(body)) found.push("block does not state that it overrides every copy rule")
   if (!NEVER_WRITE.test(body)) found.push("block does not forbid writing credentials to the protected files")
   if (!REPLACEMENT.test(body)) found.push("block does not state the <redacted: KIND> replacement")
-  if (!KINDS.test(body)) found.push("block does not enumerate the KIND values")
+  const kinds = KINDS.exec(body)?.[1]?.split(", ") ?? []
+  if (kinds.length === 0) found.push("block does not enumerate the KIND values")
+  for (const kind of REQUIRED_KINDS) {
+    if (!kinds.includes(kind)) found.push(`KIND list omits ${kind}, which a credential in memory must be labelled with`)
+  }
   for (const file of PROTECTED_FILES) {
     if (!body.includes(file)) found.push(`block does not protect ${file}`)
   }
@@ -131,6 +139,14 @@ describe("checkpoint-writer prompt: the guard catches a gutted prompt", () => {
     const block = locate(lines)!
     const mutated = [...lines.slice(0, block.start), ...lines.slice(block.end + 1)].join("\n")
     expect(violations(mutated)).not.toEqual([])
+  })
+
+  test("dropping private-key from the KIND list fails", () => {
+    const mutated = PROMPT.replace("client-secret, private-key, cookie", "client-secret, cookie")
+    expect(mutated).not.toBe(PROMPT)
+    expect(violations(mutated)).toContain(
+      "KIND list omits private-key, which a credential in memory must be labelled with",
+    )
   })
 
   test("dropping a promised safe shape from the list fails", () => {
