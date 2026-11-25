@@ -9,6 +9,7 @@ import { McpAuth } from "../../mcp/auth"
 import { McpOAuthProvider } from "../../mcp/oauth-provider"
 import { Config } from "../../config"
 import { ConfigMCP } from "../../config/mcp"
+import { redactString } from "../../config/redact"
 import { Instance } from "../../project/instance"
 import { Installation } from "../../installation"
 import { InstallationVersion } from "../../installation/version"
@@ -176,7 +177,7 @@ export const McpListCommand = cmd({
 
           const typeHint =
             serverConfig.type === "remote"
-              ? ConfigMCP.redactString(serverConfig.url)
+              ? redactString(serverConfig.url)
               : ConfigMCP.redactCommand(serverConfig.command).join(" ")
           prompts.log.info(
             `${statusIcon} ${name} ${UI.Style.TEXT_DIM}${statusText} ${sourceLabel(config, name)}${hint}\n    ${UI.Style.TEXT_DIM}${typeHint}`,
@@ -235,7 +236,7 @@ export const McpAuthCommand = cmd({
             return {
               label: `${icon} ${name} (${statusText})`,
               value: name,
-              hint: url,
+              hint: redactString(url),
             }
           })
 
@@ -301,7 +302,7 @@ export const McpAuthCommand = cmd({
   "mcp": {
     "${serverName}": {
       "type": "remote",
-      "url": "${ConfigMCP.redactString(serverConfig.url)}",
+      "url": "${redactString(serverConfig.url)}",
       "oauth": {
         "clientId": "your-client-id",
         "clientSecret": "your-client-secret"
@@ -351,7 +352,7 @@ export const McpAuthListCommand = cmd({
           const authStatus = auth[name]
           const icon = getAuthStatusIcon(authStatus)
           const statusText = getAuthStatusText(authStatus)
-          const url = ConfigMCP.redactString(serverConfig.url)
+          const url = redactString(serverConfig.url)
 
           prompts.log.info(`${icon} ${name} ${UI.Style.TEXT_DIM}${statusText}\n    ${UI.Style.TEXT_DIM}${url}`)
         }
@@ -662,7 +663,7 @@ export const McpDebugCommand = cmd({
         }
 
         prompts.log.info(`Server: ${serverName}`)
-        prompts.log.info(`URL: ${ConfigMCP.redactString(serverConfig.url)}`)
+        prompts.log.info(`URL: ${redactString(serverConfig.url)}`)
 
         // Check stored auth status
         const { authStatus, entry } = await AppRuntime.runPromise(
