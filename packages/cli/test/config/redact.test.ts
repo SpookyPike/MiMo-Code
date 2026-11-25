@@ -168,6 +168,26 @@ test("masks a credential pair embedded in a larger string, in a message and in a
   )
 })
 
+test("masks a credential-named field whatever its type, object or array", () => {
+  // The name is the evidence, not the value's shape: recursing into a wrapper
+  // published `{"value": "<secret>"}` in clear.
+  expect(
+    redactBody(
+      JSON.stringify({
+        private_key: { value: plain, format: "pem" },
+        apiKeys: [plain, plain],
+        nested: { client_secret: [{ rotated: plain }] },
+      }),
+    ),
+  ).toBe(
+    JSON.stringify({
+      private_key: set,
+      apiKeys: set,
+      nested: { client_secret: set },
+    }),
+  )
+})
+
 test("removes overwritten credential-bearing JSON entries from diagnostic bodies", () => {
   expect(redactBody(`{"error":{"api_key":"${secret}"},"error":{"message":"failed"}}`)).toBe(
     '{"error":{"message":"failed"}}',
