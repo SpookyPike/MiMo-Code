@@ -6,6 +6,44 @@ export interface BudgetedReadResult {
   totalTokens: number
 }
 
+function fitPrefix(text: string, fits: (prefix: string) => boolean) {
+  let best = ""
+  let low = 1
+  let high = text.length
+  while (low <= high) {
+    const length = Math.floor((low + high) / 2)
+    const prefix = text.slice(0, length).replace(/[\uD800-\uDBFF]$/, "")
+    if (fits(prefix)) {
+      best = prefix
+      low = length + 1
+    } else {
+      high = length - 1
+    }
+  }
+  return best
+}
+
+function truncationHint(filePath: string, budgetTokens: number, totalTokens: number) {
+  return `\n\n⚠️ Truncated at ~${budgetTokens} tokens. ${filePath} is ~${totalTokens} tokens total. `
+}
+
+function shortWarning(budgetTokens: number) {
+  return Token.estimate("…") <= budgetTokens ? "…" : ""
+}
+
+function truncatePlain(fullText: string, filePath: string, budgetTokens: number, totalTokens: number) {
+  const hint = truncationHint(filePath, budgetTokens, totalTokens)
+  const fileArgument = JSON.stringify(filePath)
+  const render = (prefix: string) => {
+    // The read tool resumes by line. Re-read a partially retained line.
+    const offset = prefix.split("\n").length + (fullText[prefix.length] === "\n" ? 1 : 0)
+    return prefix + hint + `read(${fileArgument}, offset=${offset}) for the rest.`
+  }
+  const fits = (prefix: string) => Token.estimate(render(prefix)) <= budgetTokens
+  if (!fits("")) return shortWarning(budgetTokens)
+  return render(fitPrefix(fullText, fits))
+}
+
 export async function readBudgeted(
   filePath: string,
   budgetTokens: number,
@@ -13,17 +51,8 @@ export async function readBudgeted(
   const fullText = await Bun.file(filePath).text().catch(() => undefined as string | undefined)
   if (fullText === undefined) return undefined
   const totalTokens = Token.estimate(fullText)
-  if (totalTokens <= budgetTokens)
-    return { text: fullText, truncated: false, totalTokens }
-  const ratio = budgetTokens / totalTokens
-  const truncatedText = fullText.slice(0, Math.floor(fullText.length * ratio * 0.95))
-  const lastNewline = truncatedText.lastIndexOf("\n")
-  const clean = lastNewline > 0 ? truncatedText.slice(0, lastNewline) : truncatedText
-  const hint =
-    `\n\n⚠️ Truncated at ~${budgetTokens} tokens. ` +
-    `${filePath} is ~${totalTokens} tokens total. ` +
-    `read("${filePath}", offset=${clean.length}) for the rest.`
-  return { text: clean + hint, truncated: true, totalTokens }
+  if (totalTokens <= budgetTokens) return { text: fullText, truncated: false, totalTokens }
+  return { text: truncatePlain(fullText, filePath, budgetTokens, totalTokens), truncated: true, totalTokens }
 }
 
 type Section = {
@@ -72,47 +101,32 @@ export async function readBudgetedSectionAware(
   if (totalTokens <= budgetTokens) return { text: fullText, truncated: false, totalTokens }
 
   const { preamble, sections } = parseSections(fullText)
-  const headerOnlyTokens = Token.estimate(
-    [...preamble, ...sections.flatMap((s) => [s.header, s.italic, ...s.indexLines])].join("\n"),
-  )
-
-  if (headerOnlyTokens >= budgetTokens) {
-    const skeleton = [
-      ...preamble,
-      ...sections.flatMap((s) => [s.header, s.italic, ...s.indexLines, ""]),
-    ].join("\n")
-    const hint =
-      `\n\n⚠️ File extremely large (${totalTokens} tokens vs budget ${budgetTokens}). ` +
-      `Only structure shown.\n   read("${filePath}") for full content.`
-    return { text: skeleton + hint, truncated: true, totalTokens }
+  if (!sections.length) {
+    return { text: truncatePlain(fullText, filePath, budgetTokens, totalTokens), truncated: true, totalTokens }
   }
 
-  const out: string[] = [...preamble]
-  let used = Token.estimate(out.join("\n"))
+  const readHint = `read(${JSON.stringify(filePath)}) for full content.`
+  const hint = truncationHint(filePath, budgetTokens, totalTokens) + readHint
+  const bodies = sections.map(() => "")
+  const render = () =>
+    [...preamble, ...sections.flatMap((sec, i) => [sec.header, sec.italic, ...sec.indexLines, bodies[i], ""])].join("\n")
+  const skeleton = render()
+  if (Token.estimate(skeleton + hint) > budgetTokens) {
+    const structureHint = `\n\n⚠️ Only structure shown. ${readHint}`
+    const fits = (prefix: string) => Token.estimate(prefix + structureHint) <= budgetTokens
+    const text = fits("") ? fitPrefix(skeleton, fits) + structureHint : shortWarning(budgetTokens)
+    return { text, truncated: true, totalTokens }
+  }
 
-  for (const sec of sections) {
-    used += Token.estimate([sec.header, sec.italic, ...sec.indexLines].join("\n"))
-    out.push(sec.header, sec.italic, ...sec.indexLines)
-
-    const fullBody = sec.body.filter((l) => !sec.indexLines.includes(l)).join("\n")
-    const bodyTokens = Token.estimate(fullBody)
-    if (used + bodyTokens <= budgetTokens) {
-      out.push(fullBody)
-      used += bodyTokens
-    } else {
-      const remaining = budgetTokens - used
-      if (remaining > 50) {
-        const cutLen = Math.floor(fullBody.length * (remaining / bodyTokens) * 0.95)
-        out.push(fullBody.slice(0, cutLen))
-        used += remaining
-      }
+  // Reserve all headings and the warning before adding body text.
+  for (const [i, sec] of sections.entries()) {
+    const body = sec.body.filter((line) => !sec.indexLines.includes(line)).join("\n")
+    if (!body) continue
+    const fits = (prefix: string) => {
+      bodies[i] = prefix
+      return Token.estimate(render() + hint) <= budgetTokens
     }
-    out.push("")
+    if (!fits(body)) bodies[i] = fitPrefix(body, fits)
   }
-
-  const hint =
-    `\n\n⚠️ Truncated at ~${budgetTokens} tokens. ` +
-    `${filePath} is ~${totalTokens} tokens total. ` +
-    `read("${filePath}") for full content.`
-  return { text: out.join("\n") + hint, truncated: true, totalTokens }
+  return { text: render() + hint, truncated: true, totalTokens }
 }

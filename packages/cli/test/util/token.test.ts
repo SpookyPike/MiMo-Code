@@ -36,6 +36,25 @@ describe("util.token.estimate", () => {
       tolerance: 2,
     },
     { name: "emoji", input: "😀🚀", reference: 5, tolerance: 1 },
+    {
+      name: "SHA-256 digest",
+      input: "d44a753e71377fa780308052a1e608477cadcefcdf1bbd2b061a9c4033efbca1",
+      reference: 35,
+      tolerance: 2, // Allow two letter runs to differ from the estimated pair merges.
+    },
+    {
+      name: "Japanese greeting",
+      input: "お誕生日おめでとう",
+      reference: 9, // OpenAI Cookbook cl100k_base example.
+      tolerance: 1, // Allow a single net split or merge across the nine characters.
+    },
+    {
+      name: "identifier-dense TypeScript line",
+      input:
+        "const nextCheckpointBoundaryMessageID = contextWindowBudgetCalculator.resolveLatestCheckpointBoundaryMessageID(sessionCheckpointHistory.getMostRecentCompletedCheckpointMessage());",
+      reference: 27,
+      tolerance: 3, // Allow one subword or punctuation-boundary error per call.
+    },
   ])("estimates $name within $tolerance tokens of the reference", ({ input, reference, tolerance, oldError }) => {
     const error = Math.abs(Token.estimate(input) - reference)
     expect(error).toBeLessThanOrEqual(tolerance)
