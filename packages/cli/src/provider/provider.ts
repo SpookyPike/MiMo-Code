@@ -1050,6 +1050,20 @@ export const Model = Schema.Struct({
   .pipe(withStatics((s) => ({ zod: zod(s) })))
 export type Model = Types.DeepMutable<Schema.Schema.Type<typeof Model>>
 
+export function configuredModelLimit(
+  configured: Model["limit"] | undefined,
+  existing: Model["limit"] | undefined,
+  onDefaultContext?: () => void,
+): Model["limit"] {
+  const context = configured?.context ?? existing?.context
+  if (context == null) onDefaultContext?.()
+  return {
+    context: context ?? DEFAULT_CONTEXT_WINDOW,
+    input: configured?.input ?? existing?.input,
+    output: configured?.output ?? existing?.output ?? ProviderTransform.DEFAULT_OUTPUT_TOKEN_LIMIT,
+  }
+}
+
 /**
  * The request base URL a provider will actually hit — same precedence as
  * `resolveSDK`: non-empty `provider.options.baseURL` wins, else `model.api.url`.
@@ -1441,26 +1455,17 @@ const layer: Layer.Layer<
                 },
               },
               options: mergeDeep(existingModel?.options ?? {}, model.options ?? {}),
-              limit: {
-                context: (() => {
-                  const explicit = model.limit?.context ?? existingModel?.limit?.context
-                  if (explicit !== undefined) return explicit
-                  const key = `${providerID}/${modelID}`
-                  if (!warnedContextDefaults.has(key)) {
-                    warnedContextDefaults.add(key)
-                    log.warn("limit.context not configured and not found in models.dev", {
-                      providerID,
-                      modelID,
-                      defaulting_to: DEFAULT_CONTEXT_WINDOW,
-                      fix: `Set limit.context explicitly in mimocode.json under provider.${providerID}.models.${modelID}`,
-                    })
-                  }
-                  return DEFAULT_CONTEXT_WINDOW
-                })(),
-                input: model.limit?.input ?? existingModel?.limit?.input,
-                output:
-                  model.limit?.output ?? existingModel?.limit?.output ?? ProviderTransform.DEFAULT_OUTPUT_TOKEN_LIMIT,
-              },
+              limit: configuredModelLimit(model.limit, existingModel?.limit, () => {
+                const key = `${providerID}/${modelID}`
+                if (warnedContextDefaults.has(key)) return
+                warnedContextDefaults.add(key)
+                log.warn("limit.context not configured and not found in models.dev", {
+                  providerID,
+                  modelID,
+                  defaulting_to: DEFAULT_CONTEXT_WINDOW,
+                  fix: `Set limit.context explicitly in mimocode.json under provider.${providerID}.models.${modelID}`,
+                })
+              }),
               headers: mergeDeep(existingModel?.headers ?? {}, model.headers ?? {}),
               family: model.family ?? existingModel?.family ?? "",
               release_date: model.release_date ?? existingModel?.release_date ?? "",

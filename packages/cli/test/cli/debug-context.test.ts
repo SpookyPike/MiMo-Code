@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test"
+import path from "node:path"
+import type { Config } from "../../src/config"
 import { contextUsage, formatContextUsage } from "../../src/cli/cmd/debug/context"
 import { ModelID, ProviderID } from "../../src/provider/schema"
+import { isOverflow } from "../../src/session/overflow"
+import { tmpdir } from "../fixture/fixture"
 
 const model = {
   providerID: ProviderID.make("test"),
@@ -20,13 +24,13 @@ test("reports the provider request and remaining room before compaction", () => 
     window: 1_000_000,
     effective: 1_000_000,
     trigger: 900_000,
-    last: { input: 41_203, cached: 38_912, output: 812, used: 42_015, remaining: 857_985 },
+    last: { input: 41_203, cached: 38_912, output: 812, used: 41_903, remaining: 858_097 },
   })
   expect(formatContextUsage(result, "unavailable")).toEqual([
     "window              1,000,000",
     "effective           1,000,000",
     "compaction trigger  900,000",
-    "last request        input 41,203 / cached 38,912 / output 812   (used 42,015 / remaining before compaction 857,985)",
+    "last request        input 41,203 / cached 38,912 / output 812   (used 41,903 / remaining before compaction 858,097)",
   ])
 })
 
@@ -57,3 +61,58 @@ test("preserves known limits and explains unknown limits when usage is absent", 
     "last request        unavailable (no session)",
   ])
 })
+
+test("matches overflow when reasoning is stored separately and total is absent", () => {
+  const smallModel = { ...model, limit: { context: 112, output: 32 } }
+  const cfg = { compaction: { max_context: 0 } }
+  const tokens = { input: 80, output: 0, reasoning: 20, cache: { read: 0, write: 0 } }
+  const result = contextUsage({ cfg, model: smallModel, usage: tokens })
+  expect(result.trigger).toBe(100)
+  expect(result.last).toMatchObject({ output: 20, used: 80, remaining: 20 })
+  expect(isOverflow({ cfg, model: smallModel, tokens })).toBe(false)
+})
+
+async function runContext(config: Config.Info, args: string[] = []) {
+  await using tmp = await tmpdir()
+  const child = Bun.spawn([process.execPath, "run", "--conditions=browser", "src/index.ts", ...args, "debug", "context"], {
+    cwd: path.resolve(import.meta.dir, "../.."),
+    env: {
+      PATH: process.env.PATH,
+      HOME: tmp.path,
+      USERPROFILE: tmp.path,
+      MIMOCODE_HOME: tmp.path,
+      MIMOCODE_DB: ":memory:",
+      MIMOCODE_CONFIG_CONTENT: JSON.stringify(config),
+      MIMOCODE_DISABLE_PROJECT_CONFIG: "1",
+      MIMOCODE_DISABLE_MODELS_FETCH: "1",
+      MIMOCODE_TEST_MANAGED_CONFIG_DIR: tmp.path,
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+    signal: AbortSignal.timeout(25_000),
+  })
+  const [code, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ])
+  expect(code, stderr).toBe(0)
+  return stdout
+}
+
+test("uses provider defaults for a configured model without a limit", async () => {
+  const stdout = await runContext({
+    model: "test/custom-model",
+    provider: { test: { models: { "custom-model": {} } } },
+  })
+  expect(stdout).toContain("window              1,000,000")
+  expect(stdout).toContain("compaction trigger  900,000")
+}, 30_000)
+
+test("applies --pure before the read-only command resolves config", async () => {
+  const stdout = await runContext({
+    model: "test/model-{env:MIMOCODE_PURE}",
+    provider: { test: { models: { "model-1": { limit: { context: 200_000, output: 32_000 } } } } },
+  }, ["--pure"])
+  expect(stdout).toContain("window              200,000")
+}, 30_000)

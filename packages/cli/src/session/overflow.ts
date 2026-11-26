@@ -97,15 +97,17 @@ export function contextWindow(input: WindowInput): Window {
   }
 }
 
-export function usable(input: { cfg: Config.Info; model: Provider.Model }) {
+export function usable(input: WindowInput) {
   return contextWindow(input).usable
 }
 
-export function isOverflow(input: { cfg: Config.Info; tokens: MessageV2.Assistant["tokens"]; model: Provider.Model }) {
+export function compactionTokenCount(tokens: MessageV2.Assistant["tokens"]) {
+  return tokens.total || tokens.input + tokens.output + tokens.cache.read + tokens.cache.write
+}
+
+export function isOverflow(input: WindowInput & { tokens: MessageV2.Assistant["tokens"] }) {
   if (input.cfg.compaction?.auto === false) return false
   if (input.model.limit.context === 0) return false
 
-  const count =
-    input.tokens.total || input.tokens.input + input.tokens.output + input.tokens.cache.read + input.tokens.cache.write
-  return count >= usable(input)
+  return compactionTokenCount(input.tokens) >= usable(input)
 }
