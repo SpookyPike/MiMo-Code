@@ -135,8 +135,10 @@ async function localModel(cfg: Config.Info, model?: z.infer<typeof ModelRef>): P
   if (!model) return
   const { providerID, modelID } = model
   const configured = cfg.provider?.[providerID]?.models?.[modelID]
-  const catalog = (await ModelsDev.get())[providerID]?.models[configured?.id ?? modelID]
-  const limit = configured ? Provider.configuredModelLimit(configured.limit, catalog?.limit) : catalog?.limit
+  const catalogProvider = (await ModelsDev.get())[providerID]
+  const catalogModels = catalogProvider ? Provider.fromModelsDevProvider(catalogProvider).models : undefined
+  const catalogLimit = catalogModels?.[configured?.id ?? modelID]?.limit
+  const limit = configured ? Provider.configuredModelLimit(configured.limit, catalogLimit) : catalogLimit
   if (!limit) return
   return { id: modelID, providerID, limit }
 }
