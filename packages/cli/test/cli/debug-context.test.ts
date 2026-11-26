@@ -1,11 +1,15 @@
 import { expect, test } from "bun:test"
 import { Database } from "bun:sqlite"
+import { existsSync } from "node:fs"
 import path from "node:path"
 import { Effect } from "effect"
 import { Config } from "../../src/config"
 import {
+  configPath,
+  configStaleness,
   contextUsage,
   formatContextUsage,
+  runningServerStartMs,
   formatRebuildLine,
   formatSessionLine,
   localModel,
@@ -42,7 +46,7 @@ test("reports the provider request and remaining room before compaction", () => 
     "window              1,000,000",
     "effective           1,000,000",
     "compaction trigger  900,000",
-    "last request        input 41,203 / cached 38,912 / output 812   (used 41,903 / remaining before compaction 858,097)",
+    "last request        input 41,203 / cached 38,912 / output 812   (used 41,903 = 4% of 1,000,000 = 5% of 900,000 / remaining before compaction 858,097)",
   ])
 })
 
@@ -95,7 +99,7 @@ test("labels disabled automatic compaction and omits remaining headroom", () => 
     "window              1,000,000",
     "effective           1,000,000",
     "compaction trigger  900,000 (automatic compaction disabled)",
-    "last request        input 41,203 / cached 38,912 / output 812   (used 950,000)",
+    "last request        input 41,203 / cached 38,912 / output 812   (used 950,000 = 95% of 1,000,000)",
   ])
 })
 
@@ -230,4 +234,30 @@ test("applies --pure before the read-only command resolves config", async () => 
       else process.env[key] = value
     }
   }
+})
+
+test("warns when the config on disk is newer than the running server", () => {
+  const hour = 3_600_000
+  const started = 1_000 * hour
+  // newer by 8.5h — the case measured on this machine: a budget added after startup
+  expect(configStaleness({ configMtimeMs: started + 8.5 * hour, serverStartedAtMs: started })).toBe(
+    "config              changed 8.5h after the running server started — these figures are the file's, " +
+      "not the server's; restart to apply it",
+  )
+  // older, equal, or unknown: nothing to say
+  expect(configStaleness({ configMtimeMs: started - hour, serverStartedAtMs: started })).toBeUndefined()
+  expect(configStaleness({ configMtimeMs: started, serverStartedAtMs: started })).toBeUndefined()
+  expect(configStaleness({ configMtimeMs: undefined, serverStartedAtMs: started })).toBeUndefined()
+  expect(configStaleness({ configMtimeMs: started + hour, serverStartedAtMs: undefined })).toBeUndefined()
+  // sub-hour gaps read in minutes rather than "0.0h"
+  expect(configStaleness({ configMtimeMs: started + 90_000, serverStartedAtMs: started })).toContain("changed 2m after")
+})
+
+test("cannot report a running server when the process table is unreadable", () => {
+  expect(runningServerStartMs("/nonexistent-proc")).toBeUndefined()
+})
+
+test("a config path resolves to a file that exists", () => {
+  const file = configPath()
+  if (file !== undefined) expect(existsSync(file)).toBe(true)
 })

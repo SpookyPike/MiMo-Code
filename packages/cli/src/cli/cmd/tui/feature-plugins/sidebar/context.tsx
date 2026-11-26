@@ -93,7 +93,7 @@ export function ContextSidebar(props: { api: TuiPluginApi; session_id: string })
         <b>Context</b>
       </text>
       <text fg={theme().textMuted}>{state().tokens.toLocaleString()} tokens</text>
-      <text fg={theme().textMuted}>{state().percent ?? 0}% used</text>
+      <text fg={theme().textMuted}>{state().percent ?? 0}% of the working window</text>
       <Show when={state().limit}>
         {(win) => (
           <text fg={theme().textMuted}>
