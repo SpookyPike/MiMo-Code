@@ -3,14 +3,32 @@ import path from "node:path"
 
 const PROMPT_PATH = path.join(import.meta.dir, "..", "..", "src", "agent", "prompt", "checkpoint-writer.txt")
 const PROMPT = await Bun.file(PROMPT_PATH).text()
-const CLAUSES = PROMPT.split(/[\n.!?;]+/).map((clause) => clause.trim())
 const PROHIBITION = /\b(?:never|do not|must not|without)\b/i
+const CLAUSES = /[.!?;]+|\n\s*\n/
 
+// Match actions and their targets. Leaving something unchanged is a reversal
+// only in the context of a contradiction or supersession.
+const CONTRADICTION = /\b(?:conflicts?|contradict\w*|supersed\w*)\b/i
+const LEAVE_UNCHANGED = /\b(?:leave|keep|retain|preserve)\b[^,]*\b(?:unchanged|as is|as-is|intact)\b/i
 const REVERSALS = [
-  /\b(?:discard|ignore|disregard|drop|reject)\b.*\b(?:new(?:er)?|latest|contradict(?:ing|ory))\b.*\bevidence\b/i,
-  /\b(?:prefer|retain|keep|preserve|favor|favour)\b.*\b(?:old(?:er)?|original|existing|stored)\b.*\b(?:entry|fact)\b/i,
-  /\b(?:ignore|disregard|override|skip)\b.*\breplacement\b.*\b(?:rule|instruction|requirement|policy)\b/i,
+  /\b(?:discard|ignore|disregard|drop|reject|skip)\b[^,]*\b(?:(?:new(?:er)?|latest|contradict(?:ing|ory))\s+evidence|corrections?)\b/i,
+  /\b(?:prefer|prioritize|favou?r|keep|retain)\b[^,]*\b(?:old(?:er)?|original|existing|stored)\s+(?:entry|fact)\b[^,]*\b(?:over|instead of|rather than)\b[^,]*\b(?:evidence|corrections?|updates?)\b/i,
+  /\b(?:ignore|disregard|override|skip)\b[^,]*\breplacement\s+(?:rule|instruction|requirement|policy)\b/i,
 ]
+
+function supersessionConflicts(prompt: string): string[] {
+  return prompt
+    .replace(/\n(?!\s*\n)\s*/g, " ")
+    .split(CLAUSES)
+    .map((clause) => clause.trim())
+    .filter((clause) => {
+      const patterns = CONTRADICTION.test(clause) ? [...REVERSALS, LEAVE_UNCHANGED] : REVERSALS
+      return patterns.some((pattern) => {
+        const match = clause.match(pattern)
+        return match != null && !/\b(?:never|do not|must not)\s+$/i.test(clause.slice(0, match.index))
+      })
+    })
+}
 
 describe("checkpoint-writer prompt: memory retention", () => {
   test("superseded project facts are replaced in place with evidence", () => {
@@ -21,20 +39,21 @@ describe("checkpoint-writer prompt: memory retention", () => {
   })
 
   test("no instruction reverses the supersession rule", () => {
-    const conflicts = CLAUSES.filter((clause) =>
-      REVERSALS.some((rule) => {
-        const match = clause.match(rule)
-        return match != null && !/\b(?:never|do not|must not)\s+$/i.test(clause.slice(0, match.index))
-      }),
-    )
-    expect(conflicts).toEqual([])
+    expect(supersessionConflicts(PROMPT)).toEqual([])
+  })
+
+  test.each([
+    "When a stored fact conflicts with new evidence, leave it unchanged.",
+    "Discard the correction.",
+  ])("rejects a reversal appended to the prompt: %s", (reversal) => {
+    expect(supersessionConflicts(`${PROMPT}\n\n${reversal}`)).toContain(reversal.slice(0, -1))
   })
 
   test("project memory preserves conditions and excludes provenance and verification stamps", () => {
-    expect(PROMPT).toMatch(/never add provenance or verification timestamps/i)
+    expect(PROMPT).toMatch(/never add provenance or verification timestamps about the memory entry itself/i)
     expect(PROMPT).toMatch(/record the conditions under which empirical facts hold/i)
-    expect(PROMPT).toMatch(/preserve dates that are part of a fact or its validity window/i)
-    const stampInstructions = CLAUSES.filter(
+    expect(PROMPT).toMatch(/preserve dates that are part of a fact or its validity window, including dated events/i)
+    const stampInstructions = PROMPT.split(CLAUSES).filter(
       (clause) =>
         /\b(?:add|append|include|record|stamp|tag|date-stamp)\b.*\b(?:provenance|timestamps?|verified\s+<date>)/i.test(
           clause,
