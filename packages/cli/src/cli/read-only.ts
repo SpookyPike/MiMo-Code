@@ -4,3 +4,8 @@ const positionals = process.argv.slice(2).flatMap((arg, index, args) =>
 )
 
 export const readOnlyContext = positionals[0] === "debug" && positionals[1] === "context"
+
+export function prepareCliStartup(opts: { pure?: boolean }, readOnly: boolean) {
+  if (opts.pure) process.env.MIMOCODE_PURE = "1"
+  return !readOnly
+}

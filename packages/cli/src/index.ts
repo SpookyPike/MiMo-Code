@@ -46,7 +46,7 @@ import { drizzle } from "drizzle-orm/bun-sqlite"
 import { ensureProcessMetadata } from "./util/mimo-process"
 
 import { ModelsDev } from "./provider/models"
-import { readOnlyContext } from "./cli/read-only"
+import { prepareCliStartup, readOnlyContext } from "./cli/read-only"
 
 const processMetadata = ensureProcessMetadata("main")
 if (!readOnlyContext) ModelsDev.startRefresh()
@@ -98,10 +98,7 @@ const cli = yargs(args)
     type: "boolean",
   })
   .middleware(async (opts) => {
-    if (opts.pure) {
-      process.env.MIMOCODE_PURE = "1"
-    }
-    if (readOnlyContext) return
+    if (!prepareCliStartup(opts, readOnlyContext)) return
 
     await Log.init({
       print: process.argv.includes("--print-logs"),

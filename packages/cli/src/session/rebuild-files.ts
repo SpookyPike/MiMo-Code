@@ -4,18 +4,22 @@ import { readBudgeted, readBudgetedSectionAware } from "./budgeted-read"
 import { checkpointPath, globalMemoryPath, memoryPath, notesPath } from "./checkpoint-paths"
 import type { SessionID } from "./schema"
 
-export async function readRebuildFiles(
-  cfg: Config.Info,
-  sessionID: SessionID,
-  projectID: ProjectID,
-  projectFile = memoryPath(projectID),
-) {
+export function rebuildFilePaths(sessionID: SessionID, projectID: ProjectID) {
+  return {
+    checkpoint: checkpointPath(sessionID),
+    global: globalMemoryPath(),
+    project: memoryPath(projectID),
+    notes: notesPath(sessionID),
+  }
+}
+
+export async function readRebuildFiles(cfg: Config.Info, files: ReturnType<typeof rebuildFilePaths>) {
   const caps = cfg.checkpoint?.push_caps
   const [checkpoint, global, project, notes] = await Promise.all([
-    readBudgetedSectionAware(checkpointPath(sessionID), caps?.checkpoint ?? 11_000),
-    readBudgetedSectionAware(globalMemoryPath(), caps?.global ?? 6000),
-    readBudgetedSectionAware(projectFile, caps?.memory ?? 10_000),
-    readBudgeted(notesPath(sessionID), caps?.notes ?? 6000),
+    readBudgetedSectionAware(files.checkpoint, caps?.checkpoint ?? 11_000),
+    readBudgetedSectionAware(files.global, caps?.global ?? 6000),
+    readBudgetedSectionAware(files.project, caps?.memory ?? 10_000),
+    readBudgeted(files.notes, caps?.notes ?? 6000),
   ])
   return { checkpoint, global, project, notes }
 }

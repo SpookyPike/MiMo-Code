@@ -37,7 +37,7 @@ import {
   globalMemoryPath,
   migrateProjectMemory,
 } from "./checkpoint-paths"
-import { readRebuildFiles } from "./rebuild-files"
+import { readRebuildFiles, rebuildFilePaths } from "./rebuild-files"
 import { computeLastMessageInfo, type LastMessageInfo } from "./last-message-info"
 import { CHECKPOINT_TEMPLATE, MEMORY_TEMPLATE, NOTES_TEMPLATE, CHECKPOINT_SECTION_BUDGETS } from "./checkpoint-templates"
 import { adjustBoundaryForApiInvariants } from "./boundary"
@@ -1442,7 +1442,7 @@ export const layer: Layer.Layer<
       const tasks = yield* taskRegistry.list({ session_id: sessionID, include_terminal: true })
 
       yield* Effect.promise(() => migrateProjectMemory(projectID))
-      const files = yield* Effect.promise(() => readRebuildFiles(cfg, sessionID, projectID))
+      const files = yield* Effect.promise(() => readRebuildFiles(cfg, rebuildFilePaths(sessionID, projectID)))
       const checkpointText = files.checkpoint?.text ?? ""
       const memoryText = files.project?.text ?? ""
       const notesText = files.notes?.text ?? ""
