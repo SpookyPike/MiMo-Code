@@ -6,12 +6,13 @@ import { AppFileSystem } from "@mimo-ai/shared/filesystem"
 import z from "zod"
 import { Config } from "@/config"
 import { Flag } from "@/flag/flag"
+import { Provider } from "@/provider"
 import { ModelsDev } from "@/provider/models"
 import { ModelID, ProviderID } from "@/provider/schema"
 import { memoryPath } from "@/session/checkpoint-paths"
 import { Instruction } from "@/session/instruction"
 import { MessageV2 } from "@/session/message-v2"
-import { contextWindow } from "@/session/overflow"
+import { compactionTokenCount, contextWindow } from "@/session/overflow"
 import { readRebuildFiles } from "@/session/rebuild-files"
 import { ProjectID } from "@/project/schema"
 import { SessionID } from "@/session/schema"
@@ -33,7 +34,7 @@ export function contextUsage(input: { cfg: Config.Info; model?: WindowInput["mod
   // Persisted usage splits cache and reasoning out of the provider's input and output totals.
   const tokensIn = usage.input + usage.cache.read + usage.cache.write
   const tokensOut = usage.output + usage.reasoning
-  const used = usage.total || tokensIn + tokensOut
+  const used = compactionTokenCount(usage)
   return {
     window,
     effective,
@@ -135,11 +136,8 @@ async function localModel(cfg: Config.Info, model?: z.infer<typeof ModelRef>): P
   const { providerID, modelID } = model
   const configured = cfg.provider?.[providerID]?.models?.[modelID]
   const catalog = (await ModelsDev.get())[providerID]?.models[configured?.id ?? modelID]
-  const limit = {
-    context: configured?.limit?.context ?? catalog?.limit.context ?? 0,
-    input: configured?.limit?.input ?? catalog?.limit.input,
-    output: configured?.limit?.output ?? catalog?.limit.output ?? 0,
-  }
+  const limit = configured ? Provider.configuredModelLimit(configured.limit, catalog?.limit) : catalog?.limit
+  if (!limit) return
   return { id: modelID, providerID, limit }
 }
 

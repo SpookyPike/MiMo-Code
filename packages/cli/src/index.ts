@@ -98,10 +98,10 @@ const cli = yargs(args)
     type: "boolean",
   })
   .middleware(async (opts) => {
-    if (readOnlyContext) return
     if (opts.pure) {
       process.env.MIMOCODE_PURE = "1"
     }
+    if (readOnlyContext) return
 
     await Log.init({
       print: process.argv.includes("--print-logs"),
