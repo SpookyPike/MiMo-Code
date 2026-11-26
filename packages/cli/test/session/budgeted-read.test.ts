@@ -5,6 +5,31 @@ import * as fs from "fs/promises"
 import * as path from "path"
 import * as os from "os"
 
+test.skipIf(!Bun.which("sh") || !Bun.which("tail")).each([
+  { name: "plain", read: readBudgeted },
+  { name: "section-aware without headings", read: readBudgetedSectionAware },
+])("$name reader can recover the exact omitted bytes of a long line", async ({ read }) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "budgeted-example-"))
+  try {
+    const file = path.join(dir, "example's long line.md")
+    const content = "я".repeat(10_000)
+    await fs.writeFile(file, "\uFEFF" + content)
+    const result = await read(file, 3000)
+    expect(result?.truncated).toBe(true)
+    const [prefix] = result!.text.split("\n\n")
+    expect(prefix.length).toBeGreaterThan(2000)
+    expect(prefix.length).toBeLessThan(content.length)
+    const command = result!.text.match(/`(tail -c \+\d+ < [^`]+)`/)?.[1]
+    expect(command).toBeDefined()
+    const recovery = Bun.spawnSync(["sh", "-c", command!])
+    expect(recovery.exitCode).toBe(0)
+    expect(prefix + recovery.stdout.toString("utf8")).toBe(content)
+    expect(Token.estimate(result!.text)).toBeLessThanOrEqual(3000)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
 test.each([
   { name: "plain", read: readBudgeted, header: "" },
   { name: "section-aware", read: readBudgetedSectionAware, header: "## Dense section\n" },
@@ -17,7 +42,7 @@ test.each([
     expect(result?.truncated).toBe(true)
     expect(result?.text).toContain("Truncated at ~2000 tokens")
     expect(result?.text).toContain(" x".repeat(1000))
-    if (!header) expect(result?.text).toContain("offset=1)")
+    if (!header) expect(result?.text).toContain("tail -c +")
     expect(Token.estimate(result!.text)).toBeLessThanOrEqual(2000)
   } finally {
     await fs.rm(dir, { recursive: true, force: true })
@@ -35,14 +60,13 @@ describe("readBudgeted", () => {
     expect(result?.text).toBe("short content")
   })
 
-  test("truncates with Read hint when over budget", async () => {
+  test("truncates with a byte-range hint when over budget", async () => {
     const file = path.join(tmpDir, "budgeted-test-large.md")
     await fs.writeFile(file, "word ".repeat(5000)) // ~5000 tokens
     const result = await readBudgeted(file, 100)
     expect(result?.truncated).toBe(true)
     expect(result?.text).toContain("Truncated at ~100 tokens")
-    expect(result?.text).toContain("read(")
-    expect(result?.text).toContain("offset=")
+    expect(result?.text).toContain("tail -c +")
   })
 
   test("returns undefined for missing file", async () => {
