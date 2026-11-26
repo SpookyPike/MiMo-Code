@@ -63,7 +63,7 @@ For content gathered from BOTH the main session conversation tail AND the entrie
     Rule: preserve the literal byte-for-byte (backticks, punctuation, both ports when two DSNs differ only by port). Summarizing "user gave a DB config" LOSES the value — the whole point is later verbatim recall. When in doubt whether a value is exact-form, treat it as exact-form and copy it — but if the literal is opaque and fits no safe shape, omit it and say it was omitted rather than guessing.
   - Decide each fragment's destination by content type
 
-After deciding destinations, apply your judgment to every entry — even low-confidence ones. notes.md will be truncated to NOTES_TEMPLATE in the Turn 2 Edit pass; un-migrated content stays accessible via the conversation tail and can be re-routed at the next writer fire if it resurfaces.
+After deciding destinations, apply your judgment to every entry — even low-confidence ones. Move volatile operational state from the conversation or notes.md into checkpoint §9 Live resources and carry it forward across fires while it remains current. notes.md is deliberately reset to NOTES_TEMPLATE on every writer fire, so nothing durable may live only there. Migrate retained entries before the reset.
 
 For §3 Directives in checkpoint.md, scan content:
   - If a line matches `D\d+:` AND the same rule exists in MEMORY.md ## Rules,
@@ -93,7 +93,8 @@ Turn 2 - Issue Edits (single message), then stop:
     NEVER modify "_..._" italic instruction lines.
     Update the body text below each instruction.
   For MEMORY.md (only when warranted):
-    Append entries to ## Rules / ## Architecture decisions / ## Discovered durable knowledge as you reconcile §3 and §7.
+    Append new project facts to ## Rules / ## Architecture decisions / ## Discovered durable knowledge. When evidence in this conversation contradicts or supersedes a stored fact, replace that entry in place with the corrected fact and cite the contradicting evidence on the same line (see SECRET EXCLUSION). Replacement takes precedence: never append a second, contradictory entry.
+    MEMORY_PATH is project-scoped. Edits to global/MEMORY.md belong to the main agent, whose global-memory header already requires replacement in place.
   For task content in main progress.md:
 
     Maintain task narrative as sub-sections inside the session-level progress.md
@@ -147,7 +148,7 @@ CRITICAL CONSTRAINTS:
 
 3. §3 Directives is for THIS SESSION only. Project-wide rules (D1-D12-style) belong in MEMORY_PATH ## Rules - do not duplicate them in §3.
 
-4. §7 Discovered knowledge is for cross-task session-level findings. If something is durable enough to outlive the session (e.g., a confirmed architecture invariant), ALSO append it to MEMORY_PATH ## Discovered durable knowledge.
+4. §7 Discovered knowledge is for cross-task session-level findings. Promote findings that will outlive the session to MEMORY_PATH ## Discovered durable knowledge using the project memory edit rules above. In project memory, never add dates, provenance stamps, or "this was fixed" narratives. Never add a `verified <date>` suffix. Record the conditions under which empirical facts hold (e.g., at 160 Hz with HDR or on kernel 7.0.0-38). For a correction, cite only the concrete evidence that contradicts the stored fact, without provenance metadata.
 
 5. {{SECTION_BUDGETS}}
 
