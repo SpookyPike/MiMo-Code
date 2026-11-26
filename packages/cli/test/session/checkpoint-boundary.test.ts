@@ -40,17 +40,13 @@ function asstMsg(id: string, time: number, finish?: string, parts?: Array<{ type
   } as unknown as MessageV2.WithParts
 }
 
-// Helper: build a chunk of text parts whose stringified size sums to ~target tokens.
-// Token.estimate is roughly chars/4. Multiply by 4 to size the text payload.
+// Each space-prefixed word contributes one token, plus the JSON wrapper.
 function textParts(targetTokens: number): Array<{ type: string; text: string }> {
-  const charCount = Math.max(100, targetTokens * 4)
-  return [{ type: "text", text: "x".repeat(charCount) }]
+  return [{ type: "text", text: " x".repeat(targetTokens) }]
 }
 
-// Helper: build a chunk of "tool" parts whose stringified size sums to ~target tokens.
 function toolParts(targetTokens: number): Array<{ type: string; tool: string; payload: string }> {
-  const charCount = Math.max(100, targetTokens * 4)
-  return [{ type: "tool", tool: "read", payload: "x".repeat(charCount) }]
+  return [{ type: "tool", tool: "read", payload: " x".repeat(targetTokens) }]
 }
 
 describe("computeBoundary", () => {
