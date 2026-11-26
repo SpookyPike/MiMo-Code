@@ -1493,7 +1493,12 @@ export const layer: Layer.Layer<
             entry = `[User input omitted. Use history around message_id=${messageID}, then get(part_id).]`
             cost = Token.estimate(entry)
           }
-          if (remaining - cost < 0) break
+          if (cost > remaining) {
+            // Reserve one recovery pointer outside the section budget when
+            // even the newest request's pointer cannot fit.
+            if (recentUserEntries.length === 0) recentUserEntries.push(entry)
+            break
+          }
           recentUserEntries.unshift(entry)
           remaining -= cost
         }
