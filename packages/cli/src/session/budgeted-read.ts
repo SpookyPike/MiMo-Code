@@ -4,6 +4,7 @@ export interface BudgetedReadResult {
   text: string
   truncated: boolean
   totalTokens: number
+  budgetTokens: number
 }
 
 function fitPrefix(text: string, fits: (prefix: string) => boolean) {
@@ -70,8 +71,9 @@ export async function readBudgeted(
   if (!input) return undefined
   const { fullText } = input
   const totalTokens = Token.estimate(fullText)
-  if (totalTokens <= budgetTokens) return { text: fullText, truncated: false, totalTokens }
-  return { text: truncatePlain(input, filePath, budgetTokens, totalTokens), truncated: true, totalTokens }
+  const budget = { totalTokens, budgetTokens }
+  if (totalTokens <= budgetTokens) return { ...budget, text: fullText, truncated: false }
+  return { ...budget, text: truncatePlain(input, filePath, budgetTokens, totalTokens), truncated: true }
 }
 
 type Section = {
@@ -118,11 +120,12 @@ export async function readBudgetedSectionAware(
   if (!input) return undefined
   const { fullText } = input
   const totalTokens = Token.estimate(fullText)
-  if (totalTokens <= budgetTokens) return { text: fullText, truncated: false, totalTokens }
+  const budget = { totalTokens, budgetTokens }
+  if (totalTokens <= budgetTokens) return { ...budget, text: fullText, truncated: false }
 
   const { preamble, sections } = parseSections(fullText)
   if (!sections.length) {
-    return { text: truncatePlain(input, filePath, budgetTokens, totalTokens), truncated: true, totalTokens }
+    return { ...budget, text: truncatePlain(input, filePath, budgetTokens, totalTokens), truncated: true }
   }
 
   const readHint = `Run \`cat < ${shellPath(filePath)}\` for full content.`
@@ -135,7 +138,7 @@ export async function readBudgetedSectionAware(
     const structureHint = `\n\n⚠️ Only structure shown. ${readHint}`
     const fits = (prefix: string) => Token.estimate(prefix + structureHint) <= budgetTokens
     const text = fits("") ? fitPrefix(skeleton, fits) + structureHint : shortWarning(budgetTokens)
-    return { text, truncated: true, totalTokens }
+    return { ...budget, text, truncated: true }
   }
 
   // Reserve all headings and the warning before adding body text.
@@ -148,5 +151,5 @@ export async function readBudgetedSectionAware(
     }
     if (!fits(body)) bodies[i] = fitPrefix(body, fits)
   }
-  return { text: render() + hint, truncated: true, totalTokens }
+  return { ...budget, text: render() + hint, truncated: true }
 }

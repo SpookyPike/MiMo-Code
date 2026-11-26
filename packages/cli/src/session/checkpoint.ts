@@ -1416,9 +1416,11 @@ export const layer: Layer.Layer<
       const tasks = yield* taskRegistry.list({ session_id: sessionID, include_terminal: true })
 
       yield* Effect.promise(() => migrateProjectMemory(projectID))
-      const { checkpoint: checkpointText, project: memoryText, notes: notesText, global: globalText } = yield* Effect.promise(
-        () => readRebuildFiles(cfg, sessionID, projectID),
-      )
+      const files = yield* Effect.promise(() => readRebuildFiles(cfg, sessionID, projectID))
+      const checkpointText = files.checkpoint?.text ?? ""
+      const memoryText = files.project?.text ?? ""
+      const notesText = files.notes?.text ?? ""
+      const globalText = files.global?.text ?? ""
 
       const actors = yield* actorRegistry.listActive()
 
