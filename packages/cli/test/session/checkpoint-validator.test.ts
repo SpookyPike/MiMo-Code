@@ -163,7 +163,7 @@ describe("validateBudget", () => {
   })
 
   test("emits extract-required when over budget", () => {
-    const longContent = "x ".repeat(5000) // ~2500 tokens at 4 chars per token
+    const longContent = " x".repeat(5000)
     const violations = validateBudget(longContent, 2000, "snapshot.md")
     expect(violations).toHaveLength(1)
     expect(violations[0].severity).toBe("extract-required")
@@ -172,8 +172,7 @@ describe("validateBudget", () => {
   })
 
   test("exact budget boundary passes", () => {
-    // 8000 chars / 4 = 2000 tokens exactly
-    const content = "a".repeat(8000)
+    const content = " a".repeat(2000)
     const violations = validateBudget(content, 2000, "snapshot.md")
     expect(violations).toEqual([])
   })

@@ -129,7 +129,7 @@ describe("compaction projection", () => {
 
   test("large tool results become metadata-rich placeholders", () => {
     const message = assistant("msg_tool", "msg_parent", [
-      tool("msg_tool", "read", { file_path: "/repo/large.log" }, "x".repeat(40_000)),
+      tool("msg_tool", "read", { file_path: "/tmp/example/large.log" }, " x".repeat(10_000)),
     ])
     const shrunk = shrinkLargeToolResults([message])[0].parts[0]
     expect(shrunk.type).toBe("tool")

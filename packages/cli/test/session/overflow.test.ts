@@ -139,14 +139,47 @@ describe("isOverflow", () => {
 })
 
 describe("util.token.estimate", () => {
-  test("estimates tokens from text (4 chars per token)", () => {
-    const text = "x".repeat(4000)
-    expect(Token.estimate(text)).toBe(1000)
-  })
-
-  test("estimates tokens from larger text", () => {
-    const text = "y".repeat(20_000)
-    expect(Token.estimate(text)).toBe(5000)
+  // Reference counts are from cl100k_base. Tolerances are absolute token errors.
+  test.each([
+    {
+      name: "ASCII prose",
+      input: "The default Mac terminal has rendering limitations. Please use iTerm2 or the VS Code terminal",
+      reference: 18,
+      tolerance: 2,
+    },
+    {
+      name: "Cyrillic prose",
+      input: "Стандартный терминал Mac имеет ограничения рендеринга. Используйте iTerm2 или терминал VS Code",
+      reference: 43,
+      tolerance: 5,
+      oldError: 19,
+    },
+    {
+      name: "TypeScript source",
+      input: [
+        'const match = trimmed.match(/^(\\d+(?:\\.\\d+)?)([KkMm]?)$/)',
+        "if (!match) return undefined",
+        'const scale = match[2] === "" ? 1 : match[2].toLowerCase() === "k" ? 1_000 : 1_000_000',
+      ].join("\n"),
+      reference: 67,
+      tolerance: 7,
+      oldError: 24,
+    },
+    {
+      name: "JSON",
+      input: '{"sent":false,"reason":"composer rejected the request"}',
+      reference: 12,
+      tolerance: 2,
+    },
+    { name: "emoji", input: "😀🚀", reference: 5, tolerance: 1 },
+  ])("estimates $name within $tolerance tokens of the reference", ({ input, reference, tolerance, oldError }) => {
+    const error = Math.abs(Token.estimate(input) - reference)
+    expect(error).toBeLessThanOrEqual(tolerance)
+    if (oldError != null) {
+      const previousError = Math.abs(Math.round(input.length / 4) - reference)
+      expect(previousError).toBe(oldError)
+      expect(error).toBeLessThan(previousError)
+    }
   })
 
   test("returns 0 for empty string", () => {
