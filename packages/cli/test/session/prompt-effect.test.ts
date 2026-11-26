@@ -2482,7 +2482,7 @@ it.live("persists the process-time compaction projection from the real snapshot 
         state: {
           status: "completed",
           input: { file_path: path.join(dir, "large.log") },
-          output: "x".repeat(40_000),
+          output: "x".repeat(60_000),
           title: "read",
           metadata: {},
           time: { start: Date.now(), end: Date.now() },
