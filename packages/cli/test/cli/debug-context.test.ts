@@ -1,8 +1,18 @@
 import { expect, test } from "bun:test"
 import { Database } from "bun:sqlite"
 import path from "node:path"
-import type { Config } from "../../src/config"
-import { contextUsage, formatContextUsage } from "../../src/cli/cmd/debug/context"
+import { Effect } from "effect"
+import { Config } from "../../src/config"
+import {
+  contextUsage,
+  formatContextUsage,
+  formatRebuildLine,
+  formatSessionLine,
+  localModel,
+  readSession,
+} from "../../src/cli/cmd/debug/context"
+import { prepareCliStartup } from "../../src/cli/read-only"
+import { validateCatalog } from "../../src/provider/models-schema"
 import { ModelID, ProviderID } from "../../src/provider/schema"
 import { isOverflow } from "../../src/session/overflow"
 import { tmpdir } from "../fixture/fixture"
@@ -89,56 +99,8 @@ test("labels disabled automatic compaction and omits remaining headroom", () => 
   ])
 })
 
-async function runContext(
-  config: Config.Info,
-  {
-    args = [],
-    catalog,
-    sessionID,
-    fixture,
-  }: {
-    args?: string[]
-    catalog?: Record<string, unknown>
-    sessionID?: string
-    fixture?: (home: string) => Promise<void> | void
-  } = {},
-) {
-  await using tmp = await tmpdir()
-  await fixture?.(tmp.path)
-  const catalogPath = catalog ? path.join(tmp.path, "models.json") : undefined
-  if (catalogPath) await Bun.write(catalogPath, JSON.stringify(catalog))
-  const entry = path.resolve(import.meta.dir, "../../src/index.ts")
-  const command = [process.execPath, "run", "--conditions=browser", entry, ...args, "debug", "context"]
-  if (sessionID) command.push(sessionID)
-  const child = Bun.spawn(command, {
-    cwd: tmp.path,
-    env: {
-      PATH: process.env.PATH,
-      HOME: tmp.path,
-      USERPROFILE: tmp.path,
-      MIMOCODE_HOME: tmp.path,
-      MIMOCODE_DB: fixture ? path.join(tmp.path, "mimocode.db") : ":memory:",
-      MIMOCODE_CONFIG_CONTENT: JSON.stringify(config),
-      MIMOCODE_DISABLE_PROJECT_CONFIG: "1",
-      MIMOCODE_DISABLE_MODELS_FETCH: "1",
-      MIMOCODE_MODELS_PATH: catalogPath,
-      MIMOCODE_TEST_MANAGED_CONFIG_DIR: tmp.path,
-    },
-    stdout: "pipe",
-    stderr: "pipe",
-    signal: AbortSignal.timeout(25_000),
-  })
-  const [code, stdout, stderr] = await Promise.all([
-    child.exited,
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-  ])
-  expect(code, stderr).toBe(0)
-  return stdout
-}
-
-function seedSessions(home: string, sessions: { id: string; input: number; archived?: boolean }[]) {
-  const db = new Database(path.join(home, "mimocode.db"))
+function seedSessions(databasePath: string, directory: string, sessions: { id: string; input: number; archived?: boolean }[]) {
+  const db = new Database(databasePath)
   try {
     db.run(
       "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, parent_id TEXT, time_archived INTEGER, time_updated INTEGER)",
@@ -147,7 +109,7 @@ function seedSessions(home: string, sessions: { id: string; input: number; archi
     const insertSession = db.prepare("INSERT INTO session VALUES (?, ?, ?, NULL, ?, ?)")
     const insertMessage = db.prepare("INSERT INTO message VALUES (?, ?, 'main', ?, ?)")
     for (const [index, session] of sessions.entries()) {
-      insertSession.run(session.id, "test-project", home, session.archived ? index + 1 : null, index + 1)
+      insertSession.run(session.id, "test-project", directory, session.archived ? index + 1 : null, index + 1)
       insertMessage.run(
         `msg_${index}`,
         session.id,
@@ -167,93 +129,105 @@ function seedSessions(home: string, sessions: { id: string; input: number; archi
 }
 
 test("identifies the automatic selection and allows an explicit archived session", async () => {
-  let automaticDirectory = ""
-  let explicitDirectory = ""
-  const sessions = [
+  await using tmp = await tmpdir()
+  const databasePath = path.join(tmp.path, "mimocode.db")
+  seedSessions(databasePath, tmp.path, [
     { id: "ses_older", input: 100 },
     { id: "ses_recent", input: 200 },
     { id: "ses_archived", input: 300, archived: true },
-  ]
-  const [automatic, explicit] = await Promise.all([
-    runContext({}, {
-      fixture(home) {
-        automaticDirectory = home
-        seedSessions(home, sessions)
-      },
-    }),
-    runContext({}, {
-      sessionID: "ses_archived",
-      fixture(home) {
-        explicitDirectory = home
-        seedSessions(home, sessions)
-      },
-    }),
   ])
-  expect(automatic).toContain(`session             ses_recent (automatic) in ${automaticDirectory}`)
-  expect(automatic).toContain("last request        input 200 /")
-  expect(explicit).toContain(`session             ses_archived (explicit, archived) in ${explicitDirectory}`)
-  expect(explicit).toContain("last request        input 300 /")
-}, 30_000)
+  const automatic = readSession(databasePath, tmp.path, tmp.path)
+  const sessionID = "ses_archived"
+  const explicit = readSession(databasePath, tmp.path, tmp.path, sessionID)
+  if (!automatic || automatic === "unavailable" || !explicit || explicit === "unavailable") {
+    throw new Error("Expected both fixture sessions to be readable")
+  }
+  expect(formatSessionLine(automatic, undefined, "unavailable")).toBe(
+    `session             ses_recent (automatic) in ${tmp.path}`,
+  )
+  expect(formatContextUsage(contextUsage({ cfg: {}, usage: automatic.usage }), "unavailable")[3]).toContain(
+    "last request        input 200 /",
+  )
+  expect(formatSessionLine(explicit, sessionID, "unavailable")).toBe(
+    `session             ses_archived (explicit, archived) in ${tmp.path}`,
+  )
+  expect(formatContextUsage(contextUsage({ cfg: {}, usage: explicit.usage }), "unavailable")[3]).toContain(
+    "last request        input 300 /",
+  )
+})
 
 test("marks rebuild files at their cap and reports when the reader truncates them", async () => {
-  const stdout = await runContext(
-    { checkpoint: { push_caps: { memory: 9_000, global: 10_000 } } },
-    {
-      async fixture(home) {
-        seedSessions(home, [{ id: "ses_example", input: 100 }])
-        const memory = path.join(home, "data", "memory")
-        const text = "漢字".repeat(5_000)
-        await Promise.all([
-          Bun.write(path.join(memory, "projects", "test-project", "MEMORY.md"), text),
-          Bun.write(path.join(memory, "global", "MEMORY.md"), text),
-        ])
-      },
-    },
-  )
-  expect(stdout).toMatch(/^rebuild dump .*10,000 \(global, at cap 10,000\).*\(project, truncated from 10,000, cap 9,000\)/m)
-}, 30_000)
+  await using tmp = await tmpdir()
+  const files = {
+    checkpoint: path.join(tmp.path, "checkpoint.md"),
+    global: path.join(tmp.path, "global.md"),
+    project: path.join(tmp.path, "MEMORY.md"),
+    notes: path.join(tmp.path, "notes.md"),
+  }
+  const text = "漢字".repeat(5_000)
+  await Promise.all([Bun.write(files.project, text), Bun.write(files.global, text)])
+  const line = await formatRebuildLine({ checkpoint: { push_caps: { memory: 9_000, global: 10_000 } } }, files)
+  expect(line).toMatch(/^rebuild dump .*10,000 \(global, at cap 10,000\).*\(project, truncated from 10,000, cap 9,000\)/)
+})
 
 test("uses provider defaults for a configured model without a limit", async () => {
-  const stdout = await runContext({
+  const cfg = {
     model: "test/custom-model",
     provider: { test: { models: { "custom-model": {} } } },
-  })
-  expect(stdout).toContain("window              1,000,000")
-  expect(stdout).toContain("compaction trigger  900,000")
-}, 30_000)
+  }
+  const resolved = await localModel(cfg, undefined, async () => ({}))
+  const lines = formatContextUsage(contextUsage({ cfg, model: resolved }), "unavailable")
+  expect(lines).toContain("window              1,000,000")
+  expect(lines).toContain("compaction trigger  900,000")
+})
 
 test("reports the base model limit for a generated catalog mode", async () => {
-  const stdout = await runContext(
-    { model: "test/catalog-model-fast" },
-    {
-      catalog: {
-        test: {
-          id: "test",
-          name: "Test",
-          env: [],
-          models: {
-            "catalog-model": {
-              id: "catalog-model",
-              name: "Catalog Model",
-              limit: { context: 320_000, output: 32_000 },
-              experimental: { modes: { fast: {} } },
-            },
-          },
+  const cfg = { model: "test/catalog-model-fast" }
+  const catalog = validateCatalog({
+    test: {
+      id: "test",
+      name: "Test",
+      env: [],
+      models: {
+        "catalog-model": {
+          id: "catalog-model",
+          name: "Catalog Model",
+          limit: { context: 320_000, output: 32_000 },
+          experimental: { modes: { fast: {} } },
         },
       },
     },
-  )
-  expect(stdout).toContain("window              320,000")
-  expect(stdout).toContain("compaction trigger  288,000")
-}, 30_000)
+  })
+  const resolved = await localModel(cfg, undefined, async () => catalog)
+  const lines = formatContextUsage(contextUsage({ cfg, model: resolved }), "unavailable")
+  expect(lines).toContain("window              320,000")
+  expect(lines).toContain("compaction trigger  288,000")
+})
 
 test("applies --pure before the read-only command resolves config", async () => {
-  const stdout = await runContext(
-    {
+  await using tmp = await tmpdir()
+  const keys = ["MIMOCODE_PURE", "MIMOCODE_CONFIG_CONTENT"] as const
+  const saved = keys.map((key) => [key, process.env[key]] as const)
+  try {
+    delete process.env.MIMOCODE_PURE
+    process.env.MIMOCODE_CONFIG_CONTENT = JSON.stringify({
       model: "test/model-{env:MIMOCODE_PURE}",
       provider: { test: { models: { "model-1": { limit: { context: 200_000, output: 32_000 } } } } },
-    },
-    { args: ["--pure"] },
-  )
-  expect(stdout).toContain("window              200,000")
-}, 30_000)
+    })
+    expect(prepareCliStartup({ pure: true }, true)).toBe(false)
+    const cfg = await Effect.runPromise(
+      Config.Service.use((svc) => svc.getLocal({ directory: tmp.path, worktree: tmp.path })).pipe(
+        Effect.provide(Config.defaultLayer),
+      ),
+    )
+    const resolved = await localModel(cfg, undefined, async () => ({}))
+    expect(formatContextUsage(contextUsage({ cfg, model: resolved }), "unavailable")).toContain(
+      "window              200,000",
+    )
+  } finally {
+    for (const [key, value] of saved) {
+      if (value == null) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+})

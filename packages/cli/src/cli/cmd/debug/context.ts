@@ -9,11 +9,10 @@ import { Flag } from "@/flag/flag"
 import { Provider } from "@/provider"
 import { ModelsDev } from "@/provider/models"
 import { ModelID, ProviderID } from "@/provider/schema"
-import { memoryPath } from "@/session/checkpoint-paths"
 import { Instruction } from "@/session/instruction"
 import { MessageV2 } from "@/session/message-v2"
 import { compactionTokenCount, contextWindow } from "@/session/overflow"
-import { readRebuildFiles } from "@/session/rebuild-files"
+import { readRebuildFiles, rebuildFilePaths } from "@/session/rebuild-files"
 import { ProjectID } from "@/project/schema"
 import { SessionID } from "@/session/schema"
 import { Database } from "@/storage"
@@ -65,9 +64,9 @@ function parseJSON<T>(schema: z.ZodType<T>, value: unknown): T | undefined {
   return parsed.success ? parsed.data : undefined
 }
 
-function readSession(directory: string, worktree: string, sessionID?: string) {
-  if (Database.Path === ":memory:" || !existsSync(Database.Path)) return
-  const file = realpathSync(Database.Path)
+export function readSession(databasePath: string, directory: string, worktree: string, sessionID?: string) {
+  if (databasePath === ":memory:" || !existsSync(databasePath)) return
+  const file = realpathSync(databasePath)
   const wal = statSync(file + "-wal", { throwIfNoEntry: false })
   const shm = existsSync(file + "-shm")
   // An ordinary read-only open can create WAL sidecars and update the WAL index.
@@ -134,7 +133,11 @@ function worktreeRoot(directory: string): string {
   }
 }
 
-async function localModel(cfg: Config.Info, model?: z.infer<typeof ModelRef>): Promise<WindowInput["model"] | undefined> {
+export async function localModel(
+  cfg: Config.Info,
+  model?: z.infer<typeof ModelRef>,
+  getCatalog = ModelsDev.get,
+): Promise<WindowInput["model"] | undefined> {
   if (!model && cfg.model) {
     const [provider, ...id] = cfg.model.split("/")
     if (provider && id.length) model = { providerID: ProviderID.make(provider), modelID: ModelID.make(id.join("/")) }
@@ -142,7 +145,7 @@ async function localModel(cfg: Config.Info, model?: z.infer<typeof ModelRef>): P
   if (!model) return
   const { providerID, modelID } = model
   const configured = cfg.provider?.[providerID]?.models?.[modelID]
-  const catalogProvider = (await ModelsDev.get())[providerID]
+  const catalogProvider = (await getCatalog())[providerID]
   const catalogModels = catalogProvider ? Provider.fromModelsDevProvider(catalogProvider).models : undefined
   const catalogLimit = catalogModels?.[configured?.id ?? modelID]?.limit
   const limit = configured ? Provider.configuredModelLimit(configured.limit, catalogLimit) : catalogLimit
@@ -150,11 +153,10 @@ async function localModel(cfg: Config.Info, model?: z.infer<typeof ModelRef>): P
   return { id: modelID, providerID, limit }
 }
 
-async function rebuildSizes(cfg: Config.Info, session: z.infer<typeof SessionRow>) {
-  const project = memoryPath(session.project_id)
-  const projectFile = existsSync(project) ? project : path.join(path.dirname(project), "memory.md")
-  const files = await readRebuildFiles(cfg, session.id, session.project_id, projectFile)
-  return Object.entries(files)
+export async function formatRebuildLine(cfg: Config.Info, paths: ReturnType<typeof rebuildFilePaths>) {
+  const project = existsSync(paths.project) ? paths.project : path.join(path.dirname(paths.project), "memory.md")
+  const files = await readRebuildFiles(cfg, { ...paths, project })
+  const sizes = Object.entries(files)
     .map(([label, file]) => {
       const size = count(estimate(file?.text.trim() ?? ""))
       if (!file) return `${size} (${label})`
@@ -165,10 +167,23 @@ async function rebuildSizes(cfg: Config.Info, session: z.infer<typeof SessionRow
       return `${size} (${label}${cap})`
     })
     .join(" + ")
+  return `rebuild dump        ${sizes}`
 }
 
 const format = new Intl.NumberFormat("en-US")
 const count = (value: number) => format.format(value)
+
+export function formatSessionLine(
+  session: z.infer<typeof SessionRow> | undefined,
+  sessionID: string | undefined,
+  missing: string,
+) {
+  const selection = sessionID == null ? "automatic" : "explicit"
+  const identity = session
+    ? `${session.id} (${selection}${session.time_archived == null ? "" : ", archived"}) in ${session.directory}`
+    : [sessionID, `(${selection})`, missing].filter(Boolean).join(" ")
+  return `session             ${identity}`
+}
 
 export function formatContextUsage(usage: ReturnType<typeof contextUsage>, missing: string) {
   const { window, effective, trigger, automaticCompaction, last } = usage
@@ -194,7 +209,7 @@ export const ContextCommand = cmd({
   async handler({ sessionID }) {
     const directory = process.cwd()
     const worktree = worktreeRoot(directory)
-    const stored = readSession(directory, worktree, sessionID)
+    const stored = readSession(Database.Path, directory, worktree, sessionID)
     const session = stored === "unavailable" ? undefined : stored
     const selectedDirectory = session?.directory ?? directory
     const ctx = { directory: selectedDirectory, worktree: worktreeRoot(selectedDirectory) }
@@ -208,7 +223,7 @@ export const ContextCommand = cmd({
     )
     const [model, rebuild] = await Promise.all([
       localModel(cfg, session?.model),
-      session ? rebuildSizes(cfg, session) : undefined,
+      session ? formatRebuildLine(cfg, rebuildFilePaths(session.id, session.project_id)) : undefined,
     ])
     const usage = contextUsage({ cfg, model, usage: session?.usage })
     const missing =
@@ -219,18 +234,14 @@ export const ContextCommand = cmd({
           : sessionID != null
             ? "unavailable (session not found)"
             : "unavailable (no session)"
-    const selection = sessionID == null ? "automatic" : "explicit"
-    const identity = session
-      ? `${session.id} (${selection}${session.time_archived == null ? "" : ", archived"}) in ${session.directory}`
-      : [sessionID, `(${selection})`, missing].filter(Boolean).join(" ")
     const tools = session?.tools?.reduce((sum, tool) => sum + estimate(tool.description ?? ""), 0)
     const toolDescriptions =
       tools == null ? "tool descriptions unavailable (assembled per request)" : `${count(tools)} (tool descriptions)`
     process.stdout.write(
       [
-        `session             ${identity}`,
+        formatSessionLine(session, sessionID, missing),
         ...formatContextUsage(usage, missing),
-        `rebuild dump        ${rebuild ?? missing}`,
+        rebuild ?? `rebuild dump        ${missing}`,
         `instructions        ${count(instructions)} (local instructions) + ${toolDescriptions}`,
       ].join(EOL) + EOL,
     )
