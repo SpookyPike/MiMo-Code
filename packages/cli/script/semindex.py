@@ -359,7 +359,13 @@ def docs_lit(limit: int | None, known: dict[str, str] | None = None):
         if root.is_dir():
             md_paths.update(root.rglob("*.md"))
     for path in sorted(md_paths):
-        if "/.worktrees/" in str(path) or path.stem in pdf_stems:
+        if "/.worktrees/" in str(path):
+            continue
+        if path.stem in pdf_stems:
+            # Marked, not merely skipped: an update must retire chunks this .md
+            # had before its PDF arrived, and only the marker says "excluded"
+            # rather than "the walk never got here".
+            seen[str(path)] = SHADOWED
             continue  # duplicate of an indexed PDF
         try:
             sig = file_sig(path)
@@ -701,6 +707,26 @@ def build(corpus: str, limit: int | None) -> None:
     save(corpus, vectors, meta, extra)
 
 
+SHADOWED = ""  # a source the collector saw and deliberately left out of the corpus
+
+
+def source_vanished(source: str, seen: dict[str, str] | None) -> bool:
+    """True when a source is no longer part of the corpus.
+
+    A source the scan did not reach is only gone when the file is gone too: a
+    directory walk returns FEWER paths and no error when a mount hiccups (a
+    spinning disk, a fuseblk/NTFS mount, a network share), because `Path.rglob`
+    swallows the OSError. Absence from the scan alone is therefore
+    indistinguishable from a deletion, and treating it as one silently drops
+    that part of the corpus from the published generation.
+    """
+    if seen is None:
+        return False
+    if source in seen:
+        return seen[source] == SHADOWED
+    return not Path(source).exists()
+
+
 def update(corpus: str, sources: list[str] | None = None, drops: list[str] | None = None) -> None:
     """Re-embed only chunks whose source changed; drop the ones that vanished.
 
@@ -789,7 +815,7 @@ def update(corpus: str, sources: list[str] | None = None, drops: list[str] | Non
     desired = set(incoming)
     for item in meta:
         source, sig = item["source"], item["sig"]
-        if not targeted and seen is not None and source not in seen:
+        if not targeted and source_vanished(source, seen):
             continue  # the file is gone
         if source in processed and (source, sig) not in incoming:
             continue  # re-read, and this chunk no longer exists
@@ -813,10 +839,18 @@ def update(corpus: str, sources: list[str] | None = None, drops: list[str] | Non
                 if source not in seen:
                     file_sigs.pop(source, None)
         else:
-            file_sigs = {source: signature for source, signature in file_sigs.items() if source in seen}
+            file_sigs = {source: signature for source, signature in file_sigs.items()
+                         if not source_vanished(source, seen)}
             file_sigs.update(seen)
     elif corpus == "traj":
         file_sigs = {}
+    elif seen is not None:
+        # lit: the manifest has to describe what the scan reached, or a source
+        # whose chunks were dropped keeps its entry, every later run skips it as
+        # unchanged, and its chunks cannot come back without a full build.
+        file_sigs = {source: signature for source, signature in file_sigs.items()
+                     if not source_vanished(source, seen)}
+        file_sigs.update(seen)
     extra: dict = {"files": file_sigs, "model_digest": model_digest}
     if corpus == "traj":
         extra["watermark"] = max([manifest.get("watermark", 0)] + [m["time"] for _, m in items])
@@ -827,6 +861,15 @@ def update(corpus: str, sources: list[str] | None = None, drops: list[str] | Non
     if not fresh and not dropped and not migrated and not metadata_changed and not manifest_changed and not repeats:
         print(f"{corpus}: already up to date ({len(meta)} chunks)")
         return
+
+    if not targeted and dropped >= 8 and dropped * 2 > len(meta):
+        # Publishing here prunes the only good generation (keep=1), and the repair
+        # is a full re-embed. Losing most of a corpus between two runs is a mount
+        # that went away or a root that changed, not an edit, so refuse and say so.
+        raise ValueError(
+            f"{corpus}: {dropped} of {len(meta)} chunks would be dropped — the corpus root is "
+            f"probably unreachable; refusing. Run `semindex build {corpus}` if it really shrank."
+        )
 
     scope = f"targeted {len(requested)} sources, " if targeted else ""
     print(

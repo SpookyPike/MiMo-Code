@@ -160,6 +160,30 @@ test("maintained writer publishes incremental, empty, and deleted-source generat
   expect(await metadata(await generation())).toHaveLength(0)
 })
 
+test("a source the scan did not reach survives while its file exists", async () => {
+  const present = join(root, "scan-gap.md")
+  await writeFile(present, "present")
+  const probe = Bun.spawn(["python3", "-c", `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("semindex", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+present, missing = sys.argv[2], sys.argv[3]
+print(json.dumps([
+    module.source_vanished(present, {}),
+    module.source_vanished(present, None),
+    module.source_vanished(present, {present: "sig"}),
+    module.source_vanished(present, {present: module.SHADOWED}),
+    module.source_vanished(missing, {}),
+]))
+`, script, present, join(root, "never-existed.md")], { stdout: "pipe", stderr: "pipe" })
+  const [stdout, stderr, code] = await Promise.all([new Response(probe.stdout).text(), new Response(probe.stderr).text(), probe.exited])
+  if (code !== 0) throw new Error(`probe failed: ${stderr}`)
+  // A directory walk that returns fewer paths is not a deletion: only a source
+  // that is missing from BOTH the scan and the disk may lose its chunks.
+  expect(JSON.parse(stdout)).toEqual([false, false, false, true, true])
+})
+
 test("writer lock rejects a concurrent update without changing the published snapshot", async () => {
   const source = join(memory, "concurrent.md")
   await writeFile(source, "# Concurrent\n\n" + "Concurrent content is long enough to make an indexed synthetic chunk. ".repeat(4))
