@@ -29,27 +29,32 @@ export function contextUsage(input: { cfg: Config.Info; model?: WindowInput["mod
   const window = limits?.hard || undefined
   const effective = window == null ? undefined : limits?.effective
   const trigger = window == null ? undefined : limits?.usable
+  const automaticCompaction = input.cfg.compaction?.auto !== false
+  const limitsReport = { window, effective, trigger, automaticCompaction }
   const usage = input.usage
-  if (!usage) return { window, effective, trigger, last: undefined }
+  if (!usage) return { ...limitsReport, last: undefined }
   // Persisted usage splits cache and reasoning out of the provider's input and output totals.
   const tokensIn = usage.input + usage.cache.read + usage.cache.write
   const tokensOut = usage.output + usage.reasoning
   const used = compactionTokenCount(usage)
   return {
-    window,
-    effective,
-    trigger,
+    ...limitsReport,
     last: {
       input: tokensIn,
       cached: usage.cache.read,
       output: tokensOut,
       used,
-      remaining: trigger == null ? undefined : Math.max(0, trigger - used),
+      remaining: automaticCompaction && trigger != null ? Math.max(0, trigger - used) : undefined,
     },
   }
 }
 
-const SessionRow = z.object({ id: SessionID.zod, project_id: ProjectID.zod, directory: z.string() })
+const SessionRow = z.object({
+  id: SessionID.zod,
+  project_id: ProjectID.zod,
+  directory: z.string(),
+  time_archived: z.number().nullable(),
+})
 const ModelRef = MessageV2.User.shape.model.pick({ providerID: true, modelID: true })
 const UsageRow = MessageV2.Assistant.pick({ providerID: true, modelID: true, agent: true, tokens: true })
 const ToolDescriptions = z.array(z.object({ description: z.string().optional() }))
@@ -60,7 +65,7 @@ function parseJSON<T>(schema: z.ZodType<T>, value: unknown): T | undefined {
   return parsed.success ? parsed.data : undefined
 }
 
-function readSession(directory: string, worktree: string) {
+function readSession(directory: string, worktree: string, sessionID?: string) {
   if (Database.Path === ":memory:" || !existsSync(Database.Path)) return
   const file = realpathSync(Database.Path)
   const wal = statSync(file + "-wal", { throwIfNoEntry: false })
@@ -73,13 +78,15 @@ function readSession(directory: string, worktree: string) {
     db.get("BEGIN")
     if (!db.get("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'session'")) return
     const row = SessionRow.safeParse(
-      db.get(
-        `SELECT id, project_id, directory FROM session
-         WHERE directory IN (?, ?) AND parent_id IS NULL AND time_archived IS NULL
-         ORDER BY time_updated DESC, id DESC LIMIT 1`,
-        directory,
-        worktree,
-      ),
+      sessionID != null
+        ? db.get("SELECT id, project_id, directory, time_archived FROM session WHERE id = ?", sessionID)
+        : db.get(
+            `SELECT id, project_id, directory, time_archived FROM session
+             WHERE directory IN (?, ?) AND parent_id IS NULL AND time_archived IS NULL
+             ORDER BY time_updated DESC, id DESC LIMIT 1`,
+            directory,
+            worktree,
+          ),
     )
     if (!row.success) return
     const session = row.data
@@ -147,37 +154,50 @@ async function rebuildSizes(cfg: Config.Info, session: z.infer<typeof SessionRow
   const project = memoryPath(session.project_id)
   const projectFile = existsSync(project) ? project : path.join(path.dirname(project), "memory.md")
   const files = await readRebuildFiles(cfg, session.id, session.project_id, projectFile)
-  return Object.entries(files).map(([label, body]) => `${count(estimate(body.trim()))} (${label})`).join(" + ")
+  return Object.entries(files)
+    .map(([label, file]) => {
+      const size = count(estimate(file?.text.trim() ?? ""))
+      if (!file) return `${size} (${label})`
+      if (file.truncated) {
+        return `${size} (${label}, truncated from ${count(file.totalTokens)}, cap ${count(file.budgetTokens)})`
+      }
+      const cap = file.totalTokens === file.budgetTokens ? `, at cap ${count(file.budgetTokens)}` : ""
+      return `${size} (${label}${cap})`
+    })
+    .join(" + ")
 }
 
 const format = new Intl.NumberFormat("en-US")
 const count = (value: number) => format.format(value)
 
 export function formatContextUsage(usage: ReturnType<typeof contextUsage>, missing: string) {
-  const { window, effective, trigger, last } = usage
+  const { window, effective, trigger, automaticCompaction, last } = usage
   const modelUnavailable = "unavailable (model limit unknown)"
   const formatLimit = (value?: number) => (value == null ? modelUnavailable : count(value))
+  const remaining = automaticCompaction && last ? ` / remaining before compaction ${formatLimit(last.remaining)}` : ""
   const request = last
     ? `input ${count(last.input)} / cached ${count(last.cached)} / output ${count(last.output)}` +
-      `   (used ${count(last.used)} / remaining before compaction ${formatLimit(last.remaining)})`
+      `   (used ${count(last.used)}${remaining})`
     : missing
   return [
     `window              ${formatLimit(window)}`,
     `effective           ${formatLimit(effective)}`,
-    `compaction trigger  ${formatLimit(trigger)}`,
+    `compaction trigger  ${formatLimit(trigger)}${automaticCompaction ? "" : " (automatic compaction disabled)"}`,
     `last request        ${request}`,
   ]
 }
 
 export const ContextCommand = cmd({
-  command: "context",
-  describe: "show context-window usage for the current session",
-  async handler() {
+  command: "context [sessionID]",
+  describe: "show context-window usage for a session (defaults to the latest unarchived root session here)",
+  builder: (yargs) => yargs.positional("sessionID", { type: "string", describe: "session ID to inspect" }),
+  async handler({ sessionID }) {
     const directory = process.cwd()
     const worktree = worktreeRoot(directory)
-    const stored = readSession(directory, worktree)
+    const stored = readSession(directory, worktree, sessionID)
     const session = stored === "unavailable" ? undefined : stored
-    const ctx = { directory: session?.directory ?? directory, worktree }
+    const selectedDirectory = session?.directory ?? directory
+    const ctx = { directory: selectedDirectory, worktree: worktreeRoot(selectedDirectory) }
     const { cfg, instructions } = await Effect.runPromise(
       Effect.gen(function* () {
         const cfg = yield* Config.Service.use((svc) => svc.getLocal(ctx))
@@ -192,12 +212,23 @@ export const ContextCommand = cmd({
     ])
     const usage = contextUsage({ cfg, model, usage: session?.usage })
     const missing =
-      stored === "unavailable" ? "unavailable (session database)" : session ? "unavailable" : "unavailable (no session)"
+      stored === "unavailable"
+        ? "unavailable (session database)"
+        : session
+          ? "unavailable"
+          : sessionID != null
+            ? "unavailable (session not found)"
+            : "unavailable (no session)"
+    const selection = sessionID == null ? "automatic" : "explicit"
+    const identity = session
+      ? `${session.id} (${selection}${session.time_archived == null ? "" : ", archived"}) in ${session.directory}`
+      : [sessionID, `(${selection})`, missing].filter(Boolean).join(" ")
     const tools = session?.tools?.reduce((sum, tool) => sum + estimate(tool.description ?? ""), 0)
     const toolDescriptions =
       tools == null ? "tool descriptions unavailable (assembled per request)" : `${count(tools)} (tool descriptions)`
     process.stdout.write(
       [
+        `session             ${identity}`,
         ...formatContextUsage(usage, missing),
         `rebuild dump        ${rebuild ?? missing}`,
         `instructions        ${count(instructions)} (local instructions) + ${toolDescriptions}`,

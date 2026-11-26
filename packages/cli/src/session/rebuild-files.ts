@@ -17,10 +17,5 @@ export async function readRebuildFiles(
     readBudgetedSectionAware(projectFile, caps?.memory ?? 10_000),
     readBudgeted(notesPath(sessionID), caps?.notes ?? 6000),
   ])
-  return {
-    checkpoint: checkpoint?.text ?? "",
-    global: global?.text ?? "",
-    project: project?.text ?? "",
-    notes: notes?.text ?? "",
-  }
+  return { checkpoint, global, project, notes }
 }
