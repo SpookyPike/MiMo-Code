@@ -21,6 +21,11 @@ const OUTPUT_CAP = 20_000
 const log = Log.create({ service: "session.overflow" })
 const warned = new Set<string>()
 
+type WindowInput = {
+  cfg: Config.Info
+  model: Pick<Provider.Model, "id" | "providerID" | "limit">
+}
+
 export type Window = {
   /** Largest prompt the provider accepts. 0 means unknown — overflow handling is off. */
   hard: number
@@ -31,7 +36,7 @@ export type Window = {
   source: "model" | "config"
 }
 
-function reserves(input: { cfg: Config.Info; model: Provider.Model }) {
+function reserves(input: WindowInput) {
   const reserved =
     input.cfg.compaction?.reserved ?? Math.min(COMPACTION_BUFFER, ProviderTransform.maxOutputTokens(input.model))
   // When the provider publishes a dedicated input cap, output tokens are already
@@ -40,7 +45,7 @@ function reserves(input: { cfg: Config.Info; model: Provider.Model }) {
   return reserved + output
 }
 
-function budget(input: { cfg: Config.Info; model: Provider.Model }, hard: number, reserved: number) {
+function budget(input: WindowInput, hard: number, reserved: number) {
   const configured = input.cfg.compaction?.max_context ?? Flag.MIMOCODE_COMPACTION_MAX_CONTEXT
   if (configured === undefined) return undefined
   const key = `${input.model.providerID}/${input.model.id}`
@@ -77,7 +82,7 @@ function budget(input: { cfg: Config.Info; model: Provider.Model }, hard: number
  * trigger for a model. `usable()` is the trigger; the other fields exist so the
  * TUI and CLI can explain where the number came from.
  */
-export function contextWindow(input: { cfg: Config.Info; model: Provider.Model }): Window {
+export function contextWindow(input: WindowInput): Window {
   const hard = input.model.limit.context === 0 ? 0 : input.model.limit.input || input.model.limit.context
   if (hard === 0) return { hard: 0, effective: 0, usable: 0, source: "model" }
 
