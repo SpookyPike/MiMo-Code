@@ -72,8 +72,13 @@ test("matches overflow when reasoning is stored separately and total is absent",
   expect(isOverflow({ cfg, model: smallModel, tokens })).toBe(false)
 })
 
-async function runContext(config: Config.Info, args: string[] = []) {
+async function runContext(
+  config: Config.Info,
+  { args = [], catalog }: { args?: string[]; catalog?: Record<string, unknown> } = {},
+) {
   await using tmp = await tmpdir()
+  const catalogPath = catalog ? path.join(tmp.path, "models.json") : undefined
+  if (catalogPath) await Bun.write(catalogPath, JSON.stringify(catalog))
   const child = Bun.spawn([process.execPath, "run", "--conditions=browser", "src/index.ts", ...args, "debug", "context"], {
     cwd: path.resolve(import.meta.dir, "../.."),
     env: {
@@ -85,6 +90,7 @@ async function runContext(config: Config.Info, args: string[] = []) {
       MIMOCODE_CONFIG_CONTENT: JSON.stringify(config),
       MIMOCODE_DISABLE_PROJECT_CONFIG: "1",
       MIMOCODE_DISABLE_MODELS_FETCH: "1",
+      MIMOCODE_MODELS_PATH: catalogPath,
       MIMOCODE_TEST_MANAGED_CONFIG_DIR: tmp.path,
     },
     stdout: "pipe",
@@ -109,10 +115,38 @@ test("uses provider defaults for a configured model without a limit", async () =
   expect(stdout).toContain("compaction trigger  900,000")
 }, 30_000)
 
+test("reports the base model limit for a generated catalog mode", async () => {
+  const stdout = await runContext(
+    { model: "test/catalog-model-fast" },
+    {
+      catalog: {
+        test: {
+          id: "test",
+          name: "Test",
+          env: [],
+          models: {
+            "catalog-model": {
+              id: "catalog-model",
+              name: "Catalog Model",
+              limit: { context: 320_000, output: 32_000 },
+              experimental: { modes: { fast: {} } },
+            },
+          },
+        },
+      },
+    },
+  )
+  expect(stdout).toContain("window              320,000")
+  expect(stdout).toContain("compaction trigger  288,000")
+}, 30_000)
+
 test("applies --pure before the read-only command resolves config", async () => {
-  const stdout = await runContext({
-    model: "test/model-{env:MIMOCODE_PURE}",
-    provider: { test: { models: { "model-1": { limit: { context: 200_000, output: 32_000 } } } } },
-  }, ["--pure"])
+  const stdout = await runContext(
+    {
+      model: "test/model-{env:MIMOCODE_PURE}",
+      provider: { test: { models: { "model-1": { limit: { context: 200_000, output: 32_000 } } } } },
+    },
+    { args: ["--pure"] },
+  )
   expect(stdout).toContain("window              200,000")
 }, 30_000)
