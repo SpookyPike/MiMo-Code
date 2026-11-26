@@ -62,9 +62,25 @@ describe("checkpoint-writer prompt: memory retention", () => {
     expect(stampInstructions).toEqual([])
   })
 
-  test("volatile state moves to §9 before notes are reset on every fire", () => {
+  test("volatile state moves to §9 and notes reset on successful fires", () => {
     expect(PROMPT).toMatch(/move volatile operational state from the conversation or notes\.md into checkpoint §9 Live resources/i)
-    expect(PROMPT).toMatch(/notes\.md is deliberately reset to NOTES_TEMPLATE on every writer fire/i)
+    expect(PROMPT).toMatch(/notes\.md is deliberately reset to NOTES_TEMPLATE on every successful writer fire/i)
     expect(PROMPT).toMatch(/nothing durable may live only there/i)
+  })
+
+  test("notes reset is conditional on a confirmed §9 migration and runs last", () => {
+    const notesProcedure = PROMPT.match(/^  For notes\.md:\n([\s\S]*?)\n\n/m)?.[1] ?? ""
+    expect(notesProcedure).toMatch(
+      /write the §9 entry first using `edit` on CHECKPOINT_PATH\. Wait for the tool to report that the edit succeeded, then read §9 back and confirm that it contains the migrated state from notes\.md\./i,
+    )
+    expect(notesProcedure).toMatch(/only after confirming the §9 edit succeeded[^.]*may you overwrite notes\.md/i)
+    expect(notesProcedure).toMatch(/the notes reset is the last tool call of the fire/i)
+    expect(notesProcedure).toMatch(/never reset notes\.md first or include its reset in the same batch/i)
+    expect(notesProcedure).toMatch(
+      /if a required §9 edit was skipped, failed, or could not be confirmed[^.]*leave notes\.md untouched and report/i,
+    )
+    expect(PROMPT).toContain(
+      'If a required notes migration was skipped, failed, or could not be confirmed, reply "notes.md was left untouched because a required migration was not confirmed."',
+    )
   })
 })
