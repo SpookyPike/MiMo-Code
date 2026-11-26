@@ -1,4 +1,4 @@
-import { existsSync, realpathSync, statSync } from "node:fs"
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs"
 import { EOL } from "node:os"
 import path from "node:path"
 import { Effect } from "effect"
@@ -6,6 +6,7 @@ import { AppFileSystem } from "@mimo-ai/shared/filesystem"
 import z from "zod"
 import { Config } from "@/config"
 import { Flag } from "@/flag/flag"
+import { Global } from "@/global"
 import { Provider } from "@/provider"
 import { ModelsDev } from "@/provider/models"
 import { ModelID, ProviderID } from "@/provider/schema"
@@ -190,9 +191,15 @@ export function formatContextUsage(usage: ReturnType<typeof contextUsage>, missi
   const modelUnavailable = "unavailable (model limit unknown)"
   const formatLimit = (value?: number) => (value == null ? modelUnavailable : count(value))
   const remaining = automaticCompaction && last ? ` / remaining before compaction ${formatLimit(last.remaining)}` : ""
+  // Two denominators, both true and neither labelled in the TUI: the sidebar shows the
+  // fill of the working window, the footer the fill toward the compaction trigger.
+  // Print both here so the two on-screen numbers can be mapped onto one report.
+  const share = (of?: number) =>
+    of == null || of === 0 || !last ? "" : ` = ${Math.round((last.used / of) * 100)}% of ${count(of)}`
+  const fill = last ? `${share(effective)}${automaticCompaction ? share(trigger) : ""}` : ""
   const request = last
     ? `input ${count(last.input)} / cached ${count(last.cached)} / output ${count(last.output)}` +
-      `   (used ${count(last.used)}${remaining})`
+      `   (used ${count(last.used)}${fill}${remaining})`
     : missing
   return [
     `window              ${formatLimit(window)}`,
@@ -200,6 +207,85 @@ export function formatContextUsage(usage: ReturnType<typeof contextUsage>, missi
     `compaction trigger  ${formatLimit(trigger)}${automaticCompaction ? "" : " (automatic compaction disabled)"}`,
     `last request        ${request}`,
   ]
+}
+
+const MIMO_PROCESS = /(?:^|[\/\s])(mimo|mimo-embedding|mimo-embedding-experiment)(?:\s|$)/
+
+/**
+ * Start time of the running mimo process that most likely owns the reported session,
+ * or undefined when none is detectable. The harness loads its configuration once at
+ * startup, so a long-lived server can be using a snapshot that predates the file this
+ * command just read.
+ *
+ * Best effort by design: the process table cannot say which of several agents serves a
+ * given session, so this prefers one whose cwd contains the session directory and falls
+ * back to the oldest. When it finds nothing older than the config it stays silent, which
+ * means "no evidence of a stale snapshot", NOT "every server is current". The
+ * authoritative answer needs the server to report its own resolved config.
+ */
+export function runningServerStartMs(procRoot = "/proc", preferCwd?: string): number | undefined {
+  let pids: string[]
+  try {
+    pids = readdirSync(procRoot).filter((name) => /^\d+$/.test(name))
+  } catch {
+    return undefined
+  }
+  const candidates: { started: number; cwd?: string }[] = []
+  for (const pid of pids) {
+    if (Number(pid) === process.pid) continue
+    let cmdline: string
+    try {
+      cmdline = readFileSync(path.join(procRoot, pid, "cmdline"), "utf8").replace(/\0/g, " ").trim()
+    } catch {
+      continue
+    }
+    if (!MIMO_PROCESS.test(cmdline)) continue
+    let started: number
+    try {
+      // procfs stamps the directory at process creation, which is the start time.
+      started = statSync(path.join(procRoot, pid)).mtimeMs
+    } catch {
+      continue
+    }
+    let cwd: string | undefined
+    try {
+      cwd = realpathSync(path.join(procRoot, pid, "cwd"))
+    } catch {}
+    candidates.push({ started, cwd })
+  }
+  if (candidates.length === 0) return undefined
+  // Prefer the server that owns the session being reported: several agents run on this
+  // box, and the oldest one's age would be a true number about the wrong process.
+  if (preferCwd) {
+    const owner = candidates
+      .filter((c) => c.cwd !== undefined && (preferCwd === c.cwd || preferCwd.startsWith(c.cwd + path.sep)))
+      .sort((a, b) => a.started - b.started)[0]
+    if (owner) return owner.started
+  }
+  return candidates.sort((a, b) => a.started - b.started)[0].started
+}
+
+/**
+ * A warning line when the on-disk config is NEWER than the running server's snapshot,
+ * or undefined when there is nothing to warn about (including "cannot tell").
+ * Pure, so the rule is testable without a process table.
+ */
+export function configStaleness(input: { configMtimeMs?: number; serverStartedAtMs?: number }): string | undefined {
+  const { configMtimeMs, serverStartedAtMs } = input
+  if (configMtimeMs === undefined || serverStartedAtMs === undefined) return undefined
+  if (configMtimeMs <= serverStartedAtMs) return undefined
+  const delta = configMtimeMs - serverStartedAtMs
+  const gap = delta >= 3_600_000 ? `${(delta / 3_600_000).toFixed(1)}h` : `${Math.max(1, Math.round(delta / 60_000))}m`
+  return (
+    `config              changed ${gap} after the running server started — these figures are the file's, ` +
+    `not the server's; restart to apply it`
+  )
+}
+
+export function configPath(): string | undefined {
+  return ["mimocode.jsonc", "mimocode.json", "config.json"]
+    .map((file) => path.join(Global.Path.config, file))
+    .find((file) => existsSync(file))
 }
 
 export const ContextCommand = cmd({
@@ -237,12 +323,18 @@ export const ContextCommand = cmd({
     const tools = session?.tools?.reduce((sum, tool) => sum + estimate(tool.description ?? ""), 0)
     const toolDescriptions =
       tools == null ? "tool descriptions unavailable (assembled per request)" : `${count(tools)} (tool descriptions)`
+    const cfgFile = configPath()
+    const stale = configStaleness({
+      configMtimeMs: cfgFile ? statSync(cfgFile).mtimeMs : undefined,
+      serverStartedAtMs: runningServerStartMs(undefined, selectedDirectory),
+    })
     process.stdout.write(
       [
         formatSessionLine(session, sessionID, missing),
         ...formatContextUsage(usage, missing),
         rebuild ?? `rebuild dump        ${missing}`,
         `instructions        ${count(instructions)} (local instructions) + ${toolDescriptions}`,
+        ...(stale ? [stale] : []),
       ].join(EOL) + EOL,
     )
   },

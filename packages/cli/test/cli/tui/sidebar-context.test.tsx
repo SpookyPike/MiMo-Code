@@ -41,6 +41,6 @@ test("sidebar compares the configured context limit with the model limit", async
   const app = await testRender(() => <ContextSidebar api={api} session_id="ses" />)
   await app.renderOnce()
 
-  expect(app.captureCharFrame()).toContain("33% used")
+  expect(app.captureCharFrame()).toContain("33% of the working window")
   expect(app.captureCharFrame()).toContain("limit 300K of 922K")
 })
