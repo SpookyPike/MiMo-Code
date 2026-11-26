@@ -217,20 +217,20 @@ const MIMO_PROCESS = /(?:^|[\/\s])(mimo|mimo-embedding|mimo-embedding-experiment
  * startup, so a long-lived server can be using a snapshot that predates the file this
  * command just read.
  *
- * Best effort by design: the process table cannot say which of several agents serves a
- * given session, so this prefers one whose cwd contains the session directory and falls
- * back to the oldest. When it finds nothing older than the config it stays silent, which
- * means "no evidence of a stale snapshot", NOT "every server is current". The
- * authoritative answer needs the server to report its own resolved config.
+ * Deliberately the OLDEST across every agent on the box, with no attempt to guess which
+ * one serves this session: a cwd preference silently masked a stale server in another
+ * project whenever the matching process happened to have started after the config write.
+ * The claim the line makes is about any running server, so it must be measured that way.
+ * Silence means no running server predates the config — not that every server is current.
  */
-export function runningServerStartMs(procRoot = "/proc", preferCwd?: string): number | undefined {
+export function runningServers(procRoot = "/proc"): number[] {
   let pids: string[]
   try {
     pids = readdirSync(procRoot).filter((name) => /^\d+$/.test(name))
   } catch {
-    return undefined
+    return []
   }
-  const candidates: { started: number; cwd?: string }[] = []
+  const starts: number[] = []
   for (const pid of pids) {
     if (Number(pid) === process.pid) continue
     let cmdline: string
@@ -240,45 +240,36 @@ export function runningServerStartMs(procRoot = "/proc", preferCwd?: string): nu
       continue
     }
     if (!MIMO_PROCESS.test(cmdline)) continue
-    let started: number
     try {
       // procfs stamps the directory at process creation, which is the start time.
-      started = statSync(path.join(procRoot, pid)).mtimeMs
-    } catch {
-      continue
-    }
-    let cwd: string | undefined
-    try {
-      cwd = realpathSync(path.join(procRoot, pid, "cwd"))
+      starts.push(statSync(path.join(procRoot, pid)).mtimeMs)
     } catch {}
-    candidates.push({ started, cwd })
   }
-  if (candidates.length === 0) return undefined
-  // Prefer the server that owns the session being reported: several agents run on this
-  // box, and the oldest one's age would be a true number about the wrong process.
-  if (preferCwd) {
-    const owner = candidates
-      .filter((c) => c.cwd !== undefined && (preferCwd === c.cwd || preferCwd.startsWith(c.cwd + path.sep)))
-      .sort((a, b) => a.started - b.started)[0]
-    if (owner) return owner.started
-  }
-  return candidates.sort((a, b) => a.started - b.started)[0].started
+  return starts
 }
 
 /**
- * A warning line when the on-disk config is NEWER than the running server's snapshot,
- * or undefined when there is nothing to warn about (including "cannot tell").
+ * A warning line when the on-disk config is NEWER than a running server's snapshot, or
+ * undefined when there is nothing to warn about (including "cannot tell").
+ *
+ * Deliberately counts EVERY agent on the box, with no attempt to guess which one serves
+ * this session: a cwd preference silently masked a stale server in another project
+ * whenever the matching process happened to have started after the config write. The
+ * claim is about any running server, so it is measured that way. Silence means no running
+ * server predates the config — not that every server is current.
  * Pure, so the rule is testable without a process table.
  */
-export function configStaleness(input: { configMtimeMs?: number; serverStartedAtMs?: number }): string | undefined {
-  const { configMtimeMs, serverStartedAtMs } = input
-  if (configMtimeMs === undefined || serverStartedAtMs === undefined) return undefined
-  if (configMtimeMs <= serverStartedAtMs) return undefined
-  const delta = configMtimeMs - serverStartedAtMs
+export function configStaleness(input: { configMtimeMs?: number; serverStarts?: number[] }): string | undefined {
+  const { configMtimeMs, serverStarts } = input
+  if (configMtimeMs === undefined || !serverStarts || serverStarts.length === 0) return undefined
+  const older = serverStarts.filter((started) => started < configMtimeMs)
+  if (older.length === 0) return undefined
+  const delta = configMtimeMs - Math.min(...older)
   const gap = delta >= 3_600_000 ? `${(delta / 3_600_000).toFixed(1)}h` : `${Math.max(1, Math.round(delta / 60_000))}m`
+  const which = older.length === 1 ? "1 server holds" : `${older.length} servers hold`
   return (
-    `config              changed ${gap} after the running server started — these figures are the file's, ` +
-    `not the server's; restart to apply it`
+    `config              changed ${gap} after the oldest running server started — ${which} an older snapshot; ` +
+    `these figures are the file's, not theirs; restart to apply it`
   )
 }
 
@@ -326,7 +317,7 @@ export const ContextCommand = cmd({
     const cfgFile = configPath()
     const stale = configStaleness({
       configMtimeMs: cfgFile ? statSync(cfgFile).mtimeMs : undefined,
-      serverStartedAtMs: runningServerStartMs(undefined, selectedDirectory),
+      serverStarts: runningServers(),
     })
     process.stdout.write(
       [
