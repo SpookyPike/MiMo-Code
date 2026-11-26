@@ -36,6 +36,90 @@ function globalFiles() {
   return files
 }
 
+type Directory = { directory: string; worktree: string }
+
+const relative = Effect.fnUntraced(function* (
+  instruction: string,
+  ctx: Directory,
+  fs: AppFileSystem.Interface,
+) {
+  if (!Flag.MIMOCODE_DISABLE_PROJECT_CONFIG) {
+    return yield* fs
+      .globUp(instruction, ctx.directory, ctx.worktree)
+      .pipe(Effect.catch(() => Effect.succeed([] as string[])))
+  }
+  if (!Flag.MIMOCODE_CONFIG_DIR) {
+    log.warn(
+      `Skipping relative instruction "${instruction}" - no MIMOCODE_CONFIG_DIR set while project config is disabled`,
+    )
+    return []
+  }
+  return yield* fs
+    .globUp(instruction, Flag.MIMOCODE_CONFIG_DIR, Flag.MIMOCODE_CONFIG_DIR)
+    .pipe(Effect.catch(() => Effect.succeed([] as string[])))
+})
+
+export const readLocal = Effect.fnUntraced(function* (filepath: string) {
+  const fs = yield* AppFileSystem.Service
+  return yield* fs.readFileString(filepath).pipe(Effect.catch(() => Effect.succeed("")))
+})
+
+export const localPaths = Effect.fn("Instruction.localPaths")(function* (config: Config.Info, ctx: Directory) {
+  const fs = yield* AppFileSystem.Service
+  const paths = new Set<string>()
+
+  // The first project-level match wins so we don't stack AGENTS.md/CLAUDE.md from every ancestor.
+  if (!Flag.MIMOCODE_DISABLE_PROJECT_CONFIG) {
+    const agents = yield* fs.findUp("AGENTS.md", ctx.directory, ctx.worktree)
+    if (agents.length > 0) {
+      agents.forEach((item) => paths.add(path.resolve(item)))
+      // A sparse AGENTS.md likely doesn't carry the full project guidance, so pull in CLAUDE.md too.
+      if (!Flag.MIMOCODE_DISABLE_CLAUDE_CODE_PROMPT) {
+        const content = (yield* Effect.forEach(agents, readLocal, { concurrency: 8 })).join("").trim()
+        if (content.length < CLAUDE_FALLBACK_MAX_CHARS) {
+          const claude = yield* fs.findUp("CLAUDE.md", ctx.directory, ctx.worktree)
+          claude.forEach((item) => paths.add(path.resolve(item)))
+        }
+      }
+    } else {
+      for (const file of FILES) {
+        if (file === "AGENTS.md") continue
+        const matches = yield* fs.findUp(file, ctx.directory, ctx.worktree)
+        if (matches.length > 0) {
+          matches.forEach((item) => paths.add(path.resolve(item)))
+          break
+        }
+      }
+    }
+  }
+
+  for (const file of globalFiles()) {
+    if (yield* fs.existsSafe(file)) {
+      paths.add(path.resolve(file))
+      break
+    }
+  }
+
+  if (config.instructions) {
+    for (const raw of config.instructions) {
+      if (raw.startsWith("https://") || raw.startsWith("http://")) continue
+      const instruction = raw.startsWith("~/") ? path.join(os.homedir(), raw.slice(2)) : raw
+      const matches = yield* (
+        path.isAbsolute(instruction)
+          ? fs.glob(path.basename(instruction), {
+              cwd: path.dirname(instruction),
+              absolute: true,
+              include: "file",
+            })
+        : relative(instruction, ctx, fs)
+      ).pipe(Effect.catch(() => Effect.succeed([] as string[])))
+      matches.forEach((item) => paths.add(path.resolve(item)))
+    }
+  }
+
+  return paths
+})
+
 function extract(messages: MessageV2.WithParts[]) {
   const paths = new Set<string>()
   for (const msg of messages) {
@@ -84,27 +168,7 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | Config.S
         ),
       )
 
-      const relative = Effect.fnUntraced(function* (instruction: string) {
-        const ctx = yield* InstanceState.context
-        if (!Flag.MIMOCODE_DISABLE_PROJECT_CONFIG) {
-          return yield* fs
-            .globUp(instruction, ctx.directory, ctx.worktree)
-            .pipe(Effect.catch(() => Effect.succeed([] as string[])))
-        }
-        if (!Flag.MIMOCODE_CONFIG_DIR) {
-          log.warn(
-            `Skipping relative instruction "${instruction}" - no MIMOCODE_CONFIG_DIR set while project config is disabled`,
-          )
-          return []
-        }
-        return yield* fs
-          .globUp(instruction, Flag.MIMOCODE_CONFIG_DIR, Flag.MIMOCODE_CONFIG_DIR)
-          .pipe(Effect.catch(() => Effect.succeed([] as string[])))
-      })
-
-      const read = Effect.fnUntraced(function* (filepath: string) {
-        return yield* fs.readFileString(filepath).pipe(Effect.catch(() => Effect.succeed("")))
-      })
+      const read = (filepath: string) => readLocal(filepath).pipe(Effect.provideService(AppFileSystem.Service, fs))
 
       const fetch = Effect.fnUntraced(function* (url: string) {
         const res = yield* http.execute(HttpClientRequest.get(url)).pipe(
@@ -122,60 +186,9 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | Config.S
       })
 
       const systemPaths = Effect.fn("Instruction.systemPaths")(function* () {
-        const config = yield* cfg.get()
-        const ctx = yield* InstanceState.context
-        const paths = new Set<string>()
-
-        // The first project-level match wins so we don't stack AGENTS.md/CLAUDE.md from every ancestor.
-        if (!Flag.MIMOCODE_DISABLE_PROJECT_CONFIG) {
-          const agents = yield* fs.findUp("AGENTS.md", ctx.directory, ctx.worktree)
-          if (agents.length > 0) {
-            agents.forEach((item) => paths.add(path.resolve(item)))
-            // A sparse AGENTS.md likely doesn't carry the full project guidance, so pull in CLAUDE.md too.
-            if (!Flag.MIMOCODE_DISABLE_CLAUDE_CODE_PROMPT) {
-              const content = (yield* Effect.forEach(agents, read, { concurrency: 8 })).join("").trim()
-              if (content.length < CLAUDE_FALLBACK_MAX_CHARS) {
-                const claude = yield* fs.findUp("CLAUDE.md", ctx.directory, ctx.worktree)
-                claude.forEach((item) => paths.add(path.resolve(item)))
-              }
-            }
-          } else {
-            for (const file of FILES) {
-              if (file === "AGENTS.md") continue
-              const matches = yield* fs.findUp(file, ctx.directory, ctx.worktree)
-              if (matches.length > 0) {
-                matches.forEach((item) => paths.add(path.resolve(item)))
-                break
-              }
-            }
-          }
-        }
-
-        for (const file of globalFiles()) {
-          if (yield* fs.existsSafe(file)) {
-            paths.add(path.resolve(file))
-            break
-          }
-        }
-
-        if (config.instructions) {
-          for (const raw of config.instructions) {
-            if (raw.startsWith("https://") || raw.startsWith("http://")) continue
-            const instruction = raw.startsWith("~/") ? path.join(os.homedir(), raw.slice(2)) : raw
-            const matches = yield* (
-              path.isAbsolute(instruction)
-                ? fs.glob(path.basename(instruction), {
-                    cwd: path.dirname(instruction),
-                    absolute: true,
-                    include: "file",
-                  })
-                : relative(instruction)
-            ).pipe(Effect.catch(() => Effect.succeed([] as string[])))
-            matches.forEach((item) => paths.add(path.resolve(item)))
-          }
-        }
-
-        return paths
+        return yield* localPaths(yield* cfg.get(), yield* InstanceState.context).pipe(
+          Effect.provideService(AppFileSystem.Service, fs),
+        )
       })
 
       const system = Effect.fn("Instruction.system")(function* () {

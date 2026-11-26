@@ -46,9 +46,10 @@ import { drizzle } from "drizzle-orm/bun-sqlite"
 import { ensureProcessMetadata } from "./util/mimo-process"
 
 import { ModelsDev } from "./provider/models"
+import { readOnlyContext } from "./cli/read-only"
 
 const processMetadata = ensureProcessMetadata("main")
-ModelsDev.startRefresh()
+if (!readOnlyContext) ModelsDev.startRefresh()
 
 process.on("unhandledRejection", (e) => {
   Log.Default.error("rejection", {
@@ -97,6 +98,7 @@ const cli = yargs(args)
     type: "boolean",
   })
   .middleware(async (opts) => {
+    if (readOnlyContext) return
     if (opts.pure) {
       process.env.MIMOCODE_PURE = "1"
     }
