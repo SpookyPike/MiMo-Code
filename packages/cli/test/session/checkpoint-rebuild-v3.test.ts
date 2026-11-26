@@ -7,6 +7,8 @@ import { Config } from "../../src/config"
 import { Memory } from "../../src/memory"
 import { Session } from "../../src/session"
 import { SessionCheckpoint } from "../../src/session/checkpoint"
+import { MessageID, PartID } from "../../src/session/schema"
+import { ModelID, ProviderID } from "../../src/provider/schema"
 import { TaskRegistry } from "../../src/task/registry"
 import { ActorRegistry } from "../../src/actor/registry"
 import { ActorRegistryTable } from "../../src/actor/actor.sql"
@@ -40,6 +42,39 @@ const it = testEffect(
 )
 
 describe("renderRebuildContext v3", () => {
+  it.live("keeps a recovery pointer when the verbatim cap is one token", () =>
+    provideTmpdirInstance(
+      () =>
+        Effect.gen(function* () {
+          const cp = yield* SessionCheckpoint.Service
+          const session = yield* Session.Service
+          const { id: sessionID } = yield* session.create({ title: "Example" })
+          const messageID = MessageID.ascending()
+          yield* session.updateMessage({
+            id: messageID,
+            sessionID,
+            role: "user",
+            agent: "build",
+            model: { providerID: ProviderID.make("test"), modelID: ModelID.make("model") },
+            time: { created: Date.now() },
+          })
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID,
+            sessionID,
+            type: "text",
+            text: "Preserve this request. ".repeat(100),
+          })
+
+          const { text } = yield* cp.renderRebuildContext(sessionID)
+          expect(text).toContain("Recent user input (verbatim)")
+          expect(text).toContain(`history around message_id=${messageID}, then get(part_id)`)
+          expect(text).not.toContain("Preserve this request.")
+        }),
+      { outsideGit: true, config: { checkpoint: { push_caps: { recent_user_per_msg: 1 } } } },
+    ),
+  )
+
   it.live("returns empty when no memory or tasks", () =>
     provideTmpdirInstance(
       () =>

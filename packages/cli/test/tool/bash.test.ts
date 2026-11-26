@@ -1582,7 +1582,7 @@ describe("tool.bash truncation", () => {
             {
               command,
               description: "Generate output exceeding token limit",
-              max_output_tokens: 100,
+              max_output_tokens: 1000,
             },
             ctx,
           ),
@@ -1603,6 +1603,26 @@ describe("tool.bash truncation", () => {
         expect(Number(truncatedTokens)).not.toBe(Math.ceil(removed.length / 4))
         expect(result.output.endsWith(`Full output saved to: ${filepath}`)).toBe(true)
         expect(await Filesystem.readText(filepath!)).toBe(raw)
+      },
+    })
+  })
+
+  test("omits token counts after the capture drops chunks to the spill file", async () => {
+    const code = "for(let i=0;i<4;i++){process.stdout.write(String.fromCodePoint(1103).repeat(2048));await Bun.sleep(50)}"
+    const command = `${PS.has(sh()) ? "& " : ""}${bin} -e ${evalarg(code)}`
+    await Instance.provide({
+      directory: projectRoot,
+      fn: async () => {
+        const bash = await initBash()
+        const result = await Effect.runPromise(
+          bash.execute({ command, description: "Spill output in separate chunks", max_output_tokens: 100 }, ctx),
+        )
+        mustTruncate(result)
+        expect(result.output).toStartWith("Warning: truncated output\n")
+        expect(result.output).toContain("…output truncated…")
+        const filepath = (result.metadata as { outputPath?: string }).outputPath
+        expect(filepath).toBeTruthy()
+        expect(await Filesystem.readText(filepath!)).toBe("я".repeat(8192))
       },
     })
   })

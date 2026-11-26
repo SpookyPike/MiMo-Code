@@ -1452,9 +1452,15 @@ export const layer: Layer.Layer<
         for (let i = userMsgs.length - 1; i >= 0; i--) {
           const rawText = userMsgText(userMsgs[i].parts)
           if (!rawText.trim()) continue
-          const entry = truncateVerbatimUserMsg(rawText, recentUserPerMsg, userMsgs[i].info.id)
-          if (!entry) continue
-          const cost = Token.estimate(entry)
+          const messageID = userMsgs[i].info.id
+          let entry = truncateVerbatimUserMsg(rawText, recentUserPerMsg, messageID)
+          let cost = Token.estimate(entry)
+          // A recovery pointer uses the section budget even when the
+          // per-message verbatim cap is too small for the elision marker.
+          if (!entry || cost > remaining) {
+            entry = `[User input omitted. Use history around message_id=${messageID}, then get(part_id).]`
+            cost = Token.estimate(entry)
+          }
           if (remaining - cost < 0) break
           recentUserEntries.unshift(entry)
           remaining -= cost
