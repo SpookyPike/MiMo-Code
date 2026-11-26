@@ -209,20 +209,35 @@ export function formatContextUsage(usage: ReturnType<typeof contextUsage>, missi
   ]
 }
 
-const MIMO_PROCESS = /(?:^|[\/\s])(mimo|mimo-embedding|mimo-embedding-experiment)(?:\s|$)/
+// The EXECUTABLE decides, not the command line: `tmux new-session -A -s mimo` carries a
+// standalone `mimo` token and was counted as a server before this.
+const MIMO_EXE = /^(mimo|mimo\.real|mimo-legacy|mimo-exp|mimo-embedding|mimo-embedding-experiment)$/
+// Linux reports CLK_TCK as 100 on every kernel this harness runs on; /proc/<pid>/stat
+// field 22 is in those ticks.
+const CLK_TCK = 100
 
-/**
- * Start time of the running mimo process that most likely owns the reported session,
- * or undefined when none is detectable. The harness loads its configuration once at
- * startup, so a long-lived server can be using a snapshot that predates the file this
- * command just read.
- *
- * Deliberately the OLDEST across every agent on the box, with no attempt to guess which
- * one serves this session: a cwd preference silently masked a stale server in another
- * project whenever the matching process happened to have started after the config write.
- * The claim the line makes is about any running server, so it must be measured that way.
- * Silence means no running server predates the config — not that every server is current.
- */
+function bootTimeMs(): number | undefined {
+  try {
+    const match = /^btime\s+(\d+)$/m.exec(readFileSync("/proc/stat", "utf8"))
+    return match ? Number(match[1]) * 1000 : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Exact start time from /proc/<pid>/stat field 22, which is ticks since boot. */
+function startedAtMs(pid: string, bootMs: number): number | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
+    // The comm field is parenthesised and may contain spaces, so split after the LAST ')'.
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ")
+    const starttime = Number(fields[19])
+    return Number.isFinite(starttime) ? bootMs + (starttime / CLK_TCK) * 1000 : undefined
+  } catch {
+    return undefined
+  }
+}
+
 export function runningServers(procRoot = "/proc"): number[] {
   let pids: string[]
   try {
@@ -230,20 +245,20 @@ export function runningServers(procRoot = "/proc"): number[] {
   } catch {
     return []
   }
+  const bootMs = bootTimeMs()
+  if (bootMs === undefined) return []
   const starts: number[] = []
   for (const pid of pids) {
     if (Number(pid) === process.pid) continue
-    let cmdline: string
+    let exe: string
     try {
-      cmdline = readFileSync(path.join(procRoot, pid, "cmdline"), "utf8").replace(/\0/g, " ").trim()
+      exe = path.basename(realpathSync(path.join(procRoot, pid, "exe")))
     } catch {
       continue
     }
-    if (!MIMO_PROCESS.test(cmdline)) continue
-    try {
-      // procfs stamps the directory at process creation, which is the start time.
-      starts.push(statSync(path.join(procRoot, pid)).mtimeMs)
-    } catch {}
+    if (!MIMO_EXE.test(exe)) continue
+    const started = startedAtMs(pid, bootMs)
+    if (started !== undefined) starts.push(started)
   }
   return starts
 }
