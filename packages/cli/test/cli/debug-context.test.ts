@@ -9,7 +9,7 @@ import {
   configStaleness,
   contextUsage,
   formatContextUsage,
-  runningServerStartMs,
+  runningServers,
   formatRebuildLine,
   formatSessionLine,
   localModel,
@@ -236,25 +236,30 @@ test("applies --pure before the read-only command resolves config", async () => 
   }
 })
 
-test("warns when the config on disk is newer than the running server", () => {
+test("warns when the config on disk is newer than a running server", () => {
   const hour = 3_600_000
   const started = 1_000 * hour
   // newer by 8.5h — the case measured on this machine: a budget added after startup
-  expect(configStaleness({ configMtimeMs: started + 8.5 * hour, serverStartedAtMs: started })).toBe(
-    "config              changed 8.5h after the running server started — these figures are the file's, " +
-      "not the server's; restart to apply it",
+  expect(configStaleness({ configMtimeMs: started + 8.5 * hour, serverStarts: [started] })).toBe(
+    "config              changed 8.5h after the oldest running server started — 1 server holds an older snapshot; " +
+      "these figures are the file's, not theirs; restart to apply it",
   )
-  // older, equal, or unknown: nothing to say
-  expect(configStaleness({ configMtimeMs: started - hour, serverStartedAtMs: started })).toBeUndefined()
-  expect(configStaleness({ configMtimeMs: started, serverStartedAtMs: started })).toBeUndefined()
-  expect(configStaleness({ configMtimeMs: undefined, serverStartedAtMs: started })).toBeUndefined()
-  expect(configStaleness({ configMtimeMs: started + hour, serverStartedAtMs: undefined })).toBeUndefined()
+  // two stale servers are named as two
+  expect(configStaleness({ configMtimeMs: started + hour, serverStarts: [started, started + 1] })).toContain(
+    "2 servers hold an older snapshot",
+  )
+  // a server that started AFTER the config is not stale
+  expect(configStaleness({ configMtimeMs: started - hour, serverStarts: [started] })).toBeUndefined()
+  expect(configStaleness({ configMtimeMs: started, serverStarts: [started] })).toBeUndefined()
+  expect(configStaleness({ configMtimeMs: undefined, serverStarts: [started] })).toBeUndefined()
+  expect(configStaleness({ configMtimeMs: started + hour, serverStarts: [] })).toBeUndefined()
+  expect(configStaleness({ configMtimeMs: started + hour, serverStarts: undefined })).toBeUndefined()
   // sub-hour gaps read in minutes rather than "0.0h"
-  expect(configStaleness({ configMtimeMs: started + 90_000, serverStartedAtMs: started })).toContain("changed 2m after")
+  expect(configStaleness({ configMtimeMs: started + 90_000, serverStarts: [started] })).toContain("changed 2m after")
 })
 
 test("cannot report a running server when the process table is unreadable", () => {
-  expect(runningServerStartMs("/nonexistent-proc")).toBeUndefined()
+  expect(runningServers("/nonexistent-proc")).toEqual([])
 })
 
 test("a config path resolves to a file that exists", () => {
