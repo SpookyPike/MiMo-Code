@@ -302,10 +302,10 @@ const InfoSchema = Schema.Struct({
             description: "Token cap for §11 Open notes section of checkpoint.md (writer-side budget validation). Default: 800.",
           }),
           recent_user: Schema.optional(NonNegativeInt).annotate({
-            description: "Token cap for the recent user input section (verbatim user messages from the live DB, FIFO eviction). Default: 16000. Set 0 to disable.",
+            description: "Token cap for recent user input (FIFO eviction). One recovery pointer for the newest request can be included outside this cap. Default: 16000. Set 0 to disable.",
           }),
           recent_user_per_msg: Schema.optional(PositiveInt).annotate({
-            description: "Per-message cap for verbatim input. If the elision marker cannot fit, a recovery pointer uses the recent user input section budget. Default: 2000.",
+            description: "Per-message cap for verbatim input. If the elision marker cannot fit, a recovery pointer can stand in for the message. Default: 2000.",
           }),
         }),
       ).annotate({

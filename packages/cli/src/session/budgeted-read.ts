@@ -31,13 +31,31 @@ function shortWarning(budgetTokens: number) {
   return Token.estimate("…") <= budgetTokens ? "…" : ""
 }
 
-function truncatePlain(fullText: string, filePath: string, budgetTokens: number, totalTokens: number) {
+type ReadInput = { fullText: string; fileBytes: number; bomBytes: number }
+
+async function readInput(filePath: string): Promise<ReadInput | undefined> {
+  const bytes = await Bun.file(filePath).bytes().catch(() => undefined)
+  if (!bytes) return undefined
+  const bomBytes = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0
+  return { fullText: new TextDecoder().decode(bytes), fileBytes: bytes.length, bomBytes }
+}
+
+function shellPath(filePath: string) {
+  return "'" + filePath.replaceAll("'", "'\\''") + "'"
+}
+
+function truncatePlain(input: ReadInput, filePath: string, budgetTokens: number, totalTokens: number) {
+  const { fullText, fileBytes, bomBytes } = input
   const hint = truncationHint(filePath, budgetTokens, totalTokens)
-  const fileArgument = JSON.stringify(filePath)
+  const fileArgument = shellPath(filePath)
+  const canResumeByByte = Buffer.byteLength(fullText, "utf8") + bomBytes === fileBytes
   const render = (prefix: string) => {
-    // The read tool resumes by line. Re-read a partially retained line.
-    const offset = prefix.split("\n").length + (fullText[prefix.length] === "\n" ? 1 : 0)
-    return prefix + hint + `read(${fileArgument}, offset=${offset}) for the rest.`
+    // The read tool clips long lines. Use a one-based byte offset, including
+    // any BOM removed when decoding. Re-read the file if decoding changed its size.
+    const command = canResumeByByte
+      ? `tail -c +${Buffer.byteLength(prefix, "utf8") + bomBytes + 1} < ${fileArgument}`
+      : `cat < ${fileArgument}`
+    return prefix + hint + `Run \`${command}\` for ${canResumeByByte ? "the rest" : "full content"}.`
   }
   const fits = (prefix: string) => Token.estimate(render(prefix)) <= budgetTokens
   if (!fits("")) return shortWarning(budgetTokens)
@@ -48,11 +66,12 @@ export async function readBudgeted(
   filePath: string,
   budgetTokens: number,
 ): Promise<BudgetedReadResult | undefined> {
-  const fullText = await Bun.file(filePath).text().catch(() => undefined as string | undefined)
-  if (fullText === undefined) return undefined
+  const input = await readInput(filePath)
+  if (!input) return undefined
+  const { fullText } = input
   const totalTokens = Token.estimate(fullText)
   if (totalTokens <= budgetTokens) return { text: fullText, truncated: false, totalTokens }
-  return { text: truncatePlain(fullText, filePath, budgetTokens, totalTokens), truncated: true, totalTokens }
+  return { text: truncatePlain(input, filePath, budgetTokens, totalTokens), truncated: true, totalTokens }
 }
 
 type Section = {
@@ -95,17 +114,18 @@ export async function readBudgetedSectionAware(
   filePath: string,
   budgetTokens: number,
 ): Promise<BudgetedReadResult | undefined> {
-  const fullText = await Bun.file(filePath).text().catch(() => undefined as string | undefined)
-  if (fullText === undefined) return undefined
+  const input = await readInput(filePath)
+  if (!input) return undefined
+  const { fullText } = input
   const totalTokens = Token.estimate(fullText)
   if (totalTokens <= budgetTokens) return { text: fullText, truncated: false, totalTokens }
 
   const { preamble, sections } = parseSections(fullText)
   if (!sections.length) {
-    return { text: truncatePlain(fullText, filePath, budgetTokens, totalTokens), truncated: true, totalTokens }
+    return { text: truncatePlain(input, filePath, budgetTokens, totalTokens), truncated: true, totalTokens }
   }
 
-  const readHint = `read(${JSON.stringify(filePath)}) for full content.`
+  const readHint = `Run \`cat < ${shellPath(filePath)}\` for full content.`
   const hint = truncationHint(filePath, budgetTokens, totalTokens) + readHint
   const bodies = sections.map(() => "")
   const render = () =>

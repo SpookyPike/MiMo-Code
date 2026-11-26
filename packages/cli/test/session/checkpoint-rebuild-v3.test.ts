@@ -42,7 +42,7 @@ const it = testEffect(
 )
 
 describe("renderRebuildContext v3", () => {
-  it.live("keeps a recovery pointer when the verbatim cap is one token", () =>
+  it.live("keeps a recovery pointer when both recent input caps are one token", () =>
     provideTmpdirInstance(
       () =>
         Effect.gen(function* () {
@@ -71,7 +71,7 @@ describe("renderRebuildContext v3", () => {
           expect(text).toContain(`history around message_id=${messageID}, then get(part_id)`)
           expect(text).not.toContain("Preserve this request.")
         }),
-      { outsideGit: true, config: { checkpoint: { push_caps: { recent_user_per_msg: 1 } } } },
+      { outsideGit: true, config: { checkpoint: { push_caps: { recent_user: 1, recent_user_per_msg: 1 } } } },
     ),
   )
 

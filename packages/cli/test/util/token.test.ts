@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { createHash } from "node:crypto"
 import { truncateVerbatimUserMsg } from "../../src/session/checkpoint"
 import * as Token from "../../src/util/token"
 
@@ -67,6 +68,28 @@ describe("util.token.estimate", () => {
 
   test("returns 0 for empty string", () => {
     expect(Token.estimate("")).toBe(0)
+  })
+
+  const attachment = Buffer.concat(
+    Array.from({ length: 12 }, (_, i) => createHash("sha256").update("example attachment " + i).digest()),
+  ).toString("base64")
+
+  // Pin the signed error measured against cl100k_base for these inputs.
+  test.each([
+    { name: "512-character base64 attachment", input: attachment, reference: 366, measuredError: 0 },
+    { name: "mixed Latin, Cyrillic, and CJK", input: "StatusГотово日本語OK: проверь路径.txt", reference: 15, measuredError: 2 },
+  ])("records the cl100k_base error for $name", ({ input, reference, measuredError }) => {
+    expect(Token.estimate(input) - reference).toBe(measuredError)
+  })
+
+  test("estimates a 2 MB mixed-alphanumeric run in under 450 ms", () => {
+    const input = "a1".repeat(1_000_000)
+    Token.estimate(input.slice(0, 1024))
+    const start = performance.now()
+    const tokens = Token.estimate(input)
+    const elapsed = performance.now() - start
+    expect(tokens).toBe(2_000_000)
+    expect(elapsed).toBeLessThan(450)
   })
 })
 
