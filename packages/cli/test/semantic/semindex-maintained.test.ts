@@ -58,6 +58,9 @@ async function invokeRaw(command: "build" | "update", indexRoot = home, dbPath =
       SEMINDEX_DB: dbPath,
       SEMINDEX_OLLAMA: `http://127.0.0.1:${server.port}`,
       SEMINDEX_MODEL: "test/model",
+      // Split the bodies out of the metadata: the fixture has no installed helper to
+      // stay compatible with, and the default layout is the split one.
+      MIMOCODE_SEMINDEX_HELPER: "",
     },
     stdout: "pipe",
     stderr: "pipe",
@@ -70,15 +73,31 @@ async function generation(corpus = "memory") {
   return (await readFile(join(home, `${corpus}.current`), "utf8")).trim()
 }
 
+async function bodiesOf(directory: string, corpus: string) {
+  const table = join(directory, `${corpus}.text.npy`)
+  if (!(await Bun.file(table).exists())) return null
+  const header = new Uint8Array(await readFile(table))
+  const headerLength = header[8] | (header[9] << 8)
+  const start = 10 + headerLength
+  const view = new DataView(header.buffer, header.byteOffset + start)
+  const count = (header.length - start) / 8
+  const offsets = Array.from({ length: count }, (_, index) => Number(view.getBigInt64(index * 8, true)))
+  const blob = await readFile(join(directory, `${corpus}.text`))
+  return (index: number) => blob.subarray(offsets[index], offsets[index + 1]).toString("utf8")
+}
+
 async function metadata(id: string, corpus = "memory") {
-  return JSON.parse(await readFile(join(home, "generations", corpus, id, `${corpus}.json`), "utf8")) as Array<{
-    text: string
+  const directory = join(home, "generations", corpus, id)
+  const rows = JSON.parse(await readFile(join(directory, `${corpus}.json`), "utf8")) as Array<{
+    text?: string
     source: string
     session_id?: string
     message_id?: string
     kind?: string
     time?: number
   }>
+  const body = await bodiesOf(directory, corpus)
+  return body === null ? (rows as Array<typeof rows[0] & { text: string }>) : rows.map((row, index) => ({ ...row, text: body(index) }))
 }
 
 async function expectPrivateGeneration(id: string, corpus = "memory", indexRoot = home) {
@@ -118,6 +137,9 @@ test("maintained writer publishes incremental, empty, and deleted-source generat
   const built = await generation()
   await expectPrivateGeneration(built)
   expect(await metadata(built)).toHaveLength(1)
+  const published = JSON.parse(await readFile(join(home, "generations", "memory", built, "memory.json"), "utf8"))
+  expect(published[0]?.text).toBeUndefined()
+  expect((await metadata(built))[0]?.text).toContain("Original note")
   expect((await semanticLookup(source))[0]?.source).toBe(source)
 
   residentDigest = "changed-model-digest"

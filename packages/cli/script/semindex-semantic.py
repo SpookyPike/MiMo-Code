@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import sys
+import traceback
 import time
 import urllib.request
 import uuid
@@ -67,10 +68,40 @@ def model_digest(model, ollama):
     return digest_value
 
 
+class Bodies:
+    """Chunk text read by position, so a query parses ids and reads only its hits."""
+
+    def __init__(self, blob, offsets):
+        self.blob, self.offsets = blob, offsets
+        # Opened now: an update prunes the generation it replaced, and an open handle
+        # keeps these bytes readable even after the directory is gone.
+        self.stream = open(blob, "rb")
+
+    def __len__(self):
+        return max(0, len(self.offsets) - 1)
+
+    def __getitem__(self, index):
+        start, end = int(self.offsets[index]), int(self.offsets[index + 1])
+        self.stream.seek(start)
+        return self.stream.read(end - start).decode("utf-8")
+
+
+def bodies_of(genroot, corpus):
+    """The body blob beside a generation, or None when the bodies still live in meta."""
+    blob, table = genroot / f"{corpus}.text", genroot / f"{corpus}.text.npy"
+    if not (blob.exists() and table.exists()):
+        return None
+    offsets = np.load(table, allow_pickle=False, mmap_mode="r")
+    if offsets.dtype != np.int64 or offsets.ndim != 1:
+        raise ValueError("text offset table mismatch")
+    return Bodies(blob, offsets)
+
+
 def attest_unlocked(corpus, root):
     if corpus not in ("memory", "traj"):
         raise ValueError("invalid corpus")
     paths = [root / f"{corpus}.{ext}" for ext in ("npy", "json", "manifest.json")]
+    paths += [p for p in (root / f"{corpus}.text", root / f"{corpus}.text.npy") if p.exists()]
     before = [(p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ctime_ns, p.stat().st_ino) for p in paths]
     manifest = json.loads(paths[2].read_text())
     model = os.environ.get("SEMINDEX_MODEL", "embeddinggemma2")
@@ -85,10 +116,11 @@ def attest_unlocked(corpus, root):
     norms = np.linalg.norm(vectors, axis=1)
     if len(norms) and not np.allclose(norms, 1.0, atol=0.015):
         raise ValueError("index vectors are not normalized")
-    sample = [i for i, item in enumerate(meta) if isinstance(item.get("text"), str)][:3]
+    bodies = bodies_of(root, corpus)
+    sample = list(range(min(3, len(meta))))
     if not sample:
         raise ValueError("empty index")
-    phrases = [f"title: {str(meta[i].get('title') or meta[i].get('path') or meta[i].get('kind') or 'untitled')[:160]} | text: {meta[i]['text']}" for i in sample]
+    phrases = [f"title: {str(meta[i].get('title') or meta[i].get('path') or meta[i].get('kind') or 'untitled')[:160]} | text: {bodies[i] if bodies is not None else meta[i].get('text', '')}" for i in sample]
     ollama = os.environ.get("SEMINDEX_OLLAMA", "http://localhost:11434")
     resident_digest = model_digest(model, ollama)
     fresh = embed(phrases, model, ollama)
@@ -182,6 +214,15 @@ def attest(corpus, root):
 
 
 def search(request, root):
+    try:
+        return search_once(request, root)
+    except FileNotFoundError:
+        # Publishing a generation prunes the one it replaced. If that landed mid-read
+        # the pointer already names a generation that exists, so one retry is enough.
+        return search_once(request, root)
+
+
+def search_once(request, root):
     corpus = request.get("corpus")
     allowed = set(request.get("allowed", []))
     if corpus not in ("memory", "traj") or not allowed or len(allowed) > 200_000:
@@ -204,7 +245,9 @@ def search(request, root):
     # and the seal, never the inode, ctime or mtime: a copy or a restore rewrites those
     # without changing a byte, and treating that as corruption fails every query for good.
     # Owners who can alter the directory can bypass mode bits anyway.
-    for path in (meta_path, vector_path):
+    sealed = [meta_path, vector_path]
+    sealed += [p for p in (genroot / f"{corpus}.text", genroot / f"{corpus}.text.npy") if p.exists()]
+    for path in sealed:
         expected = manifest.get("file_stats", {}).get(path.name, {})
         actual = path.stat()
         if expected.get("size") is not None and expected["size"] != actual.st_size:
@@ -212,6 +255,7 @@ def search(request, root):
         if actual.st_mode & 0o222:
             raise ValueError("generation file is writable")
     meta = json.loads(meta_path.read_text())
+    bodies = bodies_of(genroot, corpus)
     vectors = np.load(vector_path, allow_pickle=False, mmap_mode="r")
     if vectors.dtype != np.float32 or len(meta) != len(vectors) or manifest.get("chunks") != len(meta) or vectors.ndim != 2 or vectors.shape[1] != 768:
         raise ValueError("index shape mismatch")
@@ -231,8 +275,9 @@ def search(request, root):
     order = np.argsort(-scores)[:min(max(1, min(int(request.get("limit", 8)), 50)), len(indices))]
     hits = []
     for rank, position in enumerate(order, 1):
-        item = rows[int(position)][1]
-        text, sig = item.get("text"), item.get("sig")
+        row, item = rows[int(position)]
+        text = bodies[row] if bodies is not None else item.get("text")
+        sig = item.get("sig")
         if not isinstance(text, str) or not isinstance(sig, str) or hashlib.sha1(text.encode()).hexdigest()[:12] != sig:
             continue
         hits.append({"source": item["source"], "text": text, "signature": sig, "rank": rank,
@@ -258,4 +303,7 @@ if __name__ == "__main__":
     try:
         main()
     except Exception:
+        # The caller reads stdout, so a failure has to leave a trace somewhere:
+        # an exit status alone made a broken query indistinguishable from no hits.
+        traceback.print_exc()
         sys.exit(1)

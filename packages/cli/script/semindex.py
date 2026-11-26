@@ -8,6 +8,7 @@ Incremental refresh re-embeds changed chunks and drops deleted/empty sources.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 try:
     import fcntl
@@ -321,6 +322,7 @@ def docs_lit(limit: int | None, known: dict[str, str] | None = None):
     ]
     if limit:
         pdfs = pdfs[:limit]
+    pending: list[Path] = []
     for path in pdfs:
         try:
             sig = file_sig(path)
@@ -329,23 +331,31 @@ def docs_lit(limit: int | None, known: dict[str, str] | None = None):
                 continue  # unchanged: skip the expensive pdftotext pass
         except OSError:
             continue
-        # pdftotext separates pages with a form feed, so page attribution is free
-        for page_number, page_text in enumerate(pdf_text(path).split("\f"), 1):
-            for index, piece in enumerate(chunk(page_text)):
-                out.append(
-                    (
-                        piece,
-                        {
-                            "title": path.name,
-                            "path": str(path),
-                            "source": str(path),
-                            "sig": hashlib.sha1(piece.encode()).hexdigest()[:12],
-                            "kind": "pdf",
-                            "page": page_number,
-                            "ordinal": index,
-                        },
+        pending.append(path)
+    # pdftotext is a subprocess per file, so the walk is I/O-bound: 198 library PDFs
+    # take ~40 s one at a time and ~8 s with a handful of threads. pool.map keeps the
+    # order, so the published chunk order does not depend on scheduling.
+    if pending:
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+            extracted = list(pool.map(pdf_text, pending))
+        for path, text in zip(pending, extracted):
+            # pdftotext separates pages with a form feed, so page attribution is free
+            for page_number, page_text in enumerate(text.split("\f"), 1):
+                for index, piece in enumerate(chunk(page_text)):
+                    out.append(
+                        (
+                            piece,
+                            {
+                                "title": path.name,
+                                "path": str(path),
+                                "source": str(path),
+                                "sig": hashlib.sha1(piece.encode()).hexdigest()[:12],
+                                "kind": "pdf",
+                                "page": page_number,
+                                "ordinal": index,
+                            },
+                        )
                     )
-                )
     pdf_stems = {path.stem for path in pdfs}
     # `docs/` is always indexed. SEMINDEX_LIT_MD_DIRS adds colon-separated roots
     # relative to LIT_ROOT, for repositories that keep documentation beside the
@@ -431,8 +441,60 @@ def paths(corpus: str, flat: bool = False) -> tuple[Path, Path, Path]:
     )
 
 
+class Texts:
+    """Chunk bodies, kept out of the metadata file and read one chunk at a time.
+
+    Every search and every update parses the metadata, so carrying the bodies inside
+    it made the cheap paths pay for the expensive one: a five-hit search parsed 30 MB
+    of text (207 MB across `search all`) to print five of them. The bodies now sit in
+    one concatenated blob beside an offset table, and a caller reads only what it
+    shows.
+    """
+
+    def __init__(self, blob: Path, offsets: np.ndarray):
+        self.blob, self.offsets = blob, offsets
+        # Opened now, not on first use: an update that publishes a new generation
+        # prunes the one it replaced, and an open handle keeps these bytes alive.
+        self.stream = blob.open("rb")
+
+    def __len__(self) -> int:
+        return max(0, len(self.offsets) - 1)
+
+    def __getitem__(self, index: int) -> str:
+        start, end = int(self.offsets[index]), int(self.offsets[index + 1])
+        self.stream.seek(start)
+        return self.stream.read(end - start).decode("utf-8")
+
+    def all(self) -> list[str]:
+        self.stream.seek(0)
+        data = self.stream.read()
+        return [data[int(start):int(end)].decode("utf-8")
+                for start, end in zip(self.offsets[:-1], self.offsets[1:])]
+
+
+def load_texts(corpus: str, pinned: tuple[Path, Path, Path] | None = None,
+               flat: bool = False) -> Texts | None:
+    """The body blob, or None for a generation published before bodies moved out."""
+    for attempt in (0, 1):
+        vector_path = (pinned[0] if pinned else paths(corpus, flat)[0])
+        blob, table = vector_path.parent / f"{corpus}.text", vector_path.parent / f"{corpus}.text.npy"
+        if not (blob.exists() or table.exists()):
+            return None
+        try:
+            offsets = np.load(table, allow_pickle=False, mmap_mode="r")
+            if offsets.dtype != np.int64 or offsets.ndim != 1:
+                raise ValueError("text offset table mismatch")
+            return Texts(blob, offsets)
+        except (FileNotFoundError, ValueError):
+            # An update prunes the generation it replaced; if that landed between the
+            # metadata read and here, the pointer already names the new one.
+            if attempt or pinned:
+                raise
+    raise ValueError("body blob unavailable")
+
+
 def load(corpus: str, pinned: tuple[Path, Path, Path] | None = None,
-         flat: bool = False) -> tuple[np.ndarray, list[dict]]:
+         flat: bool = False, with_text: bool = False) -> tuple[np.ndarray, list[dict]]:
     vector_path, meta_path, manifest_path = pinned if pinned else paths(corpus, flat)
     if not vector_path.exists():
         raise SystemExit(f"no index for {corpus}; run: semindex build {corpus}")
@@ -449,7 +511,10 @@ def load(corpus: str, pinned: tuple[Path, Path, Path] | None = None,
                 manifest.get("query_prefix") != "task-search-v1" or
                 manifest.get("chunker") != "semindex-chars-1200-150-v1"):
                 raise ValueError("index protocol mismatch")
-            for path in (vector_path, meta_path):
+            sealed = [vector_path, meta_path]
+            sealed += [p for p in (vector_path.parent / f"{corpus}.text",
+                                   vector_path.parent / f"{corpus}.text.npy") if p.exists()]
+            for path in sealed:
                 expected = manifest.get("file_stats", {}).get(path.name, {})
                 actual = path.stat()
                 # Identity is content, not the inode. A copy, a restore or a chmod
@@ -462,6 +527,13 @@ def load(corpus: str, pinned: tuple[Path, Path, Path] | None = None,
                     raise ValueError(f"generation file size changed: {path.name} {expected['size']} != {actual.st_size}")
                 if actual.st_mode & 0o222:
                     raise ValueError(f"generation file is writable: {path.name} {oct(actual.st_mode & 0o777)}")
+    if with_text:
+        bodies = load_texts(corpus, pinned, flat)
+        if bodies is not None:
+            if len(bodies) != len(meta):
+                raise ValueError("text blob does not match the metadata")
+            for item, body in zip(meta, bodies.all()):
+                item["text"] = body
     return vectors, meta
 
 
@@ -571,6 +643,28 @@ def unique_chunks(vectors: np.ndarray, meta: list[dict]) -> tuple[np.ndarray, li
     return vectors[mask], [item for item, kept in zip(meta, keep) if kept]
 
 
+def bodies_inline(corpus: str) -> bool:
+    """True while the installed helper still expects bodies inside the metadata.
+
+    The harness reads `semindex-semantic.py` from the build it is running, and that
+    copy takes `text` out of `<corpus>.json`. Publishing a split generation from this
+    checkout would make it silently return no hits, and the older writer — which knows
+    nothing about a sidecar — would republish a metadata file whose bodies it dropped.
+    So `memory` and `traj` keep the bodies inline until the installed helper is the one
+    that knows the blob; `lit` is read only by this CLI and splits immediately.
+    """
+    if corpus not in ("memory", "traj"):
+        return False
+    helper = os.environ.get("MIMOCODE_SEMINDEX_HELPER")
+    if not helper:
+        return False
+    try:
+        source = Path(helper).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    return "def bodies_of(" not in source
+
+
 def save(corpus: str, vectors: np.ndarray, meta: list[dict], extra: dict) -> None:
     if vectors.dtype != np.float32 or vectors.ndim != 2 or vectors.shape != (len(meta), 768):
         raise ValueError("invalid vector matrix")
@@ -594,13 +688,27 @@ def save(corpus: str, vectors: np.ndarray, meta: list[dict], extra: dict) -> Non
     # Keep unpublished files private too: staging may contain historical text.
     stage.mkdir(mode=0o700)
     vector_path, meta_path = stage / f"{corpus}.npy", stage / f"{corpus}.json"
+    blob_path, table_path = stage / f"{corpus}.text", stage / f"{corpus}.text.npy"
     manifest_path = stage / f"{corpus}.manifest.json"
     np.save(vector_path, vectors)
+    # The bodies leave the metadata here: one concatenated UTF-8 blob and an offset
+    # table, so a search or an update parses ids and paths only.
+    bodies = [item.pop("text", "") for item in meta]
+    split = not bodies_inline(corpus)
+    if split:
+        encoded = [body.encode("utf-8") for body in bodies]
+        offsets = np.zeros(len(encoded) + 1, dtype=np.int64)
+        offsets[1:] = np.cumsum([len(body) for body in encoded])
+        blob_path.write_bytes(b"".join(encoded))
+        np.save(table_path, offsets)
+    else:
+        for item, body in zip(meta, bodies):
+            item["text"] = body
     meta_path.write_text(json.dumps(meta, ensure_ascii=False))
-    vector_path.chmod(0o400)
-    meta_path.chmod(0o400)
-    fsync_path(vector_path)
-    fsync_path(meta_path)
+    artefacts = (vector_path, meta_path) + ((blob_path, table_path) if split else ())
+    for path in artefacts:
+        path.chmod(0o400)
+        fsync_path(path)
     model_digest = extra.get("model_digest") or resident_model_digest()
     manifest = {
         "corpus": corpus,
@@ -619,11 +727,10 @@ def save(corpus: str, vectors: np.ndarray, meta: list[dict], extra: dict) -> Non
         "chunker": "semindex-chars-1200-150-v1",
         **extra,
     }
-    names = [vector_path.name, meta_path.name]
-    manifest["provenance"] = {path.name: file_digest(path) for path in (vector_path, meta_path)}
+    manifest["provenance"] = {path.name: file_digest(path) for path in artefacts}
     manifest["file_stats"] = {path.name: {"size": path.stat().st_size, "mtime_ns": path.stat().st_mtime_ns,
                                           "ctime_ns": path.stat().st_ctime_ns, "inode": path.stat().st_ino,
-                                          "mode": path.stat().st_mode & 0o777} for path in (vector_path, meta_path)}
+                                          "mode": path.stat().st_mode & 0o777} for path in artefacts}
     manifest_path.write_text(json.dumps(manifest, indent=1))
     for name in [manifest_path.name]:
         (stage / name).chmod(0o400)
@@ -755,7 +862,7 @@ def update(corpus: str, sources: list[str] | None = None, drops: list[str] | Non
     model_digest = resident_model_digest()
     if manifest.get("model") != MODEL or manifest.get("model_digest") != model_digest:
         raise ValueError(f"{corpus}: resident embedding model changed; refusing mixed generation")
-    vectors, meta = load(corpus, (vector_path, meta_path, manifest_path))
+    vectors, meta = load(corpus, (vector_path, meta_path, manifest_path), with_text=True)
     # A generation published before duplicates were collapsed still carries them;
     # any run that loads it republishes it deduplicated instead of keeping them.
     repeats = duplicate_chunks(meta)
@@ -858,7 +965,11 @@ def update(corpus: str, sources: list[str] | None = None, drops: list[str] | Non
     if corpus == "traj":
         manifest_changed = manifest_changed or extra["watermark"] != manifest.get("watermark", 0)
 
-    if not fresh and not dropped and not migrated and not metadata_changed and not manifest_changed and not repeats:
+    # A generation published before the bodies moved out is republished once, so the
+    # layout follows the code without waiting for a full build.
+    layout_stale = not bodies_inline(corpus) and not (vector_path.parent / f"{corpus}.text.npy").exists()
+    if (not fresh and not dropped and not migrated and not metadata_changed and not manifest_changed
+            and not repeats and not layout_stale):
         print(f"{corpus}: already up to date ({len(meta)} chunks)")
         return
 
@@ -922,9 +1033,13 @@ def cmd_search(corpora: list[str], query: str, k: int, as_json: bool, kind: str 
         since_ms = int(time.mktime(time.strptime(since, "%Y-%m-%d")) * 1000)
     query_vector = embed_one(query)
 
-    hits: list[tuple[float, dict]] = []
+    # The metadata no longer carries chunk bodies, so a hit is (score, corpus,
+    # position) and only the k printed rows are read out of the blob.
+    hits: list[tuple[float, str, int, dict]] = []
+    bodies: dict[str, Texts | None] = {}
     for corpus in corpora:
         vectors, meta = load(corpus, flat=flat)
+        bodies[corpus] = load_texts(corpus, flat=flat)
         scores = vectors @ query_vector
         for index in top_indices(scores, max(k * 4, 20)):
             item = meta[index]
@@ -932,35 +1047,35 @@ def cmd_search(corpora: list[str], query: str, k: int, as_json: bool, kind: str 
                 continue
             if since_ms and item.get("time") and item["time"] < since_ms:
                 continue
-            hits.append((float(scores[index]), {**item, "corpus": corpus}))
-    hits.sort(key=lambda pair: -pair[0])
+            hits.append((float(scores[index]), corpus, int(index), item))
+    hits.sort(key=lambda hit: -hit[0])
     hits = hits[:k]
 
+    def body_of(corpus: str, index: int, item: dict) -> str:
+        blob = bodies.get(corpus)
+        return blob[index] if blob is not None else item.get("text", "")
+
     if as_json:
-        print(
-            json.dumps(
-                [
-                    {
-                        "score": round(score, 4),
-                        "corpus": item["corpus"],
-                        "title": title_of(item),
-                        "path": item.get("path"),
-                        "session_id": item.get("session_id"),
-                        "part_id": item.get("part_id"),
-                        "kind": item.get("kind"),
-                        "time": item.get("time"),
-                        "page": item.get("page"),
-                        "text": item["text"],
-                    }
-                    for score, item in hits
-                ],
-                ensure_ascii=False,
-            )
-        )
+        rows = [
+            {
+                "score": round(score, 4),
+                "corpus": corpus,
+                "title": title_of(item),
+                "path": item.get("path"),
+                "session_id": item.get("session_id"),
+                "part_id": item.get("part_id"),
+                "kind": item.get("kind"),
+                "time": item.get("time"),
+                "page": item.get("page"),
+                "text": body_of(corpus, index, item),
+            }
+            for score, corpus, index, item in hits
+        ]
+        print(json.dumps(rows, ensure_ascii=False))
         return
 
-    for rank, (score, item) in enumerate(hits, 1):
-        print(f"\n{rank}. [{score:.3f}] {title_of(item)}  ({item['corpus']})")
+    for rank, (score, corpus, index, item) in enumerate(hits, 1):
+        print(f"\n{rank}. [{score:.3f}] {title_of(item)}  ({corpus})")
         location = item.get("path") or (
             f"session {item.get('session_id')} part {item.get('part_id')}"
             if item.get("session_id")
@@ -969,7 +1084,7 @@ def cmd_search(corpora: list[str], query: str, k: int, as_json: bool, kind: str 
         if location:
             page = f" p.{item['page']}" if item.get("page") else ""
             print(f"   {location}{page}")
-        body = snippet(item["text"], full=full)
+        body = snippet(body_of(corpus, index, item), full=full)
         for line in body.splitlines():
             print(f"   {line}" if line.strip() else "   ")
 
@@ -1005,7 +1120,7 @@ def cmd_pages(query: str, k: int, as_json: bool, w_text: float, w_image: float,
     Default weights 0.5/0.5 come from 92 labelled queries split by paper: fused MRR@10
     0.592 against 0.571 for text alone, recall@5 0.70 against 0.65.
     """
-    vectors, meta = load("lit")
+    vectors, meta = load("lit", with_text=True)
     scores = vectors @ embed_one(query)
     text_pages: dict[tuple[str, int], tuple[float, dict]] = {}
     for index in top_indices(scores, 400):
