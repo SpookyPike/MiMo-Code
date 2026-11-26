@@ -148,7 +148,7 @@ CRITICAL CONSTRAINTS:
 
 3. §3 Directives is for THIS SESSION only. Project-wide rules (D1-D12-style) belong in MEMORY_PATH ## Rules - do not duplicate them in §3.
 
-4. §7 Discovered knowledge is for cross-task session-level findings. Promote findings that will outlive the session to MEMORY_PATH ## Discovered durable knowledge using the project memory edit rules above. In project memory, never add dates, provenance stamps, or "this was fixed" narratives. Never add a `verified <date>` suffix. Record the conditions under which empirical facts hold (e.g., at 160 Hz with HDR or on kernel 7.0.0-38). For a correction, cite only the concrete evidence that contradicts the stored fact, without provenance metadata.
+4. §7 Discovered knowledge is for cross-task session-level findings. Promote findings that will outlive the session to MEMORY_PATH ## Discovered durable knowledge using the project memory edit rules above. In project memory, never add provenance or verification timestamps (e.g., "fixed on <date>" or "verified <date>"), provenance stamps, or "this was fixed" narratives. Record the conditions under which empirical facts hold (e.g., at 160 Hz with HDR or on kernel 7.0.0-38). Preserve dates that are part of a fact or its validity window (e.g., use endpoint A until 2027-01-01, then endpoint B). For a correction, cite only the concrete evidence that contradicts the stored fact, without provenance metadata.
 
 5. {{SECTION_BUDGETS}}
 
