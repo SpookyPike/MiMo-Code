@@ -93,22 +93,41 @@ function pushSection(lines: string[], heading: string, body?: string, filePath?:
 /**
  * Truncate verbatim user input that exceeds per-message cap. Keeps head (~60%)
  * + tail (~30%) with an elision marker pointing at messageID for full recall
- * via history around then get(part_id); around returns summaries, not full text. ~4 chars/token approximation matches
- * Token.estimate.
+ * via history around then get(part_id).
  */
-function truncateVerbatimUserMsg(text: string, capTokens: number, messageID: string): string {
-  if (Token.estimate(text) <= capTokens) return text
-  // slice() cuts on UTF-16 code units, which can split a surrogate pair at the
-  // boundary; trim a dangling high surrogate off the head and a leading low
-  // surrogate off the tail so emoji / non-BMP chars don't render as garbage.
-  const head = text.slice(0, Math.floor(capTokens * 0.6) * 4).replace(/[\uD800-\uDBFF]$/, "")
-  const tail = text.slice(-Math.floor(capTokens * 0.3) * 4).replace(/^[\uDC00-\uDFFF]/, "")
-  const elidedTokens = Token.estimate(text) - Token.estimate(head) - Token.estimate(tail)
-  return [
-    head,
-    `[…elided ${elidedTokens} tokens; messageID=${messageID}; use the history tool with operation=around then get part_id to recover full content]`,
-    tail,
-  ].join("\n")
+export function truncateVerbatimUserMsg(text: string, capTokens: number, messageID: string): string {
+  const totalTokens = Token.estimate(text)
+  if (totalTokens === 0 || totalTokens <= capTokens) return text
+
+  const marker = (elidedTokens: number) =>
+    `[…elided ${elidedTokens} tokens; messageID=${messageID}; use the history tool with operation=around then get part_id to recover full content]`
+  const fullMarker = marker(totalTokens)
+  if (Token.estimate(fullMarker) > capTokens) return ""
+
+  const charsPerToken = text.length / totalTokens
+  const contentBudget = Math.max(0, capTokens - Token.estimate(`\n${fullMarker}\n`) - 1)
+  const headBudget = Math.floor(Math.min(capTokens * 0.6, (contentBudget * 2) / 3))
+  const tailBudget = Math.floor(Math.min(capTokens * 0.3, contentBudget / 3))
+
+  const fit = (slice: (length: number) => string, budget: number) => {
+    const edge = slice(Math.floor(budget * charsPerToken))
+    const tokens = Token.estimate(edge)
+    if (tokens <= budget) return { text: edge, tokens }
+
+    // Rescale once using the denser edge. If density varies within it, fall
+    // back to the estimator's upper bound of two tokens per UTF-16 code unit.
+    const shorter = slice(Math.floor((edge.length * Math.max(0, budget - 1)) / tokens))
+    const shorterTokens = Token.estimate(shorter)
+    if (shorterTokens <= budget) return { text: shorter, tokens: shorterTokens }
+    const safe = slice(Math.floor(budget / 2))
+    return { text: safe, tokens: Token.estimate(safe) }
+  }
+
+  // Slices use UTF-16 offsets. Trim any surrogate pair split at a cut.
+  const head = fit((length) => text.slice(0, length).replace(/[\uD800-\uDBFF]$/, ""), headBudget)
+  const tail = fit((length) => text.slice(text.length - length).replace(/^[\uDC00-\uDFFF]/, ""), tailBudget)
+  const result = [head.text, marker(totalTokens - head.tokens - tail.tokens), tail.text].join("\n")
+  return Token.estimate(result) <= capTokens ? result : fullMarker
 }
 
 /**
@@ -1450,6 +1469,7 @@ export const layer: Layer.Layer<
           const rawText = userMsgText(userMsgs[i].parts)
           if (!rawText.trim()) continue
           const entry = truncateVerbatimUserMsg(rawText, recentUserPerMsg, userMsgs[i].info.id)
+          if (!entry) continue
           const cost = Token.estimate(entry)
           if (remaining - cost < 0) break
           recentUserEntries.unshift(entry)

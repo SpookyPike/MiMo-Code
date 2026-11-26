@@ -6,7 +6,7 @@ import * as Tool from "./tool"
 import path from "path"
 import DESCRIPTION from "./bash.txt"
 import GPT_DESCRIPTION from "./bash.gpt.txt"
-import { Log } from "../util"
+import { Log, Token } from "../util"
 import { Instance } from "../project/instance"
 import { lazy } from "@/util/lazy"
 import { Language, type Node } from "web-tree-sitter"
@@ -797,6 +797,17 @@ export const BashTool = Tool.define(
         }),
       ).pipe(Effect.orDie)
 
+      if (sink) {
+        const stream = sink
+        yield* Effect.promise(
+          () =>
+            new Promise<void>((resolve) => {
+              stream.end(() => resolve())
+              stream.on("error", () => resolve())
+            }),
+        )
+      }
+
       const meta: string[] = []
       if (expired) {
         meta.push(
@@ -851,8 +862,20 @@ export const BashTool = Tool.define(
 
       if (cut && file) {
         const suffix = tail(raw, bytes - Buffer.byteLength(first, "utf-8")).text
-        const shown = Buffer.byteLength(first, "utf-8") + Buffer.byteLength(suffix, "utf-8")
-        output = `Warning: truncated output (original token count: ${Math.ceil(total / 4)})\n\n${first}\n…${Math.ceil((total - shown) / 4)} tokens truncated…\n${suffix}`
+        // The in-memory tail drops old chunks once output spills to disk.
+        const complete =
+          used === total
+            ? raw
+            : yield* fs.readFile(file).pipe(
+                Effect.map((data) => new TextDecoder("utf-8", { ignoreBOM: true }).decode(data)),
+                Effect.orElseSucceed(() => undefined),
+              )
+        if (complete != null) {
+          const removed = complete.slice(first.length, complete.length - suffix.length)
+          output = `Warning: truncated output (original token count: ${Token.estimate(complete)})\n\n${first}\n…${Token.estimate(removed)} tokens truncated…\n${suffix}`
+        } else {
+          output = `Warning: truncated output\n\n${first}\n…output truncated…\n${suffix}`
+        }
       }
 
       if (meta.length > 0) {
@@ -873,16 +896,6 @@ export const BashTool = Tool.define(
         output,
       })
       if (cut && file) output += `\n\nFull output saved to: ${file}`
-      if (sink) {
-        const stream = sink
-        yield* Effect.promise(
-          () =>
-            new Promise<void>((resolve) => {
-              stream.end(() => resolve())
-              stream.on("error", () => resolve())
-            }),
-        )
-      }
 
       return {
         title: input.description,
