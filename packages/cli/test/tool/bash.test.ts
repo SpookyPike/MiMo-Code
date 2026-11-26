@@ -8,7 +8,7 @@ import { Bus } from "../../src/bus"
 import * as BashInteractive from "../../src/tool/bash-interactive"
 import { BashTool, DEFAULT_MAX_OUTPUT_TOKENS } from "../../src/tool/bash"
 import { Instance } from "../../src/project/instance"
-import { Filesystem } from "../../src/util"
+import { Filesystem, Token } from "../../src/util"
 import { tmpdir } from "../fixture/fixture"
 import type { Permission } from "../../src/permission"
 import { Agent } from "../../src/agent/agent"
@@ -1558,7 +1558,7 @@ describe("tool.bash truncation", () => {
         )
         mustTruncate(result)
         expect(result.output).toContain(
-          `Warning: truncated output (original token count: ${Math.ceil(byteCount / 4)})`,
+          `Warning: truncated output (original token count: ${Token.estimate("a".repeat(byteCount))})`,
         )
         expect(result.output).toContain("tokens truncated…")
         expect(result.output).toMatch(/Full output saved to:\s+\S+/)
@@ -1566,7 +1566,13 @@ describe("tool.bash truncation", () => {
     })
   })
 
-  test("limits output by approximate tokens and appends the tool storage path", async () => {
+  test.each([
+    { name: "ASCII", unit: "a", repeats: 5000 },
+    { name: "Cyrillic", unit: " я", repeats: 2000 },
+  ])("reports token estimates for truncated $name output and saves the full text", async ({ unit, repeats }) => {
+    const raw = unit.repeat(repeats)
+    const code = `process.stdout.write(String.fromCodePoint(${[...unit].map((char) => char.codePointAt(0)).join(",")}).repeat(${repeats}))`
+    const command = `${PS.has(sh()) ? "& " : ""}${bin} -e ${evalarg(code)}`
     await Instance.provide({
       directory: projectRoot,
       fn: async () => {
@@ -1574,7 +1580,7 @@ describe("tool.bash truncation", () => {
         const result = await Effect.runPromise(
           bash.execute(
             {
-              command: fill("bytes", 5000),
+              command,
               description: "Generate output exceeding token limit",
               max_output_tokens: 100,
             },
@@ -1585,10 +1591,18 @@ describe("tool.bash truncation", () => {
 
         const filepath = (result.metadata as { outputPath?: string }).outputPath
         expect(filepath).toBeTruthy()
-        expect(result.output).toContain("Warning: truncated output (original token count: 1250)")
-        expect(result.output).toContain("tokens truncated…")
+        const warning = result.output.match(
+          /^Warning: truncated output \(original token count: (\d+)\)\n\n([^\n]*)\n…(\d+) tokens truncated…\n([^\n]*)/,
+        )
+        expect(warning).not.toBeNull()
+        const [, originalTokens, head, truncatedTokens, tail] = warning!
+        const removed = raw.slice(head.length, raw.length - tail.length)
+        expect(Number(originalTokens)).toBe(Token.estimate(raw))
+        expect(Number(truncatedTokens)).toBe(Token.estimate(removed))
+        expect(Number(originalTokens)).not.toBe(Math.ceil(raw.length / 4))
+        expect(Number(truncatedTokens)).not.toBe(Math.ceil(removed.length / 4))
         expect(result.output.endsWith(`Full output saved to: ${filepath}`)).toBe(true)
-        expect(await Filesystem.readText(filepath!)).toBe("a".repeat(5000))
+        expect(await Filesystem.readText(filepath!)).toBe(raw)
       },
     })
   })
