@@ -862,17 +862,10 @@ export const BashTool = Tool.define(
 
       if (cut && file) {
         const suffix = tail(raw, bytes - Buffer.byteLength(first, "utf-8")).text
-        // The in-memory tail drops old chunks once output spills to disk.
-        const complete =
-          used === total
-            ? raw
-            : yield* fs.readFile(file).pipe(
-                Effect.map((data) => new TextDecoder("utf-8", { ignoreBOM: true }).decode(data)),
-                Effect.orElseSucceed(() => undefined),
-              )
-        if (complete != null) {
-          const removed = complete.slice(first.length, complete.length - suffix.length)
-          output = `Warning: truncated output (original token count: ${Token.estimate(complete)})\n\n${first}\n…${Token.estimate(removed)} tokens truncated…\n${suffix}`
+        // Count only while the complete output is still in the bounded capture.
+        if (used === total) {
+          const removed = raw.slice(first.length, raw.length - suffix.length)
+          output = `Warning: truncated output (original token count: ${Token.estimate(raw)})\n\n${first}\n…${Token.estimate(removed)} tokens truncated…\n${suffix}`
         } else {
           output = `Warning: truncated output\n\n${first}\n…output truncated…\n${suffix}`
         }

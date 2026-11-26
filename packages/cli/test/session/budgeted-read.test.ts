@@ -1,8 +1,28 @@
 import { describe, test, expect } from "bun:test"
 import { readBudgeted, readBudgetedSectionAware } from "../../src/session/budgeted-read"
+import * as Token from "../../src/util/token"
 import * as fs from "fs/promises"
 import * as path from "path"
 import * as os from "os"
+
+test.each([
+  { name: "plain", read: readBudgeted, header: "" },
+  { name: "section-aware", read: readBudgetedSectionAware, header: "## Dense section\n" },
+])("$name reader fits a dense prefix and its warning within the budget", async ({ read, header }) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "budgeted-example-"))
+  try {
+    const file = path.join(dir, "example.md")
+    await fs.writeFile(file, header + " x".repeat(5000) + "a".repeat(100_000))
+    const result = await read(file, 2000)
+    expect(result?.truncated).toBe(true)
+    expect(result?.text).toContain("Truncated at ~2000 tokens")
+    expect(result?.text).toContain(" x".repeat(1000))
+    if (!header) expect(result?.text).toContain("offset=1)")
+    expect(Token.estimate(result!.text)).toBeLessThanOrEqual(2000)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
 
 describe("readBudgeted", () => {
   const tmpDir = os.tmpdir()
@@ -70,5 +90,23 @@ short
     await fs.writeFile(file, content)
     const result = await readBudgetedSectionAware(file, 100)
     expect(result?.text).toContain("- See checkpoint-lexer.md")
+  })
+
+  test("bounds the structure and warning when headers alone exceed the budget", async () => {
+    const file = path.join(tmpDir, "section-aware-large-structure.md")
+    await fs.writeFile(file, "## Header\n_instruction_\nBody\n".repeat(100))
+    const result = await readBudgetedSectionAware(file, 80)
+    expect(result?.text).toContain("Only structure shown")
+    expect(Token.estimate(result!.text)).toBeLessThanOrEqual(80)
+  })
+
+  test("honors a budget too small for the full warning", async () => {
+    const file = path.join(tmpDir, "section-aware-small-budget.md")
+    await fs.writeFile(file, "## Header\nBody")
+    for (const read of [readBudgeted, readBudgetedSectionAware]) {
+      const result = await read(file, 1)
+      expect(result?.truncated).toBe(true)
+      expect(Token.estimate(result!.text)).toBeLessThanOrEqual(1)
+    }
   })
 })

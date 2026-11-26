@@ -1,24 +1,49 @@
 const ASCII_WORD_BYTES_PER_TOKEN = 6
 const UNICODE_WORD_BYTES_PER_TOKEN = 4
+const CJK_BYTES_PER_TOKEN = 3
+const IDENTIFIER_PART_BYTES_PER_TOKEN = 10
+const HEX_LETTERS_PER_TOKEN = 2
 const SYMBOL_CODE_UNITS_PER_TOKEN = 2
 const EXTRA_SYMBOL_BYTES_PER_TOKEN = 1.5
 const DIGIT_BYTES_PER_TOKEN = 3
 const WHITESPACE_BYTES_PER_TOKEN = 16
 
-// Calibrated against cl100k_base on repository prose, code, JSON and emoji.
-// This estimates UTF-8 word and punctuation spans without modeling subword
-// merges, script-specific segmentation (such as CJK), or model vocabularies.
+const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
+const IDENTIFIER_BOUNDARY = /(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/
+
+// This approximates cl100k_base from spans and UTF-8 sizes. The general
+// Unicode weight undercounts CJK, so CJK gets a higher weight. That still
+// undercounts characters split into multiple tokens and overcounts merged
+// compounds. The estimate does not model vocabularies or subword merges.
 export function estimate(input: string) {
   if (!input) return 0
 
   // A single space usually merges with the following span.
-  const spans = / ?(?:([\p{L}\p{M}]+)|(\p{N}+)|([^\s\p{L}\p{M}\p{N}]+))|(\s+)/gu
+  const spans =
+    / ?(?:([\da-fA-F]{32,128})(?![\p{L}\p{M}\p{N}])|([\p{L}\p{M}]+)|(\p{N}+)|([^\s\p{L}\p{M}\p{N}]+))|(\s+)/gu
   let tokens = 0
   for (let match = spans.exec(input); match; match = spans.exec(input)) {
-    const [, word, digits, symbols, whitespace] = match
+    const [, hex, letters, digits, symbols, whitespace] = match
+    const word = letters || (hex && !/\d/.test(hex) ? hex : undefined)
     if (word) {
       const bytes = Buffer.byteLength(word, "utf8")
-      tokens += Math.max(1, bytes / (bytes === word.length ? ASCII_WORD_BYTES_PER_TOKEN : UNICODE_WORD_BYTES_PER_TOKEN))
+      if (bytes === word.length) {
+        if (/[a-z][A-Z]|[A-Z]{2}[a-z]/.test(word)) {
+          // A member-access dot commonly merges with the first identifier part.
+          if (match[0] === word && input[match.index - 1] === ".") tokens -= 1
+          for (const part of word.split(IDENTIFIER_BOUNDARY)) {
+            tokens += Math.max(1, part.length / IDENTIFIER_PART_BYTES_PER_TOKEN)
+          }
+        } else {
+          tokens += Math.max(1, bytes / ASCII_WORD_BYTES_PER_TOKEN)
+        }
+      } else {
+        tokens += Math.max(1, bytes / (CJK.test(word) ? CJK_BYTES_PER_TOKEN : UNICODE_WORD_BYTES_PER_TOKEN))
+      }
+    } else if (hex) {
+      for (const [run] of hex.matchAll(/\d+|[a-fA-F]+/g)) {
+        tokens += Math.ceil(run.length / (/^\d/.test(run) ? DIGIT_BYTES_PER_TOKEN : HEX_LETTERS_PER_TOKEN))
+      }
     } else if (digits) {
       tokens += Math.ceil(Buffer.byteLength(digits, "utf8") / DIGIT_BYTES_PER_TOKEN)
     } else if (whitespace) {

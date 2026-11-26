@@ -305,7 +305,7 @@ const InfoSchema = Schema.Struct({
             description: "Token cap for the recent user input section (verbatim user messages from the live DB, FIFO eviction). Default: 16000. Set 0 to disable.",
           }),
           recent_user_per_msg: Schema.optional(PositiveInt).annotate({
-            description: "Per-message cap inside recent user input section; oversized messages get head/tail truncation with messageID elision marker. Default: 2000.",
+            description: "Per-message cap for verbatim input. If the elision marker cannot fit, a recovery pointer uses the recent user input section budget. Default: 2000.",
           }),
         }),
       ).annotate({
