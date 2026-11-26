@@ -1547,7 +1547,7 @@ export function providerOptions(model: Provider.Model, options: { [x: string]: a
   return { [key]: options }
 }
 
-export function maxOutputTokens(model: Provider.Model): number {
+export function maxOutputTokens<M extends Pick<Provider.Model, "limit">>(model: M): number {
   return model.limit.output || DEFAULT_OUTPUT_TOKEN_LIMIT
 }
 

@@ -510,6 +510,7 @@ export interface Interface {
   readonly invalidateSource: () => Effect.Effect<void>
   readonly prepareModelRefresh: () => Effect.Effect<{ config: Info; commit: () => void } | undefined>
   readonly get: () => Effect.Effect<Info>
+  readonly getLocal: (ctx: Pick<InstanceContext, "directory" | "worktree">) => Effect.Effect<Info>
   readonly getGlobal: () => Effect.Effect<Info>
   readonly getConsoleState: () => Effect.Effect<ConsoleState>
   readonly update: (config: Info) => Effect.Effect<void>
@@ -687,8 +688,12 @@ export const layer = Layer.effect(
     })
 
     const loadInstanceState = Effect.fn("Config.loadInstanceState")(
-      function* (ctx: InstanceContext, modelsOnly = false) {
-        const auth = yield* authSvc.all().pipe(Effect.orDie)
+      function* (
+        ctx: Pick<InstanceContext, "directory" | "worktree">,
+        mode: "full" | "models" | "local" = "full",
+      ) {
+        const modelsOnly = mode !== "full"
+        const auth = mode === "local" ? {} : yield* authSvc.all().pipe(Effect.orDie)
 
         let result: Info = {}
         const consoleManagedProviders = new Set<string>()
@@ -866,9 +871,10 @@ export const layer = Layer.effect(
           log.debug("loaded custom config from MIMOCODE_CONFIG_CONTENT")
         }
 
-        const activeAccount = Option.getOrUndefined(
-          yield* accountSvc.active().pipe(Effect.catch(() => Effect.succeed(Option.none()))),
-        )
+        const activeAccount =
+          mode === "local"
+            ? undefined
+            : Option.getOrUndefined(yield* accountSvc.active().pipe(Effect.catch(() => Effect.succeed(Option.none()))))
         if (activeAccount?.active_org_id) {
           const accountID = activeAccount.id
           const orgID = activeAccount.active_org_id
@@ -1000,7 +1006,7 @@ export const layer = Layer.effect(
     const prepareModelRefresh = Effect.fn("Config.prepareModelRefresh")(function* () {
       if (!(yield* InstanceState.has(state))) return undefined
       const target = yield* InstanceState.get(state)
-      const fresh = yield* loadInstanceState(yield* InstanceState.context, true).pipe(Effect.orDie)
+      const fresh = yield* loadInstanceState(yield* InstanceState.context, "models").pipe(Effect.orDie)
       const next: Info = clone(target.config)
       for (const key of MODEL_KEYS) Object.assign(next, { [key]: fresh.config[key] })
       return {
@@ -1076,6 +1082,7 @@ export const layer = Layer.effect(
       invalidateSource: () => invalidateGlobal,
       prepareModelRefresh,
       get,
+      getLocal: (ctx) => loadInstanceState(ctx, "local").pipe(Effect.map((state) => state.config), Effect.orDie),
       getGlobal,
       getConsoleState,
       update,

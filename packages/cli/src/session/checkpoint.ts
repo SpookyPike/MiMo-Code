@@ -36,7 +36,7 @@ import {
   globalMemoryPath,
   migrateProjectMemory,
 } from "./checkpoint-paths"
-import { readBudgeted, readBudgetedSectionAware } from "./budgeted-read"
+import { readRebuildFiles } from "./rebuild-files"
 import { computeLastMessageInfo, type LastMessageInfo } from "./last-message-info"
 import { CHECKPOINT_TEMPLATE, MEMORY_TEMPLATE, NOTES_TEMPLATE, CHECKPOINT_SECTION_BUDGETS } from "./checkpoint-templates"
 import { adjustBoundaryForApiInvariants } from "./boundary"
@@ -1415,26 +1415,10 @@ export const layer: Layer.Layer<
       // Section data: tasks (SQL), session checkpoint (file), project memory (file).
       const tasks = yield* taskRegistry.list({ session_id: sessionID, include_terminal: true })
 
-      const checkpointResult = yield* Effect.promise(() =>
-        readBudgetedSectionAware(checkpointPath(sessionID), caps.checkpoint ?? 11_000),
-      )
-      const checkpointText = checkpointResult?.text ?? ""
-
       yield* Effect.promise(() => migrateProjectMemory(projectID))
-      const memoryResult = yield* Effect.promise(() =>
-        readBudgetedSectionAware(memoryPath(projectID), caps.memory ?? 10_000),
+      const { checkpoint: checkpointText, project: memoryText, notes: notesText, global: globalText } = yield* Effect.promise(
+        () => readRebuildFiles(cfg, sessionID, projectID),
       )
-      const memoryText = memoryResult?.text ?? ""
-
-      const notesResult = yield* Effect.promise(() =>
-        readBudgeted(notesPath(sessionID), caps.notes ?? 6000),
-      )
-      const notesText = notesResult?.text ?? ""
-
-      const globalResult = yield* Effect.promise(() =>
-        readBudgetedSectionAware(globalMemoryPath(), caps.global ?? 6000),
-      )
-      const globalText = globalResult?.text ?? ""
 
       const actors = yield* actorRegistry.listActive()
 

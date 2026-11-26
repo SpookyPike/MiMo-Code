@@ -1,0 +1,207 @@
+import { existsSync, realpathSync, statSync } from "node:fs"
+import { EOL } from "node:os"
+import path from "node:path"
+import { Effect } from "effect"
+import { AppFileSystem } from "@mimo-ai/shared/filesystem"
+import z from "zod"
+import { Config } from "@/config"
+import { Flag } from "@/flag/flag"
+import { ModelsDev } from "@/provider/models"
+import { ModelID, ProviderID } from "@/provider/schema"
+import { memoryPath } from "@/session/checkpoint-paths"
+import { Instruction } from "@/session/instruction"
+import { MessageV2 } from "@/session/message-v2"
+import { contextWindow } from "@/session/overflow"
+import { readRebuildFiles } from "@/session/rebuild-files"
+import { ProjectID } from "@/project/schema"
+import { SessionID } from "@/session/schema"
+import { Database } from "@/storage"
+import { openReadonly } from "@/storage/read-sqlite"
+import { estimate } from "@/util/token"
+import { cmd } from "../cmd"
+
+type WindowInput = Parameters<typeof contextWindow>[0]
+type Usage = MessageV2.Assistant["tokens"]
+
+export function contextUsage(input: { cfg: Config.Info; model?: WindowInput["model"]; usage?: Usage }) {
+  const limits = input.model ? contextWindow({ cfg: input.cfg, model: input.model }) : undefined
+  const window = limits?.hard || undefined
+  const effective = window == null ? undefined : limits?.effective
+  const trigger = window == null ? undefined : limits?.usable
+  const usage = input.usage
+  if (!usage) return { window, effective, trigger, last: undefined }
+  // Persisted usage splits cache and reasoning out of the provider's input and output totals.
+  const tokensIn = usage.input + usage.cache.read + usage.cache.write
+  const tokensOut = usage.output + usage.reasoning
+  const used = usage.total || tokensIn + tokensOut
+  return {
+    window,
+    effective,
+    trigger,
+    last: {
+      input: tokensIn,
+      cached: usage.cache.read,
+      output: tokensOut,
+      used,
+      remaining: trigger == null ? undefined : Math.max(0, trigger - used),
+    },
+  }
+}
+
+const SessionRow = z.object({ id: SessionID.zod, project_id: ProjectID.zod, directory: z.string() })
+const ModelRef = MessageV2.User.shape.model.pick({ providerID: true, modelID: true })
+const UsageRow = MessageV2.Assistant.pick({ providerID: true, modelID: true, agent: true, tokens: true })
+const ToolDescriptions = z.array(z.object({ description: z.string().optional() }))
+
+function parseJSON<T>(schema: z.ZodType<T>, value: unknown): T | undefined {
+  if (typeof value !== "string") return undefined
+  const parsed = schema.safeParse(JSON.parse(value))
+  return parsed.success ? parsed.data : undefined
+}
+
+function readSession(directory: string, worktree: string) {
+  if (Database.Path === ":memory:" || !existsSync(Database.Path)) return
+  const file = realpathSync(Database.Path)
+  const wal = statSync(file + "-wal", { throwIfNoEntry: false })
+  const shm = existsSync(file + "-shm")
+  // An ordinary read-only open can create WAL sidecars and update the WAL index.
+  const immutable = !wal || !shm
+  if (immutable && (wal?.size || existsSync(file + "-journal"))) return "unavailable" as const
+  const db = openReadonly(file, immutable ? "immutable" : "readonly_shm")
+  try {
+    db.get("BEGIN")
+    if (!db.get("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'session'")) return
+    const row = SessionRow.safeParse(
+      db.get(
+        `SELECT id, project_id, directory FROM session
+         WHERE directory IN (?, ?) AND parent_id IS NULL AND time_archived IS NULL
+         ORDER BY time_updated DESC, id DESC LIMIT 1`,
+        directory,
+        worktree,
+      ),
+    )
+    if (!row.success) return
+    const session = row.data
+    const modelRow = db.get(
+      `SELECT json_extract(data, '$.model') AS model, json_extract(data, '$.agent') AS agent FROM message
+       WHERE session_id = ? AND agent_id = 'main' AND json_extract(data, '$.role') = 'user'
+       ORDER BY time_created DESC, id DESC LIMIT 1`,
+      session.id,
+    ) as { model: string | null; agent: string | null } | null
+    const usageRow = db.get(
+      `SELECT data FROM message
+       WHERE session_id = ? AND agent_id = 'main' AND json_extract(data, '$.role') = 'assistant'
+         AND NOT coalesce(json_extract(data, '$.summary'), 0)
+         AND coalesce(json_extract(data, '$.tokens.total'), 0) + coalesce(json_extract(data, '$.tokens.input'), 0)
+           + coalesce(json_extract(data, '$.tokens.output'), 0) + coalesce(json_extract(data, '$.tokens.reasoning'), 0)
+           + coalesce(json_extract(data, '$.tokens.cache.read'), 0) + coalesce(json_extract(data, '$.tokens.cache.write'), 0) > 0
+       ORDER BY time_created DESC, id DESC LIMIT 1`,
+      session.id,
+    ) as { data: string } | null
+    const last = parseJSON(UsageRow, usageRow?.data)
+    const model = parseJSON(ModelRef, modelRow?.model) ?? last
+    const agent = modelRow?.agent ?? last?.agent
+    const snapshot = agent && db.get("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'session_prefix_snapshot'")
+      ? (db.get(
+          `SELECT snapshot.tools FROM session_prefix_snapshot AS snapshot
+           JOIN message AS watermark ON watermark.id = snapshot.watermark_message_id
+             AND watermark.session_id = snapshot.session_id
+           WHERE snapshot.session_id = ? AND snapshot.tools IS NOT NULL AND watermark.agent_id = 'main'
+             AND json_extract(watermark.data, '$.agent') = ?
+           ORDER BY snapshot.updated_at DESC LIMIT 1`,
+          session.id,
+          agent,
+        ) as { tools: string } | null)
+      : undefined
+    return { ...session, model, usage: last?.tokens, tools: parseJSON(ToolDescriptions, snapshot?.tools) }
+  } finally {
+    db.close()
+  }
+}
+
+function worktreeRoot(directory: string): string {
+  for (let dir = directory; ; dir = path.dirname(dir)) {
+    if (existsSync(path.join(dir, ".git"))) return dir
+    if (dir === path.dirname(dir)) return directory
+  }
+}
+
+async function localModel(cfg: Config.Info, model?: z.infer<typeof ModelRef>): Promise<WindowInput["model"] | undefined> {
+  if (!model && cfg.model) {
+    const [provider, ...id] = cfg.model.split("/")
+    if (provider && id.length) model = { providerID: ProviderID.make(provider), modelID: ModelID.make(id.join("/")) }
+  }
+  if (!model) return
+  const { providerID, modelID } = model
+  const configured = cfg.provider?.[providerID]?.models?.[modelID]
+  const catalog = (await ModelsDev.get())[providerID]?.models[configured?.id ?? modelID]
+  const limit = {
+    context: configured?.limit?.context ?? catalog?.limit.context ?? 0,
+    input: configured?.limit?.input ?? catalog?.limit.input,
+    output: configured?.limit?.output ?? catalog?.limit.output ?? 0,
+  }
+  return { id: modelID, providerID, limit }
+}
+
+async function rebuildSizes(cfg: Config.Info, session: z.infer<typeof SessionRow>) {
+  const project = memoryPath(session.project_id)
+  const projectFile = existsSync(project) ? project : path.join(path.dirname(project), "memory.md")
+  const files = await readRebuildFiles(cfg, session.id, session.project_id, projectFile)
+  return Object.entries(files).map(([label, body]) => `${count(estimate(body.trim()))} (${label})`).join(" + ")
+}
+
+const format = new Intl.NumberFormat("en-US")
+const count = (value: number) => format.format(value)
+
+export function formatContextUsage(usage: ReturnType<typeof contextUsage>, missing: string) {
+  const { window, effective, trigger, last } = usage
+  const modelUnavailable = "unavailable (model limit unknown)"
+  const formatLimit = (value?: number) => (value == null ? modelUnavailable : count(value))
+  const request = last
+    ? `input ${count(last.input)} / cached ${count(last.cached)} / output ${count(last.output)}` +
+      `   (used ${count(last.used)} / remaining before compaction ${formatLimit(last.remaining)})`
+    : missing
+  return [
+    `window              ${formatLimit(window)}`,
+    `effective           ${formatLimit(effective)}`,
+    `compaction trigger  ${formatLimit(trigger)}`,
+    `last request        ${request}`,
+  ]
+}
+
+export const ContextCommand = cmd({
+  command: "context",
+  describe: "show context-window usage for the current session",
+  async handler() {
+    const directory = process.cwd()
+    const worktree = worktreeRoot(directory)
+    const stored = readSession(directory, worktree)
+    const session = stored === "unavailable" ? undefined : stored
+    const ctx = { directory: session?.directory ?? directory, worktree }
+    const { cfg, instructions } = await Effect.runPromise(
+      Effect.gen(function* () {
+        const cfg = yield* Config.Service.use((svc) => svc.getLocal(ctx))
+        const paths = Flag.MIMOCODE_DISABLE_INSTRUCTIONS ? [] : yield* Instruction.localPaths(cfg, ctx)
+        const files = yield* Effect.forEach(paths, Instruction.readLocal, { concurrency: 8 })
+        return { cfg, instructions: files.reduce((sum, text) => sum + estimate(text), 0) }
+      }).pipe(Effect.provide(Config.defaultLayer), Effect.provide(AppFileSystem.defaultLayer)),
+    )
+    const [model, rebuild] = await Promise.all([
+      localModel(cfg, session?.model),
+      session ? rebuildSizes(cfg, session) : undefined,
+    ])
+    const usage = contextUsage({ cfg, model, usage: session?.usage })
+    const missing =
+      stored === "unavailable" ? "unavailable (session database)" : session ? "unavailable" : "unavailable (no session)"
+    const tools = session?.tools?.reduce((sum, tool) => sum + estimate(tool.description ?? ""), 0)
+    const toolDescriptions =
+      tools == null ? "tool descriptions unavailable (assembled per request)" : `${count(tools)} (tool descriptions)`
+    process.stdout.write(
+      [
+        ...formatContextUsage(usage, missing),
+        `rebuild dump        ${rebuild ?? missing}`,
+        `instructions        ${count(instructions)} (local instructions) + ${toolDescriptions}`,
+      ].join(EOL) + EOL,
+    )
+  },
+})

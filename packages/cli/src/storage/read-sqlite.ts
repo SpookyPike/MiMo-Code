@@ -7,4 +7,6 @@ export type ReadonlyDb = {
   close: () => void
 }
 
+export type ReadonlyMode = "immutable" | "readonly_shm"
+
 export { openReadonly } from "#read-sqlite"
