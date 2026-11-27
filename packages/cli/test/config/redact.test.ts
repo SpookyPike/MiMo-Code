@@ -139,6 +139,25 @@ test("projects providers without runtime credentials or model request options", 
   expect(provider.key).toBe(secret)
 })
 
+test("keeps a loopback provider's key, because the voice client must send it", async () => {
+  const catalog = await ModelsDev.get()
+  const provider = Provider.fromModelsDevProvider(catalog.openai)
+  const baseURL = "http://127.0.0.1:8765/v1"
+  provider.options = { apiKey: "local", baseURL }
+  const result = Provider.publicInfo(provider)
+  expect(result).not.toHaveProperty("key")
+  expect(result.options).toEqual({ hasCredentials: true, baseURL, apiKey: "local" })
+})
+
+test("still redacts a cloud provider's key even when the provider has one", async () => {
+  const catalog = await ModelsDev.get()
+  const provider = Provider.fromModelsDevProvider(catalog.openai)
+  provider.options = { apiKey: "sk-live-should-not-travel", baseURL: "https://api.example.test/v1" }
+  const result = Provider.publicInfo(provider)
+  expect(JSON.stringify(result)).not.toContain("sk-live-should-not-travel")
+  expect(result.options).toEqual({ hasCredentials: true, baseURL: "https://api.example.test" })
+})
+
 test("redacts the message and stack of an error that carries a resolved credential", () => {
   // SessionProcessor.halt logs these before `parse(e)` redacts anything, so this
   // is the expression that has to hold: an error thrown while fetching a signed
