@@ -22,6 +22,12 @@ Examples:
 THE EXCEPTION — `run` blocks the conversation; only for a tiny lookup that gates this very turn:
 {"operation":{"action":"run","subagent_type":"explore","description":"One tiny blocking lookup","prompt":"<full task>"}}
 
+**Reasoning level per call.** `actor models` prints every model with the levels it offers
+(`provider/model @ low,medium,high`). Pass `variant` on `spawn`/`run` to use one for that call
+only: it overrides the agent's own configured level, and it must be a level that model lists.
+Without `variant` an agent keeps its configured level, or inherits the parent turn's level when
+you also pass `model`.
+
 ## Operations (the `operation.action` field selects one)
 
 - spawn:  **THE DEFAULT.** Launch a subagent in the BACKGROUND; returns actor_id

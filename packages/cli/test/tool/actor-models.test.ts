@@ -1,4 +1,4 @@
-import { afterEach, describe, expect } from "bun:test"
+import { afterEach, describe, expect, test } from "bun:test"
 import { Effect, Layer } from "effect"
 import { Agent } from "../../src/agent/agent"
 import { Bus } from "../../src/bus"
@@ -10,7 +10,7 @@ import { Session } from "../../src/session"
 import { SessionCheckpoint } from "../../src/session/checkpoint"
 import { MessageID, type SessionID } from "../../src/session/schema"
 import { ModelID, ProviderID } from "../../src/provider/schema"
-import { ActorTool } from "../../src/tool/actor"
+import { ActorTool, resolveCallVariant, validateReasoningLevel } from "../../src/tool/actor"
 import { ActorRegistry } from "../../src/actor/registry"
 import { TaskRegistry } from "../../src/task/registry"
 import { ActorWaiter } from "../../src/actor/waiter"
@@ -45,6 +45,9 @@ const textModel = ProviderTest.model({
   id: ModelID.make("text-1"),
   providerID: ProviderID.make("acme"),
   name: "Text One",
+  // A model that declares reasoning levels, so the listing and the per-call
+  // `variant` resolution have something real to advertise and validate.
+  variants: { low: { reasoningEffort: "low" }, high: { reasoningEffort: "high" } },
   capabilities: {
     toolcall: true,
     attachment: false,
@@ -94,7 +97,7 @@ const inHouseInfo = ProviderTest.info(
 // Provider layer whose list() returns both providers. Only list() is
 // exercised by the models branch; the other methods keep the fake defaults.
 const twoModelProvider = ProviderTest.fake({
-  model: visionModel,
+  model: textModel,
   info: providerInfo,
   list: Effect.fn("TwoModelProvider.list")(() =>
     Effect.succeed({ [providerInfo.id]: providerInfo, [inHouseInfo.id]: inHouseInfo }),
@@ -204,4 +207,114 @@ describe("actor tool — models action", () => {
       }),
     ),
   )
+})
+
+describe("actor tool — reasoning level per call", () => {
+  it.live(
+    "models advertises each model's reasoning levels",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const chat = yield* sessions.create({ title: "chat" })
+        const def = yield* (yield* ActorTool).init()
+        const result = yield* def.execute({ operation: { action: "models" } }, ctxFor(chat.id))
+        expect(result.output).toContain(`${textRef} @ low,high`)
+        expect(result.output).toContain("--variant")
+      }),
+    ),
+  )
+
+})
+
+describe("actor tool — reasoning level validation", () => {
+  test("a level the model declares is accepted", () => {
+    expect(validateReasoningLevel("acme/text-1", "high", ["low", "high"])).toEqual({ ok: true, variant: "high" })
+  })
+
+  test("no level means no override, not an error", () => {
+    expect(validateReasoningLevel("acme/text-1", undefined, ["low"])).toEqual({ ok: true })
+  })
+
+  test("an unknown level fails and lists what the model does offer", () => {
+    const result = validateReasoningLevel("acme/text-1", "turbo", ["low", "high"])
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.error).toContain("does not offer the 'turbo' reasoning level")
+      expect(result.error).toContain("available: low, high")
+    }
+  })
+
+  test("a model with no levels says so instead of listing an empty set", () => {
+    const result = validateReasoningLevel("acme/text-1", "high", [])
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error).toContain("declares no levels")
+  })
+})
+
+describe("actor tool — which level a call actually uses", () => {
+  const model = { providerID: "acme", modelID: "text-1" }
+  const base = { model, offered: ["low", "high"] }
+
+  test("an explicit level wins over the agent's own and the parent's", () => {
+    const result = resolveCallVariant({
+      ...base,
+      explicit: "low",
+      agentVariant: "high",
+      modelOverridden: false,
+      agentHasModel: true,
+      parentVariant: "max",
+    })
+    expect(result).toEqual({ ok: true, variant: "low" })
+  })
+
+  test("without an explicit level the agent keeps its own, applied downstream", () => {
+    // Not passed through: SessionPrompt applies the agent's own level when none is given,
+    // and pinning it here would skip that resolution.
+    const result = resolveCallVariant({
+      ...base,
+      agentVariant: "high",
+      modelOverridden: false,
+      agentHasModel: true,
+      parentVariant: "low",
+    })
+    expect(result).toEqual({ ok: true })
+  })
+
+  test("a model override hands the decision to the parent turn", () => {
+    const result = resolveCallVariant({
+      ...base,
+      agentVariant: "high",
+      modelOverridden: true,
+      agentHasModel: true,
+      parentVariant: "low",
+    })
+    expect(result).toEqual({ ok: true, variant: "low" })
+  })
+
+  test("an inherited level the target model does not offer is dropped, not forced", () => {
+    const result = resolveCallVariant({
+      ...base,
+      modelOverridden: true,
+      agentHasModel: true,
+      parentVariant: "turbo",
+    })
+    expect(result).toEqual({ ok: true })
+  })
+
+  test("the same model always accepts the parent's level, offered or not", () => {
+    const result = resolveCallVariant({
+      ...base,
+      modelOverridden: true,
+      agentHasModel: true,
+      parentVariant: "turbo",
+      parentModel: { ...model },
+    })
+    expect(result).toEqual({ ok: true, variant: "turbo" })
+  })
+
+  test("an explicit level the resolved model does not declare fails", () => {
+    const result = resolveCallVariant({ ...base, explicit: "turbo", modelOverridden: false, agentHasModel: true })
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.error).toContain("does not offer the 'turbo'")
+  })
 })
