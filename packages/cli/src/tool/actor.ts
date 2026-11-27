@@ -102,6 +102,72 @@ export interface ActorPromptOps {
 
 const id = "actor"
 
+/**
+ * Validate a caller-chosen reasoning level against the levels the resolved model declares.
+ *
+ * Pure on purpose: the only thing that can regress silently here is a level that the model
+ * does not offer being accepted (the caller then believes an effort was applied when none
+ * was), so the decision and its message are testable without the actor graph.
+ */
+export function validateReasoningLevel(
+  ref: string,
+  explicit: string | undefined,
+  offered: string[],
+): { ok: true; variant?: string } | { ok: false; error: string } {
+  if (explicit === undefined) return { ok: true }
+  if (offered.includes(explicit)) return { ok: true, variant: explicit }
+  return {
+    ok: false,
+    error:
+      `${ref} does not offer the '${explicit}' reasoning level; ` +
+      (offered.length > 0 ? `available: ${offered.join(", ")}` : `this model declares no levels`),
+  }
+}
+
+/**
+ * Which reasoning level the child's turns actually use.
+ *
+ * The precedence is the whole feature, and every branch of it is reachable from the config:
+ * an explicit level wins, else the agent's own level stands, else the parent turn's level is
+ * inherited — but only across a model override, and only when the resolved model offers that
+ * exact level. Kept pure because a wiring bug here is invisible: the caller sees a successful
+ * spawn either way.
+ */
+export function resolveCallVariant(input: {
+  explicit?: string
+  agentVariant?: string
+  /** True when the caller passed `model`, which makes the child's model differ by intent. */
+  modelOverridden: boolean
+  agentHasModel: boolean
+  parentVariant?: string
+  parentModel?: { providerID: string; modelID: string }
+  model: { providerID: string; modelID: string }
+  /** Levels the resolved model declares. */
+  offered: string[]
+}): { ok: true; variant?: string } | { ok: false; error: string } {
+  const ref = `${input.model.providerID}/${input.model.modelID}`
+  if (input.explicit !== undefined) {
+    const checked = validateReasoningLevel(ref, input.explicit, input.offered)
+    return checked.ok ? checked : checked
+  }
+  // The agent's own level is applied downstream when nothing is passed here, so passing it
+  // would pin it to this call and skip that resolution. Leave it undefined.
+  const agentOwnsVariant = !!input.agentVariant && !input.modelOverridden && input.agentHasModel
+  if (agentOwnsVariant) return { ok: true }
+  if (!input.parentVariant) return { ok: true }
+  const sameModel =
+    !!input.parentModel &&
+    input.parentModel.providerID === input.model.providerID &&
+    input.parentModel.modelID === input.model.modelID
+  if (sameModel) return { ok: true, variant: input.parentVariant }
+  return input.offered.includes(input.parentVariant)
+    ? { ok: true, variant: input.parentVariant }
+    : { ok: true }
+}
+
+const VARIANT_PARAM_DESCRIPTION =
+  "(optional) Reasoning level for this call only, e.g. `low`, `high`, `max`. It must be one the chosen model offers — `actor models` prints each model's levels. Without it the agent keeps its configured variant, and with a `model` override it inherits the parent turn's level when the model offers the same one."
+
 const MODEL_PARAM_DESCRIPTION =
   "(optional) Model for this subagent: a model group name (e.g. ultra/standard/lite) or a literal provider/model (e.g. mimo-v2.5-pro). Overrides the agent's configured model; defaults to the agent's model, else the parent's. If no model_groups are configured, the tier names resolve to the default model. To discover valid provider/model values (e.g. a vision-capable model for image tasks), run `actor models` (or `actor models --vision`)."
 
@@ -183,6 +249,7 @@ export const ActorTool = Tool.define(
           .min(1)
           .optional()
           .describe(MODEL_PARAM_DESCRIPTION),
+        variant: z.string().min(1).optional().describe(VARIANT_PARAM_DESCRIPTION),
         timeout_ms: timeoutField,
         command: z.string().min(1).optional().describe("(optional) The command that triggered this task."),
         task_id: z
@@ -214,6 +281,7 @@ export const ActorTool = Tool.define(
           .min(1)
           .optional()
           .describe(MODEL_PARAM_DESCRIPTION),
+        variant: z.string().min(1).optional().describe(VARIANT_PARAM_DESCRIPTION),
         command: z.string().min(1).optional().describe("(optional) The command that triggered this task."),
         task_id: z
           .string()
@@ -567,12 +635,16 @@ export const ActorTool = Tool.define(
             : [...filtered].sort((a, b) => `${a.providerID}/${a.id}`.localeCompare(`${b.providerID}/${b.id}`))
           const limit = op.limit ?? 50
           const shown = ordered.slice(0, limit)
-          const lines = shown.map((m) => `${m.providerID}/${m.id}${m.capabilities.input.image ? " (vision)" : ""}`)
+          const lines = shown.map((m) => {
+            const levels = Object.keys(m.variants ?? {})
+            const vision = m.capabilities.input.image ? " (vision)" : ""
+            return `${m.providerID}/${m.id}${vision}${levels.length > 0 ? ` @ ${levels.join(",")}` : ""}`
+          })
           const header = op.vision ? `Vision-capable models` : `Available models`
           const more = ordered.length > shown.length ? `\n… and ${ordered.length - shown.length} more (raise --limit)` : ""
           const output = shown.length === 0
             ? (op.vision ? "No vision-capable models are configured. Configure a vision model or use an OCR tool." : "No models are configured.")
-            : `${header} (${shown.length} of ${ordered.length}):\n${lines.join("\n")}${more}\nPass any of these to actor --model.`
+            : `${header} (${shown.length} of ${ordered.length}):\n${lines.join("\n")}${more}\nPass any of these to actor --model, and any level after @ to --variant.`
           return { title: header, output, metadata: { count: shown.length, total: ordered.length, vision: !!op.vision } as Record<string, any> }
         }
 
@@ -636,19 +708,27 @@ export const ActorTool = Tool.define(
         // variant is passed). Otherwise inherit the parent turn's variant — as-is on the same
         // model, and on a different model only when that model offers the same level.
         // An explicit --model always counts as an override, even when it names the agent's own model.
-        const agentOwnsVariant = !!next.variant && !op.model && !!(next.model || next.modelRef)
-        const parentVariant = agentOwnsVariant ? undefined : msg.info.variant
-        let variant: string | undefined
-        if (parentVariant) {
-          const sameModel = model.providerID === msg.info.providerID && model.modelID === msg.info.modelID
-          if (sameModel) variant = parentVariant
-          else {
-            const target = yield* provider
-              .getModel(model.providerID, model.modelID)
-              .pipe(Effect.catchDefect(() => Effect.succeed(undefined)))
-            if (target?.variants?.[parentVariant]) variant = parentVariant
-          }
-        }
+        // The level is validated against the model actually resolved for this call: a level the
+        // model does not declare would otherwise be dropped silently and the caller would believe
+        // it was applied.
+        const target = yield* provider
+          .getModel(model.providerID, model.modelID)
+          .pipe(Effect.catchDefect(() => Effect.succeed(undefined)))
+        const resolved = resolveCallVariant({
+          explicit: op.variant,
+          agentVariant: next.variant,
+          modelOverridden: !!op.model,
+          agentHasModel: !!(next.model || next.modelRef),
+          parentVariant: msg.info.variant,
+          parentModel:
+            msg.info.providerID && msg.info.modelID
+              ? { providerID: msg.info.providerID, modelID: msg.info.modelID }
+              : undefined,
+          model: { providerID: model.providerID, modelID: model.modelID },
+          offered: Object.keys(target?.variants ?? {}),
+        })
+        if (!resolved.ok) return yield* Effect.fail(new Error(resolved.error))
+        const variant = resolved.variant
 
         // Validate task_id by reference at execute time (NOT in the schema, so a
         // bad value degrades instead of hard-failing the call). A malformed shape
