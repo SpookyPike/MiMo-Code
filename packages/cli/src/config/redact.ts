@@ -133,6 +133,21 @@ export function redactString(input: string): string {
   return ConfigMCP.redactString(pairs).replace(tokenPattern, () => presence(true))
 }
 
+/**
+ * A baseURL for a *client* that has to make the request, not for display.
+ *
+ * `redactBaseURL` keeps only the origin, which is right for a diagnostic but
+ * unusable by a caller: every OpenAI-compatible provider lives under `/v1`, so the
+ * TUI's voice client would POST to `/chat/completions` on the host root. This keeps
+ * the path, drops userinfo and query, and redacts what is left.
+ */
+export function clientBaseURL(input: string): string {
+  if (!input) return input
+  const url = URL.canParse(input) ? new URL(input) : undefined
+  if (!url || (url.protocol !== "http:" && url.protocol !== "https:")) return presence(input)
+  return redactString(`${url.origin}${url.pathname.replace(/\/+$/, "")}`)
+}
+
 export function redactBaseURL(input: string): string {
   if (!input) return input
   const url = URL.canParse(input) ? new URL(input) : undefined

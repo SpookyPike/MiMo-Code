@@ -3,7 +3,7 @@ import z from "zod"
 import os from "os"
 import fuzzysort from "fuzzysort"
 import { Config } from "../config"
-import { redactBaseURL, redactString } from "@/config/redact"
+import { clientBaseURL, redactBaseURL, redactString } from "@/config/redact"
 import { mapValues, mergeDeep, sortBy } from "remeda"
 import { NoSuchModelError, type Provider as SDK } from "ai"
 import { Log } from "../util"
@@ -1094,6 +1094,16 @@ export const Info = Schema.Struct({
   .pipe(withStatics((s) => ({ zod: zod(s) })))
 export type Info = Types.DeepMutable<Schema.Schema.Type<typeof Info>>
 
+/** A baseURL that never leaves this machine: its key is a formality, not a secret. */
+function isLoopbackURL(url: string): boolean {
+  try {
+    const host = new URL(url).hostname
+    return host === "127.0.0.1" || host === "::1" || host === "localhost" || host === "[::1]"
+  } catch {
+    return false
+  }
+}
+
 export function publicInfo(provider: Info): Omit<Info, "key"> {
   const baseURL = provider.options.baseURL
   const apiKey = provider.options.apiKey
@@ -1104,12 +1114,25 @@ export function publicInfo(provider: Info): Omit<Info, "key"> {
     env: [...provider.env],
     options: {
       hasCredentials: Boolean(provider.key || (typeof apiKey === "string" && apiKey)),
-      ...(typeof baseURL === "string" ? { baseURL: redactBaseURL(baseURL) } : {}),
+      ...(typeof baseURL === "string"
+        ? { baseURL: isLoopbackURL(baseURL) ? clientBaseURL(baseURL) : redactBaseURL(baseURL) }
+        : {}),
+      // A key for a loopback endpoint is not a credential boundary: the endpoint is
+      // this machine's own process, and the TUI's voice client has to send it to
+      // authenticate. Without it `/voice` answers "not authenticated" for every
+      // local STT shim. Cloud providers keep theirs redacted.
+      ...(typeof baseURL === "string" && isLoopbackURL(baseURL) && typeof apiKey === "string" && apiKey
+        ? { apiKey }
+        : {}),
     },
     models: mapValues(provider.models, (model) => ({
       id: model.id,
       providerID: model.providerID,
-      api: { id: model.api.id, npm: model.api.npm, url: redactBaseURL(model.api.url) },
+      api: {
+        id: model.api.id,
+        npm: model.api.npm,
+        url: isLoopbackURL(model.api.url) ? clientBaseURL(model.api.url) : redactBaseURL(model.api.url),
+      },
       name: redactString(model.name),
       family: model.family,
       capabilities: model.capabilities,
