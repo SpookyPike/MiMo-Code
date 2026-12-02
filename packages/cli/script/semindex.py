@@ -1026,8 +1026,57 @@ def top_indices(scores: np.ndarray, n: int) -> np.ndarray:
     return picked[np.argsort(-scores[picked])]
 
 
+def search_mask(meta: list[dict], kind: str | None, since_ms: int | None,
+                path_prefixes: tuple[str, ...] | None) -> np.ndarray | None:
+    """Keep-mask over chunks, or None when no filter was asked for.
+
+    A chunk without a timestamp cannot be excluded by `since`, and a chunk without a
+    path cannot satisfy a path prefix; those two cases are the whole subtlety here.
+    """
+    if not kind and not since_ms and not path_prefixes:
+        return None
+    count = len(meta)
+    keep = np.ones(count, dtype=bool)
+    if kind:
+        keep &= np.fromiter((item.get("kind") == kind for item in meta), dtype=bool, count=count)
+    if since_ms:
+        keep &= np.fromiter(
+            (not item.get("time") or item["time"] >= since_ms for item in meta), dtype=bool, count=count
+        )
+    if path_prefixes:
+        keep &= np.fromiter(
+            (str(item.get("path") or "").startswith(path_prefixes) for item in meta), dtype=bool, count=count
+        )
+    return keep
+
+
+def rank(vectors: np.ndarray, meta: list[dict], query_vector: np.ndarray, k: int,
+         kind: str | None = None, since_ms: int | None = None,
+         path_prefixes: tuple[str, ...] | None = None) -> list[tuple[float, int]]:
+    """Top-k (score, chunk index) pairs, filtered before selection rather than after.
+
+    The filter used to run on the k*4 candidates, so a filtered search returned fewer
+    than k hits whenever the pool ran out, and a matching chunk outside the pool was
+    lost. Masking the scores first costs one comparison per chunk and keeps the
+    candidate pool full. ponytail: masking reads every metadata row in Python (~25 ms
+    over 113k chunks); a columnar sidecar would make it free, worth it only if a
+    filtered search becomes the common path.
+    """
+    scores = vectors @ query_vector
+    keep = search_mask(meta, kind, since_ms, path_prefixes)
+    depth = max(k * 4, 20)
+    if keep is not None:
+        matched = int(keep.sum())
+        if not matched:
+            return []
+        scores = np.where(keep, scores, -np.inf)
+        depth = min(depth, matched)
+    return [(float(scores[index]), int(index)) for index in top_indices(scores, depth)]
+
+
 def cmd_search(corpora: list[str], query: str, k: int, as_json: bool, kind: str | None,
-               since: str | None, full: bool = False, flat: bool = False) -> None:
+               since: str | None, full: bool = False, flat: bool = False,
+               path_prefixes: tuple[str, ...] | None = None) -> None:
     since_ms = None
     if since:
         since_ms = int(time.mktime(time.strptime(since, "%Y-%m-%d")) * 1000)
@@ -1040,14 +1089,8 @@ def cmd_search(corpora: list[str], query: str, k: int, as_json: bool, kind: str 
     for corpus in corpora:
         vectors, meta = load(corpus, flat=flat)
         bodies[corpus] = load_texts(corpus, flat=flat)
-        scores = vectors @ query_vector
-        for index in top_indices(scores, max(k * 4, 20)):
-            item = meta[index]
-            if kind and item.get("kind") != kind:
-                continue
-            if since_ms and item.get("time") and item["time"] < since_ms:
-                continue
-            hits.append((float(scores[index]), corpus, int(index), item))
+        for score, index in rank(vectors, meta, query_vector, k, kind, since_ms, path_prefixes):
+            hits.append((score, corpus, index, meta[index]))
     hits.sort(key=lambda hit: -hit[0])
     hits = hits[:k]
 
@@ -1074,8 +1117,8 @@ def cmd_search(corpora: list[str], query: str, k: int, as_json: bool, kind: str 
         print(json.dumps(rows, ensure_ascii=False))
         return
 
-    for rank, (score, corpus, index, item) in enumerate(hits, 1):
-        print(f"\n{rank}. [{score:.3f}] {title_of(item)}  ({corpus})")
+    for position, (score, corpus, index, item) in enumerate(hits, 1):
+        print(f"\n{position}. [{score:.3f}] {title_of(item)}  ({corpus})")
         location = item.get("path") or (
             f"session {item.get('session_id')} part {item.get('part_id')}"
             if item.get("session_id")
@@ -1175,13 +1218,13 @@ def cmd_pages(query: str, k: int, as_json: bool, w_text: float, w_image: float,
         ], ensure_ascii=False))
         return
 
-    for rank, (score, key) in enumerate(fused, 1):
+    for position, (score, key) in enumerate(fused, 1):
         text_score = f"{text_pages[key][0]:.3f}" if key in text_pages else "   -  "
         image_score = f"{image_scores[key]:.3f}" if key in image_scores else "   -  "
         evidence = "text+image" if key in text_pages and key in image_scores else (
             "image" if key in image_scores else "text")
         head = f"text {text_pages[key][0]:.3f}" if w_image <= 0 else f"fused {score:.4f}"
-        print(f"\n{rank}. [{head}] p{key[1]} {Path(key[0]).name}")
+        print(f"\n{position}. [{head}] p{key[1]} {Path(key[0]).name}")
         print(f"   text {text_score}  image {image_score}  {evidence}")
         if key in text_pages:
             for line in snippet(text_pages[key][1]["text"], full=full).splitlines():
@@ -1297,8 +1340,10 @@ def main() -> None:
     search_parser.add_argument("query")
     search_parser.add_argument("-k", type=int, default=8)
     search_parser.add_argument("--json", action="store_true")
-    search_parser.add_argument("--kind", help="traj: user_text|assistant_text|summary_text|compaction")
+    search_parser.add_argument("--kind", help="traj: user_text|assistant_text|summary_text|compaction; lit: pdf|doc")
     search_parser.add_argument("--since", help="YYYY-MM-DD, traj only")
+    search_parser.add_argument("--path", action="append", default=None, metavar="PREFIX",
+                               help="restrict to chunks whose path starts with PREFIX (repeatable, OR)")
     search_parser.add_argument("--full", action="store_true", help="print the whole chunk, not a 700-char cut")
     search_parser.add_argument("--flat", action="store_true", help="read the legacy flat files, not the generation")
 
@@ -1346,6 +1391,7 @@ def main() -> None:
             args.since,
             args.full,
             args.flat,
+            tuple(args.path) if args.path else None,
         )
     elif args.command == "pages":
         cmd_pages(args.query, args.k, args.json, args.w_text, args.w_image, args.full)
