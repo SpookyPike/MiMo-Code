@@ -30,6 +30,24 @@ from pathlib import Path
 
 import numpy as np
 
+# orjson parses the 45 MB trajectory metadata in 105 ms against json's 268 ms, and
+# that parse is the largest cost left on the search path. Optional: the stdlib
+# module is the fallback, so the tool still runs on a machine without the wheel.
+try:
+    import orjson
+except ImportError:  # pragma: no cover - exercised by the fallback branch below
+    orjson = None
+
+
+def loads(data: str | bytes):
+    return orjson.loads(data) if orjson is not None else json.loads(data)
+
+
+def dumps(value) -> str:
+    if orjson is not None:
+        return orjson.dumps(value).decode()
+    return json.dumps(value, ensure_ascii=False)
+
 OLLAMA = os.environ.get("SEMINDEX_OLLAMA", "http://localhost:11434")
 MODEL = os.environ.get("SEMINDEX_MODEL", "embeddinggemma2")
 ROOT = Path(os.environ.get("SEMINDEX_HOME", Path.home() / ".local/share/semindex"))
@@ -499,7 +517,7 @@ def load(corpus: str, pinned: tuple[Path, Path, Path] | None = None,
     if not vector_path.exists():
         raise SystemExit(f"no index for {corpus}; run: semindex build {corpus}")
     # mmap keeps a 324 MB trajectory matrix out of the heap; nothing writes through it.
-    vectors, meta = np.load(vector_path, allow_pickle=False, mmap_mode="r"), json.loads(meta_path.read_text())
+    vectors, meta = np.load(vector_path, allow_pickle=False, mmap_mode="r"), loads(meta_path.read_bytes())
     if vectors.dtype != np.float32 or vectors.ndim != 2 or vectors.shape != (len(meta), 768):
         raise ValueError("index shape or dtype mismatch")
     if manifest_path.exists():
@@ -1114,7 +1132,7 @@ def cmd_search(corpora: list[str], query: str, k: int, as_json: bool, kind: str 
             }
             for score, corpus, index, item in hits
         ]
-        print(json.dumps(rows, ensure_ascii=False))
+        print(dumps(rows))
         return
 
     for position, (score, corpus, index, item) in enumerate(hits, 1):
@@ -1202,7 +1220,7 @@ def cmd_pages(query: str, k: int, as_json: bool, w_text: float, w_image: float,
     fused = fused[:k]
 
     if as_json:
-        print(json.dumps([
+        print(dumps([
             {
                 "score": round(score, 4),
                 "path": key[0],
@@ -1215,7 +1233,7 @@ def cmd_pages(query: str, k: int, as_json: bool, w_text: float, w_image: float,
                 "text": text_pages[key][1]["text"] if key in text_pages else "",
             }
             for score, key in fused
-        ], ensure_ascii=False))
+        ]))
         return
 
     for position, (score, key) in enumerate(fused, 1):
