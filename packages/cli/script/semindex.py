@@ -1071,14 +1071,15 @@ def search_mask(meta: list[dict], kind: str | None, since_ms: int | None,
 def rank(vectors: np.ndarray, meta: list[dict], query_vector: np.ndarray, k: int,
          kind: str | None = None, since_ms: int | None = None,
          path_prefixes: tuple[str, ...] | None = None) -> list[tuple[float, int]]:
-    """Top-k (score, chunk index) pairs, filtered before selection rather than after.
+    """Score-ordered candidates (up to max(k * 4, 20)), filtered before selection.
 
     The filter used to run on the k*4 candidates, so a filtered search returned fewer
     than k hits whenever the pool ran out, and a matching chunk outside the pool was
     lost. Masking the scores first costs one comparison per chunk and keeps the
-    candidate pool full. ponytail: masking reads every metadata row in Python (~25 ms
-    over 113k chunks); a columnar sidecar would make it free, worth it only if a
-    filtered search becomes the common path.
+    candidate pool full; the caller merges corpora and trims to k.
+    ponytail: masking reads every metadata row in Python (~25 ms over 113k chunks); a
+    columnar sidecar would make it free, worth it only if a filtered search becomes
+    the common path.
     """
     scores = vectors @ query_vector
     keep = search_mask(meta, kind, since_ms, path_prefixes)
@@ -1361,7 +1362,8 @@ def main() -> None:
     search_parser.add_argument("--kind", help="traj: user_text|assistant_text|summary_text|compaction; lit: pdf|doc")
     search_parser.add_argument("--since", help="YYYY-MM-DD, traj only")
     search_parser.add_argument("--path", action="append", default=None, metavar="PREFIX",
-                               help="restrict to chunks whose path starts with PREFIX (repeatable, OR)")
+                               help="restrict to chunks whose path starts with PREFIX (repeatable, OR); "
+                                    "chunks with no path are excluded")
     search_parser.add_argument("--full", action="store_true", help="print the whole chunk, not a 700-char cut")
     search_parser.add_argument("--flat", action="store_true", help="read the legacy flat files, not the generation")
 
