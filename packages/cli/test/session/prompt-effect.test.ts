@@ -7,6 +7,7 @@ import { dynamicTool, jsonSchema, type Tool as AITool } from "ai"
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import { ResumeTestHooks } from "../../src/session/resume-test-hooks"
+import * as fs from "node:fs/promises"
 import path from "path"
 import { Agent as AgentSvc } from "../../src/agent/agent"
 import { Bus } from "../../src/bus"
@@ -7465,3 +7466,172 @@ for (const boundary of ["snapshot", "language"] as const) {
       expect(next.parts.filter(p => p.type === "text").map(p => p.text)).toEqual(["NEXT_TURN_OK"])
     }), { git: true, config: providerCfg }), 45000)
 }
+
+// ---- /goal deterministic checks ----
+//
+// `/goal check=<id> -- <condition>` decides the stop with a user-owned
+// executable instead of the transcript judge. These drive the main runLoop
+// through SessionPrompt.command and read what the real check recorded, so a
+// passing assertion cannot come from a simulated exit status.
+
+const goalCheckDir = path.join(Global.Path.config, "goal-checks")
+
+/** Install a real executable goal check; the caller removes it again. */
+async function installGoalCheck(body: string) {
+  await fs.mkdir(goalCheckDir, { recursive: true })
+  const name = `goal-check-${Math.random().toString(36).slice(2)}`
+  const file = path.join(goalCheckDir, name)
+  await fs.writeFile(file, body)
+  await fs.chmod(file, 0o755)
+  return { name, remove: () => fs.rm(file, { force: true }) }
+}
+
+/** Record every `session.goal` event the gate publishes for one session. */
+function observeGoalEvents(sessionID: SessionID) {
+  const seen: Array<{
+    goal?: { condition: string; check?: string }
+    lastVerdict?: { ok: boolean; reason: string; error?: boolean; attempt: number }
+  }> = []
+  const observe = ({ payload: event }: GlobalEvent) => {
+    if (event.type === "session.goal" && event.properties.sessionID === sessionID) seen.push(event.properties)
+  }
+  GlobalBus.on("event", observe)
+  return { seen, stop: () => GlobalBus.off("event", observe) }
+}
+
+unix(
+  "checked_goal_uses_real_exit: a failing check re-enters the run, then passing it completes",
+  () =>
+    provideTmpdirServer(
+      Effect.fnUntraced(function* ({ dir, llm }) {
+        const prompt = yield* SessionPrompt.Service
+        const sessions = yield* Session.Service
+        const chat = yield* sessions.create({ title: "Checked goal" })
+        const check = yield* Effect.promise(() =>
+          installGoalCheck(
+            [
+              "#!/bin/sh",
+              'if [ -f .fixture-check-pass ]; then echo "second run" >> .fixture-check-log; exit 0; fi',
+              "touch .fixture-check-pass",
+              'echo "first run" >> .fixture-check-log',
+              'echo "2 tests failed" >&2',
+              "exit 1",
+            ].join("\n"),
+          ),
+        )
+        yield* Effect.addFinalizer(() => Effect.promise(check.remove))
+
+        yield* llm.text("all tests pass")
+        yield* llm.text("fixed; all tests pass now")
+
+        yield* prompt.command({
+          sessionID: chat.id,
+          command: "goal",
+          arguments: `check=${check.name} -- the fixture verifier passes`,
+          model: `${ref.providerID}/${ref.modelID}`,
+        })
+
+        // The fixture's own record: exit 1 first, exit 0 after it changed state.
+        const log = yield* Effect.promise(() => Bun.file(path.join(dir, ".fixture-check-log")).text())
+        expect(log).toBe("first run\nsecond run\n")
+
+        // Two provider calls: the working turn, then the check-driven re-entry.
+        // The loop stopped on the passing check, so the goal is gone.
+        expect(yield* llm.calls).toBe(2)
+        const msgs = yield* sessions.messages({ sessionID: chat.id })
+        const reentry = msgs.filter(
+          (m) => m.info.role === "user" && m.parts.some((p) => p.type === "text" && p.text.includes("Your goal is not yet satisfied")),
+        )
+        expect(reentry).toHaveLength(1)
+        expect(JSON.stringify(reentry[0]?.parts)).toContain("2 tests failed")
+        const assistants = msgs.filter((m) => m.info.role === "assistant")
+        expect(assistants.at(-1)?.parts.some((p) => p.type === "text" && p.text === "fixed; all tests pass now")).toBe(true)
+      }),
+      { git: true, config: providerCfg },
+    ),
+  30_000,
+)
+
+unix(
+  "checked_goal_makes_no_judge_request: a passing check completes without the transcript judge",
+  () =>
+    provideTmpdirServer(
+      Effect.fnUntraced(function* ({ llm }) {
+        const prompt = yield* SessionPrompt.Service
+        const sessions = yield* Session.Service
+        const chat = yield* sessions.create({ title: "Checked goal" })
+        const check = yield* Effect.promise(() => installGoalCheck("#!/bin/sh\nexit 0\n"))
+        yield* Effect.addFinalizer(() => Effect.promise(check.remove))
+        const events = observeGoalEvents(chat.id)
+        yield* Effect.addFinalizer(() => Effect.sync(events.stop))
+
+        yield* llm.text("all tests pass")
+        yield* prompt.command({
+          sessionID: chat.id,
+          command: "goal",
+          arguments: `check=${check.name} -- the fixture verifier passes`,
+          model: `${ref.providerID}/${ref.modelID}`,
+        })
+
+        // Exactly one request: the working turn. The judge is a second request
+        // whose system prompt names the hook — a deterministic check never
+        // produces it.
+        const hits = yield* llm.hits
+        expect(hits).toHaveLength(1)
+        expect(hits.filter((hit) => JSON.stringify(hit.body).includes("stop-condition hook"))).toHaveLength(0)
+        expect(events.seen.some((event) => event.lastVerdict?.ok === true)).toBe(true)
+        expect(events.seen.at(-1)?.goal).toBeUndefined()
+      }),
+      { git: true, config: providerCfg },
+    ),
+  30_000,
+)
+
+unix(
+  "check_error_keeps_goal_unresolved: a missing check allows the stop and survives to the next turn",
+  () =>
+    provideTmpdirServer(
+      Effect.fnUntraced(function* ({ llm }) {
+        const prompt = yield* SessionPrompt.Service
+        const sessions = yield* Session.Service
+        const chat = yield* sessions.create({ title: "Broken goal check" })
+        const id = `goal-check-missing-${Math.random().toString(36).slice(2)}`
+        const events = observeGoalEvents(chat.id)
+        yield* Effect.addFinalizer(() => Effect.sync(events.stop))
+
+        yield* llm.text("done")
+        yield* llm.text("still done")
+        yield* prompt.command({
+          sessionID: chat.id,
+          command: "goal",
+          arguments: `check=${id} -- the fixture verifier passes`,
+          model: `${ref.providerID}/${ref.modelID}`,
+        })
+
+        // Allowed the stop: one model call, no judge, no synthetic re-entry.
+        expect(yield* llm.calls).toBe(1)
+        const msgs = yield* sessions.messages({ sessionID: chat.id })
+        expect(
+          msgs.some((m) => m.parts.some((p) => p.type === "text" && p.text.includes("Your goal is not yet satisfied"))),
+        ).toBe(false)
+        const errors = () => events.seen.filter((event) => event.lastVerdict?.error === true)
+        expect(errors()).toHaveLength(1)
+        expect(errors()[0]?.lastVerdict?.reason).toContain("check not found")
+        // Verification error, not a verdict: the goal is retained.
+        expect(errors()[0]?.goal?.check).toBe(id)
+
+        // Retained for the next turn: its stop re-runs the check.
+        yield* prompt.prompt({
+          sessionID: chat.id,
+          agent: "build",
+          model: ref,
+          parts: [{ type: "text", text: "continue" }],
+        })
+        expect(yield* llm.calls).toBe(2)
+        expect(errors()).toHaveLength(2)
+        expect(errors()[1]?.goal?.check).toBe(id)
+      }),
+      { git: true, config: providerCfg },
+    ),
+  30_000,
+)

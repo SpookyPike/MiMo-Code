@@ -276,6 +276,19 @@ export function buildLoopStreakReminderText(threshold: number): string {
 const MAX_GOAL_REACT = 12
 
 /**
+ * Parse the deterministic-check form of `/goal`: `check=<id> -- <condition>`.
+ * Undefined for the prose form, which the transcript judge handles. The id is
+ * validated by the caller against Goal.checkID before it can reach a path.
+ */
+function goalCheck(input: string): { id: string; condition: string } | undefined {
+  const match = /^check=(\S+)(?:\s+--\s*([\s\S]*))?$/.exec(input)
+  if (!match) return undefined
+  const id = match[1]!
+  const condition = match[2]?.trim() ?? ""
+  return { id, condition: condition || `check ${id}` }
+}
+
+/**
  * Number of consecutive finished assistant steps with an identical action
  * signature that trips the repeated-step nudge. Three in a row is a strong
  * signal the model is stuck repeating itself rather than making progress.
@@ -4665,41 +4678,72 @@ NOTE: At any point in time through this workflow you should feel free to ask the
 
 
         // Goal stop-condition gate (main agent only). Before honoring a stop,
-        // an independent judge model reads the transcript and decides whether
-        // the active goal is satisfied. Not satisfied → inject the judge's
-        // reason as a synthetic user turn and signal the caller to keep working
-        // (return true). This is the main-loop analogue of actor.preStop ReAct
-        // re-entry, which only fires for spawned actors. fail-open on any judge
-        // error so a flaky judge can never trap the user.
+        // the active goal is decided — by its user-owned check executable when
+        // it names one, otherwise by an independent judge model that reads the
+        // transcript. Not satisfied → inject the reason as a synthetic user turn
+        // and signal the caller to keep working (return true). This is the
+        // main-loop analogue of actor.preStop ReAct re-entry, which only fires
+        // for spawned actors. fail-open on any judge error so a flaky judge can
+        // never trap the user.
         const goalGate = Effect.fn("SessionPrompt.goalGate")(function* (lastUser: MessageV2.User) {
           if ((agentID ?? "main") !== "main") return false
           const active = yield* goal.get(sessionID)
           if (!active) return false
 
-          const transcriptMsgs = yield* MessageV2.filterCompactedEffect(sessionID, {
-            contextFrom: session.contextFrom,
-            contextWatermark: session.contextWatermark,
-            agentID: "main",
-          })
-          // Anchor the verdict to the assistant turn the judge just evaluated, so
-          // the TUI can render a per-turn marker the user can trace back to.
-          const judgedMessageID = transcriptMsgs.findLast((m) => m.info.role === "assistant")?.info.id
-          const verdict = yield* goal
-            .evaluate({
-              condition: active.condition,
-              msgs: transcriptMsgs,
-              model: lastUser.model,
+          // Anchors the verdict to the assistant turn it evaluated, so the TUI
+          // can render a per-turn marker the user can trace back to. A check
+          // verdict has no judged turn: nothing was judged.
+          let judgedMessageID: MessageID | undefined
+          let verdict: Goal.Verdict & { judgeFailed?: true }
+          if (active.check) {
+            // Deterministic path: the executable decides, so neither the
+            // transcript nor a second model request is loaded here — that is
+            // the whole point of naming a check.
+            const cwd = (yield* InstanceState.context).directory
+            const first = yield* goal.check({ id: active.check, cwd })
+            // One bounded retry: a transient launch failure should not reach the
+            // user as a verdict.
+            const result = first.result === "error" ? yield* goal.check({ id: active.check, cwd }) : first
+            if (result.result === "error") {
+              // Verification error. Allow this stop — a broken check must not
+              // trap the run — but retain the goal so the next stop re-checks it.
+              yield* slog.warn("goal check error; goal stays unresolved", {
+                sessionID,
+                check: active.check,
+                evidence: result.evidence,
+              })
+              yield* bus.publish(Goal.Event.Updated, {
+                sessionID,
+                goal: { condition: active.condition, check: active.check },
+                lastVerdict: { ok: false, reason: result.evidence, attempt: active.react, error: true },
+              })
+              return false
+            }
+            verdict = { ok: result.result === "pass", reason: result.evidence }
+          } else {
+            const transcriptMsgs = yield* MessageV2.filterCompactedEffect(sessionID, {
+              contextFrom: session.contextFrom,
+              contextWatermark: session.contextWatermark,
+              agentID: "main",
             })
-            .pipe(
-              Effect.catch((err) =>
-                Effect.gen(function* () {
-                  yield* slog.warn("goal judge failed; allowing stop", { error: String(err) })
-                  return { ok: true, reason: "judge error", judgeFailed: true } as Goal.Verdict & {
-                    judgeFailed: true
-                  }
-                }),
-              ),
-            )
+            judgedMessageID = transcriptMsgs.findLast((m) => m.info.role === "assistant")?.info.id
+            verdict = yield* goal
+              .evaluate({
+                condition: active.condition,
+                msgs: transcriptMsgs,
+                model: lastUser.model,
+              })
+              .pipe(
+                Effect.catch((err) =>
+                  Effect.gen(function* () {
+                    yield* slog.warn("goal judge failed; allowing stop", { error: String(err) })
+                    return { ok: true, reason: "judge error", judgeFailed: true } as Goal.Verdict & {
+                      judgeFailed: true
+                    }
+                  }),
+                ),
+              )
+          }
 
           if (verdict.ok || verdict.impossible) {
             yield* slog.info("goal satisfied; allowing stop", {
@@ -4742,7 +4786,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           yield* slog.info("goal not satisfied; re-entering", { sessionID, attempt: count })
           yield* bus.publish(Goal.Event.Updated, {
             sessionID,
-            goal: { condition: active.condition },
+            goal: { condition: active.condition, check: active.check },
             lastVerdict: { ...verdict, attempt: count, messageID: judgedMessageID },
           })
           const reentry = yield* sessions.updateMessage({
@@ -4766,7 +4810,9 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             text: [
               "<system-reminder>",
               `Your goal is not yet satisfied: "${active.condition}".`,
-              "A judge reviewed the transcript and reported what is still missing:",
+              active.check
+                ? `The check \`${active.check}\` still fails:`
+                : "A judge reviewed the transcript and reported what is still missing:",
               verdict.reason,
               "Keep working toward the goal. Do not stop until it is genuinely met or impossible.",
               "</system-reminder>",
@@ -6844,7 +6890,9 @@ NOTE: At any point in time through this workflow you should feel free to ask the
       // /goal — set or clear a session-level stop-condition goal. The condition
       // text itself becomes the prompt for this turn (the working agent starts
       // pursuing it immediately); the main runLoop then refuses to stop until
-      // the judge says it's satisfied. See session/goal.ts.
+      // the goal is satisfied. `/goal check=<id> -- <condition>` names a
+      // user-owned executable as the stop decision instead of the judge. See
+      // session/goal.ts.
       if (input.command === Command.Default.GOAL) {
         const condition = input.arguments.trim()
         if (condition === "" || condition === "clear" || condition === "reset") {
@@ -6857,7 +6905,24 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             noReply: true,
           })
         }
-        yield* goal.set(input.sessionID, condition)
+        const check = goalCheck(condition)
+        if (check && !Goal.checkID.test(check.id)) {
+          return yield* prompt({
+            sessionID: input.sessionID,
+            messageID: input.messageID,
+            agent: agentName,
+            parts: [
+              {
+                type: "text",
+                text: `Goal not set: invalid check id "${check.id}". Use a bare executable name (letters, digits, ".", "_", "-") from the goal-checks directory.`,
+                synthetic: true,
+              },
+            ],
+            noReply: true,
+          })
+        }
+        if (check) yield* goal.set(input.sessionID, check.condition, check.id)
+        else yield* goal.set(input.sessionID, condition)
       }
 
       // /rebuild — manually rebuild the conversation context ON THE SPOT,
