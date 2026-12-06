@@ -7,6 +7,8 @@ import path from "path"
 import { evalScript } from "../../src/workflow/sandbox"
 import { Agent } from "../../src/agent/agent"
 import { Truncate, Tool } from "../../src/tool"
+import { DEFAULT_MAX_OUTPUT_TOKENS } from "../../src/tool/bash"
+import { Token } from "../../src/util"
 import { ToolScriptTool, renderToolScriptDeclarations, viewExecSubtools, type ExecSubPartSnapshot } from "../../src/tool/tool-script"
 import { RecoverableError } from "../../src/tool/recoverable"
 import { toolScriptRegistry, TOOL_SCRIPT_EXCLUDED } from "../../src/tool/tool-script-ref"
@@ -511,6 +513,31 @@ describe("exec", () => {
     expect((result.metadata.sub_parts as ExecSubPartSnapshot[]).length).toBe(60)
   })
 
+  test("exec_aggregate_has_its_own_cap", async () => {
+    // Each nested result is well inside the shell budget and the returned value
+    // is far below MAX_RESULT_BYTES, so every individual limit passes — only
+    // their SUM crosses the inline ceiling. That sum is what the model reads.
+    const payload = "a".repeat(20_000)
+    const defs = [fakeDef("echo", async () => payload)]
+    const result = await runToolScript(
+      `const rs = await Promise.all([tools.echo({}), tools.echo({}), tools.echo({})])
+       return rs.map((r) => r.output).join(String.fromCharCode(10))`,
+      defs,
+    )
+
+    expect(result.metadata.status).toBe("completed")
+    expect(Token.estimate(result.output)).toBeLessThanOrEqual(Truncate.MAX_OUTPUT_TOKENS_CEILING)
+    // Status and recovery path survive the cap.
+    expect(result.output).toStartWith('<exec status="completed">')
+    expect(result.output).toContain("</exec>")
+    const file = result.output.match(/Full output saved to: (\S+)/)?.[1]
+    expect(file).toBeTruthy()
+    const saved = await fs.readFile(file!, "utf8")
+    expect(saved.startsWith('<exec status="completed">')).toBe(true)
+    expect(saved.split(payload).length - 1).toBe(3)
+    expect(saved.endsWith("</exec>")).toBe(true)
+  })
+
   test("max_tool_calls lowers the call budget and the error names the limit", async () => {
     const defs = [fakeDef("ping", async () => "pong")]
     const result = await runToolScript(
@@ -640,7 +667,7 @@ return r.output;`,
     ]))
   })
 
-  test("exec_command defaults yield_time_ms and max_output_tokens to 10000", async () => {
+  test("exec_command shares the shell default and forwards the caller's cap", async () => {
     const parameters = z.object({
       command: z.string(),
       timeout: z.number(),
@@ -659,10 +686,22 @@ return r.output;`,
           metadata: {},
         }),
     }
-    const result = await runToolScript(`return await tools.exec_command({ cmd: "echo ok" })`, [bash])
+    const result = await runToolScript(
+      `return await Promise.all([
+        tools.exec_command({ cmd: "default" }),
+        tools.exec_command({ cmd: "small", max_output_tokens: 300 }),
+        tools.exec_command({ cmd: "huge", max_output_tokens: 500000 }),
+      ])`,
+      [bash],
+    )
 
     expect(result.metadata.status).toBe("completed")
-    expect(result.output).toContain('"output": "10000:10000"')
+    // One default for the shell and its alias, and no private ceiling here: the
+    // caller's value reaches bash, which clamps it — a nested caller cannot
+    // escape the shell ceiling by asking the alias for more.
+    expect(result.output).toContain(`"output": "10000:${DEFAULT_MAX_OUTPUT_TOKENS}"`)
+    expect(result.output).toContain('"output": "10000:300"')
+    expect(result.output).toContain('"output": "10000:500000"')
   })
 
   test("exec_command repairs unambiguous parameter spelling mistakes", async () => {

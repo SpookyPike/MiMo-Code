@@ -3,8 +3,19 @@
  * No Log / Effect / filesystem imports so Node harnesses can load this path.
  */
 
+import { estimate } from "../util/token"
+
 export const MAX_LINES = 2000
 export const MAX_BYTES = 50 * 1024
+
+/**
+ * Model-facing shell budget, shared by `bash` and by `exec_command` (which
+ * routes into it). The default is what a caller that names no budget gets; the
+ * ceiling is enforced at the tool, so neither a direct caller nor a nested one
+ * can ask for an unbounded result.
+ */
+export const DEFAULT_MAX_OUTPUT_TOKENS = 4_000
+export const MAX_OUTPUT_TOKENS_CEILING = 8_000
 
 const ERROR_PATTERN = /error|exception|failed|fatal|traceback|panic|exit code/i
 const TAIL_SCAN_CHARS = 2048
@@ -34,6 +45,92 @@ function sliceLineToBytes(line: string, maxBytes: number): string {
     end += ch.length
   }
   return line.slice(0, end)
+}
+
+/** UTF-8-safe byte prefix: never splits a multi-byte character. */
+export function headBytes(text: string, maxBytes: number) {
+  const buf = Buffer.from(text, "utf-8")
+  if (buf.length <= maxBytes) return text
+  let end = maxBytes
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--
+  return buf.subarray(0, end).toString("utf-8")
+}
+
+/**
+ * UTF-8-safe byte suffix, preferring whole lines. A single line larger than the
+ * budget is sliced by bytes (a continuation-byte scan keeps it valid UTF-8), so
+ * a giant one-line output still yields a usable tail.
+ */
+export function tailBytes(text: string, maxBytes: number) {
+  if (Buffer.byteLength(text, "utf-8") <= maxBytes) {
+    return {
+      text,
+      cut: false,
+    }
+  }
+
+  const lines = text.split("\n")
+  const out: string[] = []
+  let bytes = 0
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const size = Buffer.byteLength(lines[i], "utf-8") + (out.length > 0 ? 1 : 0)
+    if (bytes + size > maxBytes) {
+      if (out.length === 0) {
+        const buf = Buffer.from(lines[i], "utf-8")
+        let start = buf.length - maxBytes
+        if (start < 0) start = 0
+        while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++
+        out.unshift(buf.subarray(start).toString("utf-8"))
+      }
+      break
+    }
+    out.unshift(lines[i])
+    bytes += size
+  }
+  return {
+    text: out.join("\n"),
+    cut: true,
+  }
+}
+
+/**
+ * Fit a head/tail preview to an estimated-token budget.
+ *
+ * `render` builds the final text from the head and tail, so everything else in
+ * the result — warning line, omission marker, metadata, recovery locator — is
+ * charged against the same budget instead of riding along for free. The larger
+ * side shrinks until the render fits. When even an empty head and tail do not
+ * fit (a caller asked for a tiny payload), the render is returned as-is: the
+ * recovery locator is worth more than the budget it overshoots, and dropping it
+ * would leave the truncated result unrecoverable.
+ */
+export function fitTokenBudget(
+  budget: number,
+  head: string,
+  tail: string,
+  render: (head: string, tail: string) => string,
+) {
+  let h = head
+  let t = tail
+  let output = render(h, t)
+  let used = estimate(output)
+  for (let i = 0; i < 8 && used > budget; i++) {
+    const hBytes = Buffer.byteLength(h, "utf-8")
+    const tBytes = Buffer.byteLength(t, "utf-8")
+    // Nothing left to shrink: the markers and the recovery locator stay even
+    // when they alone exceed a very small budget.
+    if (hBytes === 0 && tBytes === 0) break
+    // Shrink the larger side only: scaling both proportionally would shave
+    // characters off a short tail (the failure at the end of the output) while
+    // the head still dominates the budget. The 0.9 floor keeps the loop from
+    // crawling to the target one fractional percent at a time.
+    const ratio = Math.min(budget / used, 0.9)
+    if (hBytes >= tBytes) h = headBytes(h, Math.floor(hBytes * ratio))
+    else t = tailBytes(t, Math.floor(tBytes * ratio)).text
+    output = render(h, t)
+    used = estimate(output)
+  }
+  return { output, head: h, tail: t }
 }
 
 /**

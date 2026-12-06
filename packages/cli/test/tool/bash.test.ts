@@ -6,7 +6,7 @@ import path from "path"
 import { Shell } from "../../src/shell/shell"
 import { Bus } from "../../src/bus"
 import * as BashInteractive from "../../src/tool/bash-interactive"
-import { BashTool, DEFAULT_MAX_OUTPUT_TOKENS } from "../../src/tool/bash"
+import { BashTool, DEFAULT_MAX_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS_CEILING } from "../../src/tool/bash"
 import { Instance } from "../../src/project/instance"
 import { Filesystem, Token } from "../../src/util"
 import { tmpdir } from "../fixture/fixture"
@@ -1525,7 +1525,7 @@ describe("tool.bash truncation", () => {
       directory: projectRoot,
       fn: async () => {
         const bash = await initBash()
-        const lineCount = 5000
+        const lineCount = 1000
         const result = await Effect.runPromise(
           bash.execute(
             {
@@ -1672,6 +1672,133 @@ describe("tool.bash truncation", () => {
         expect(lines.length).toBe(lineCount)
         expect(lines[0]).toBe("1")
         expect(lines[lineCount - 1]).toBe(String(lineCount))
+      },
+    })
+  })
+})
+
+describe("shell_cap", () => {
+  describe("shell_cap_covers_direct_and_exec_alias", () => {
+    // The payload never lands in argv (cmd.exe caps the command line near 8k):
+    // the script repeats one code point, as the truncation tests above do.
+    const emit = (codePoints: number[], repeats: number) =>
+      `${PS.has(sh()) ? "& " : ""}${bin} -e ${evalarg(
+        `process.stdout.write(String.fromCodePoint(${codePoints.join(",")}).repeat(${repeats}))`,
+      )}`
+
+    test("defaults to the shared shell budget", async () => {
+      await Instance.provide({
+        directory: projectRoot,
+        fn: async () => {
+          const bash = await initBash()
+          // Dense CJK: 36k bytes is ~12k estimated tokens, and a byte-fitted
+          // preview (head + tail of the byte window) still lands near 5.3k —
+          // over the default. Only a token-fitted render gets under it.
+          const raw = "字".repeat(12_000)
+          const result = await Effect.runPromise(
+            bash.execute({ command: emit([0x5b57], 12_000), description: "Generate dense CJK output" }, ctx),
+          )
+          mustTruncate(result)
+          expect(Token.estimate(result.output)).toBeLessThanOrEqual(DEFAULT_MAX_OUTPUT_TOKENS)
+          const filepath = (result.metadata as { outputPath?: string }).outputPath
+          expect(filepath).toBeTruthy()
+          expect(await Filesystem.readText(filepath!)).toBe(raw)
+          expect(result.output.endsWith(`Full output saved to: ${filepath}`)).toBe(true)
+        },
+      })
+    })
+
+    test("honors a smaller caller cap and keeps the recovery locator", async () => {
+      await Instance.provide({
+        directory: projectRoot,
+        fn: async () => {
+          const bash = await initBash()
+          const result = await Effect.runPromise(
+            bash.execute({ command: emit([0x61], 20_000), description: "Small cap", max_output_tokens: 300 }, ctx),
+          )
+          mustTruncate(result)
+          expect(Token.estimate(result.output)).toBeLessThanOrEqual(300)
+          const filepath = (result.metadata as { outputPath?: string }).outputPath
+          expect(filepath).toBeTruthy()
+          expect(result.output.endsWith(`Full output saved to: ${filepath}`)).toBe(true)
+          expect(await Filesystem.readText(filepath!)).toBe("a".repeat(20_000))
+        },
+      })
+    })
+
+    test("clamps an oversized caller cap to the hard ceiling", async () => {
+      await Instance.provide({
+        directory: projectRoot,
+        fn: async () => {
+          const bash = await initBash()
+          const result = await Effect.runPromise(
+            bash.execute(
+              { command: emit([0x61], 100_000), description: "Oversized cap", max_output_tokens: 500_000 },
+              ctx,
+            ),
+          )
+          mustTruncate(result)
+          // Above the default (the caller's larger cap is honored) but never
+          // above the ceiling (a caller cannot ask for an unbounded result).
+          expect(Token.estimate(result.output)).toBeLessThanOrEqual(MAX_OUTPUT_TOKENS_CEILING)
+          expect(Token.estimate(result.output)).toBeGreaterThan(DEFAULT_MAX_OUTPUT_TOKENS)
+        },
+      })
+    })
+  })
+
+  test("caps the text returned from an interactive command", async () => {
+    await using tmp = await tmpdir()
+    await Instance.provide({
+      directory: tmp.path,
+      fn: async () => {
+        // The user terminal keeps everything; only the model-facing text is
+        // capped, and the complete session stays recoverable from the spill.
+        const output = "字".repeat(20_000)
+        const unsubscribe = Bus.subscribe(BashInteractive.Event.Asked, async (event) => {
+          await BashInteractive.reply({ id: event.properties.id, output, exitCode: 0 })
+        })
+        try {
+          const tool = await initBash()
+          const result = await Effect.runPromise(
+            tool.execute({ command: "echo example", description: "Interactive cap", interactive: true }, ctx),
+          )
+          expect(result.metadata.exit).toBe(0)
+          expect(result.metadata.truncated).toBe(true)
+          expect(Token.estimate(result.output)).toBeLessThanOrEqual(DEFAULT_MAX_OUTPUT_TOKENS)
+          const filepath = (result.metadata as { outputPath?: string }).outputPath
+          expect(filepath).toBeTruthy()
+          expect(await Filesystem.readText(filepath!)).toBe(output)
+        } finally {
+          unsubscribe()
+        }
+      },
+    })
+  })
+})
+
+describe("shell_spill_preserves_bytes_and_exit", () => {
+  test("spills a single-line Unicode result byte-for-byte and keeps a nonzero exit", async () => {
+    const head = "HEAD-SENTINEL\n"
+    const tail = "\nTAIL-SENTINEL"
+    const unit = "字🙂"
+    const repeats = 4000
+    const script = `process.stdout.write(${JSON.stringify(head)}+String.fromCodePoint(0x5b57,0x1f642).repeat(${repeats})+${JSON.stringify(tail)});process.exitCode=3`
+    const command = `${PS.has(sh()) ? "& " : ""}${bin} -e ${evalarg(script)}`
+    await Instance.provide({
+      directory: projectRoot,
+      fn: async () => {
+        const bash = await initBash()
+        const result = await Effect.runPromise(
+          bash.execute({ command, description: "Spill unicode output", max_output_tokens: 200 }, ctx),
+        )
+        mustTruncate(result)
+        expect(result.metadata.exit).toBe(3)
+        expect(result.output).toContain(head.trim())
+        expect(result.output).toContain(tail.trim())
+        const filepath = (result.metadata as { outputPath?: string }).outputPath
+        expect(filepath).toBeTruthy()
+        expect(await Filesystem.readText(filepath!)).toBe(head + unit.repeat(repeats) + tail)
       },
     })
   })
