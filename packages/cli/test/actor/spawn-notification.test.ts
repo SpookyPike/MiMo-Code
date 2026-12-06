@@ -18,7 +18,6 @@ import { ModelID, ProviderID } from "../../src/provider/schema"
 import { Question } from "../../src/question"
 import { Todo } from "../../src/session/todo"
 import { Session } from "../../src/session"
-import { MessageID as SessionMessageID } from "../../src/session/schema"
 import { MessageV2 } from "../../src/session/message-v2"
 import { LLM } from "../../src/session/llm"
 import { AppFileSystem } from "@mimo-ai/shared/filesystem"
@@ -309,91 +308,118 @@ describe("Actor.spawn inbox notifications (Plan 3 / Task 2)", () => {
   )
 
   // Plan 3 / item 3: the parent gets ONE input per terminal execution, and a
-  // second execution of the same actor earns its own receipt.
-  it.live("[receipt] a duplicate terminal notification admits one parent input, a second execution a new receipt", () =>
-    provideTmpdirServer(
-      Effect.fnUntraced(function* ({ llm }) {
-        const actor = yield* Actor.Service
-        const session = yield* Session.Service
-        const registry = yield* ActorRegistry.Service
-        const inbox = yield* Inbox.Service
+  // second execution of the same actor earns its own receipt. A peer is the
+  // mode whose second execution this harness can really drive — an inbox
+  // message wakes it for another turn through the same runTurn — so the
+  // distinct receipt is proven against a settled execution, not a mutated row.
+  it.live(
+    "[receipt] a duplicate terminal notification admits one parent input, a second execution a new receipt",
+    () =>
+      provideTmpdirServer(
+        Effect.fnUntraced(function* ({ llm }) {
+          const actor = yield* Actor.Service
+          const session = yield* Session.Service
+          const registry = yield* ActorRegistry.Service
+          const inbox = yield* Inbox.Service
 
-        const parent = yield* session.create({
-          title: "receipt-test-idempotent",
-          permission: [{ permission: "*", pattern: "*", action: "allow" }],
-        })
-        yield* llm.text("**Status**: success\n**Summary**: first execution")
-
-        const child = yield* actor.spawn({
-          mode: "subagent",
-          sessionID: parent.id,
-          agentType: "build",
-          task: "first execution",
-          description: "receipt idempotency task",
-          context: "none",
-          tools: ["read"],
-          background: true,
-          model: ref,
-        })
-        yield* Deferred.await(child.outcome)
-
-        const rows = () =>
-          Effect.sync(() =>
-            Database.use((db) =>
-              db
-                .select()
-                .from(InboxTable)
-                .where(and(eq(InboxTable.receiver_session_id, parent.id), eq(InboxTable.type, "actor_notification")))
-                .all(),
-            ),
+          const parent = yield* session.create({
+            title: "receipt-test-idempotent",
+            permission: [{ permission: "*", pattern: "*", action: "allow" }],
+          })
+          yield* llm.text("**Status**: success\n**Summary**: spawn turn")
+          yield* llm.textMatch(
+            ({ body }) => JSON.stringify(body.messages).includes("please do more work"),
+            "**Status**: success\n**Summary**: woken turn",
           )
-        const delivered = yield* rows()
-        expect(delivered).toHaveLength(1)
-        // The receipt carries the identity of the execution that settled.
-        expect(delivered[0].idempotency_key).toBeTruthy()
-        expect(delivered[0].input_message_id).toBeTruthy()
 
-        // Replaying the same settled execution must reuse that receipt instead
-        // of writing a second parent input.
-        const notifyTerminal = makeTerminalNotifier({ inbox, registry, sessions: session })
-        const replay = yield* notifyTerminal({
-          sessionID: child.sessionID,
-          actorID: child.actorID,
-          source: "spawn",
-          status: "completed",
-          result: "**Status**: success\n**Summary**: first execution",
-        })
-        expect(replay?.inboxID).toBe(delivered[0].id)
-        expect(yield* rows()).toHaveLength(1)
+          const child = yield* actor.spawn({
+            mode: "peer",
+            sessionID: parent.id,
+            agentType: "build",
+            task: "first execution",
+            description: "receipt idempotency task",
+            context: "none",
+            tools: ["read"],
+            background: true,
+            model: ref,
+          })
 
-        // A later execution of the same actor is a different receipt.
-        yield* registry.updateStatus(child.sessionID, child.actorID, { status: "running" })
-        yield* registry.updateStatus(child.sessionID, child.actorID, {
-          status: "idle",
-          lastOutcome: "success",
-          resultMessageID: SessionMessageID.ascending(),
-        })
-        const second = yield* notifyTerminal({
-          sessionID: child.sessionID,
-          actorID: child.actorID,
-          source: "spawn",
-          status: "completed",
-          result: "**Status**: success\n**Summary**: second execution",
-        })
-        expect(second?.inboxID).not.toBe(delivered[0].id)
-        const after = yield* rows()
-        expect(after).toHaveLength(2)
-        expect(new Set(after.map((row) => row.idempotency_key)).size).toBe(2)
+          const rows = () =>
+            Effect.sync(() =>
+              Database.use((db) =>
+                db
+                  .select()
+                  .from(InboxTable)
+                  .where(and(eq(InboxTable.receiver_session_id, parent.id), eq(InboxTable.type, "actor_notification")))
+                  .all(),
+              ),
+            )
+          // Delivery is committed inside the turn, so wait for the receipt
+          // instead of assuming the outcome Deferred resolves after it.
+          const waitForRows = (count: number) =>
+            Effect.gen(function* () {
+              for (let i = 0; i < 600; i++) {
+                const seen = yield* rows()
+                if (seen.length >= count) return seen
+                yield* Effect.sleep("50 millis")
+              }
+              return yield* rows()
+            })
 
-        // Admission is not a wake: neither the replay nor the second receipt
-        // starts another turn.
-        expect(yield* llm.calls).toBe(1)
-      }),
-      { git: true, config: providerCfg },
-    ),
+          const delivered = yield* waitForRows(1)
+          expect(delivered).toHaveLength(1)
+          // The receipt carries the identity of the execution that settled.
+          expect(delivered[0].idempotency_key).toBeTruthy()
+          expect(delivered[0].input_message_id).toBeTruthy()
+
+          // Replaying the same settled execution must reuse that receipt instead
+          // of writing a second parent input.
+          const notifyTerminal = makeTerminalNotifier({ inbox, registry, sessions: session })
+          const replay = yield* notifyTerminal({
+            sessionID: child.sessionID,
+            actorID: child.actorID,
+            source: "spawn",
+            status: "completed",
+            result: "**Status**: success\n**Summary**: spawn turn",
+          })
+          expect(replay?.inboxID).toBe(delivered[0].id)
+          expect(yield* rows()).toHaveLength(1)
+
+          // A real second turn of the same actor is a different receipt.
+          yield* inbox
+            .accept({
+              receiverSessionID: child.sessionID,
+              receiverActorID: child.actorID,
+              senderSessionID: parent.id,
+              senderActorID: "main",
+              content: "please do more work",
+            })
+            .pipe(Effect.orDie)
+
+          const both = yield* waitForRows(2)
+          expect(both).toHaveLength(2)
+          expect(both[1].sender_session_id).toBe(child.sessionID)
+          expect(both[1].id).not.toBe(delivered[0].id)
+          expect(both[1].input_message_id).not.toBe(delivered[0].input_message_id)
+          expect(both[1].idempotency_key).not.toBe(delivered[0].idempotency_key)
+          // Only the second turn could report this body: it ran for real.
+          const text = MessageV2.get({
+            sessionID: both[1].receiver_session_id,
+            messageID: both[1].input_message_id!,
+          }).parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n")
+          expect(text).toContain("woken turn")
+
+          // Two turns ran; the replay spent no third one.
+          expect(yield* llm.calls).toBe(2)
+
+          yield* actor.cancel(child.sessionID, child.actorID, "forced").pipe(Effect.ignore)
+        }),
+        { git: true, config: providerCfg },
+      ),
+    45000,
   )
 
-  it.live("checkpoint-writer agentType does not write inbox notification", () =>
+    it.live("checkpoint-writer agentType does not write inbox notification", () =>
     provideTmpdirServer(
       Effect.fnUntraced(function* ({ llm }) {
         const actor = yield* Actor.Service
