@@ -1,15 +1,21 @@
+import path from "path"
+import type { Readable } from "stream"
 import { Effect, Layer, Context, Option } from "effect"
 import { generateObject, streamObject, type ModelMessage } from "ai"
 import z from "zod"
 import * as OtelTracer from "@effect/opentelemetry/Tracer"
 import { InstanceState } from "@/effect"
 import { EffectLogger } from "@/effect"
+import { Global } from "@/global"
 import { Provider, ProviderTransform } from "@/provider"
 import type { ProviderID, ModelID } from "@/provider/schema"
 import { Auth } from "@/auth"
 import { Config } from "@/config"
 import { Bus } from "@/bus"
 import { BusEvent } from "@/bus/bus-event"
+import { Filesystem } from "@/util"
+import { errorMessage } from "@/util/error"
+import { spawn } from "@/util/process"
 import { SessionID } from "./schema"
 import { MessageV2 } from "./message-v2"
 
@@ -20,12 +26,18 @@ import { MessageV2 } from "./message-v2"
  * separate model call that only reads the transcript — it does not do the work,
  * so its verdict stays cold relative to the working agent's optimism.
  *
+ * `/goal check=<id> -- <condition>` replaces that judge call with a user-owned
+ * executable under `goal-checks/` in the config dir, so a stop condition an
+ * executable can decide costs no second prefill and sees the real outcome.
+ *
  * State lives in InstanceState (per project instance), keyed by sessionID, and
  * is cleared on instance teardown. See run-state.ts for the sibling pattern.
  */
 
 export type Goal = {
   condition: string
+  /** Check executable id (a bare file name under the config `goal-checks/` dir). */
+  check?: string
   /** Number of judge-driven re-entries so far; bounded by MAX_GOAL_REACT in prompt.ts. */
   react: number
 }
@@ -48,7 +60,7 @@ export const Event = {
     "session.goal",
     z.object({
       sessionID: SessionID.zod,
-      goal: z.object({ condition: z.string() }).optional(),
+      goal: z.object({ condition: z.string(), check: z.string().optional() }).optional(),
       lastVerdict: Verdict.extend({
         attempt: z.number(),
         /** The assistant message the judge evaluated — anchors the verdict to a turn. */
@@ -57,6 +69,102 @@ export const Event = {
       }).optional(),
     }),
   ),
+}
+
+// ---- Deterministic checks ----
+//
+// `/goal check=<id> -- <condition>` names an executable the user owns, so the
+// stop decision reads the real outcome (a suite passing, a benchmark meeting
+// its threshold) instead of a transcript. The check runs directly — no shell,
+// so nothing in the id or the condition can become a command line.
+
+/** Directory of user-owned check executables, beside the user's config. */
+const checkDir = () => path.join(Global.Path.config, "goal-checks")
+
+/** A check id is a bare file name: no separators, no traversal, no leading dot. */
+export const checkID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+
+/** Finite deadline per invocation — a hung check must never hold the run open. */
+const CHECK_TIMEOUT_MS = 10 * 60_000
+
+/** Output retained as evidence; anything past it is drained and dropped. */
+const CHECK_EVIDENCE_LIMIT = 2_000
+
+/** Grace for the output pipes to close once the check itself has exited. */
+const CHECK_DRAIN_GRACE_MS = 2_000
+
+export type CheckResult = {
+  /** pass = exit 0, unmet = exit 1, error = the check could not decide. */
+  result: "pass" | "unmet" | "error"
+  /** Bounded evidence: exit status plus the head of the check's output. */
+  evidence: string
+}
+
+const drain = async (stream: Readable | null) => {
+  let text = ""
+  if (!stream) return text
+  // Keep consuming past the cap so the check never blocks on a full pipe;
+  // only the head is retained.
+  for await (const chunk of stream) if (text.length < CHECK_EVIDENCE_LIMIT) text += String(chunk)
+  return text
+}
+
+/** A grandchild holding the pipe open must not outlive the check's own exit. */
+const boundedDrain = (read: Promise<string>) =>
+  Promise.race([read, new Promise<string>((done) => setTimeout(() => done(""), CHECK_DRAIN_GRACE_MS).unref())])
+
+const evidence = (status: string, stdout: string, stderr: string) => {
+  const output = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n").slice(0, CHECK_EVIDENCE_LIMIT)
+  return output ? `${status}\n${output}` : status
+}
+
+/**
+ * Run one deterministic check. Never throws: a check that cannot run is an
+ * `error` result, which the gate reports as a verification error instead of
+ * mistaking it for an unmet goal.
+ */
+async function runCheck(input: { id: string; cwd: string; timeoutMs?: number }): Promise<CheckResult> {
+  if (!checkID.test(input.id)) return { result: "error", evidence: `invalid check id "${input.id}"` }
+  const file = path.join(checkDir(), input.id)
+  if (!(await Filesystem.exists(file))) return { result: "error", evidence: `check not found: ${file}` }
+
+  const timeoutMs = input.timeoutMs ?? CHECK_TIMEOUT_MS
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+
+  try {
+    const proc = spawn([file], {
+      cwd: input.cwd,
+      stdout: "pipe",
+      stderr: "pipe",
+      abort: controller.signal,
+      kill: "SIGTERM",
+    })
+    const exited = proc.exited.then(
+      (code) => ({ code }),
+      (err: unknown) => ({ err }),
+    )
+    const [stdout, stderr, exit] = await Promise.all([
+      boundedDrain(drain(proc.stdout)),
+      boundedDrain(drain(proc.stderr)),
+      exited,
+    ])
+    if (timedOut) return { result: "error", evidence: `check timed out after ${timeoutMs}ms` }
+    if ("err" in exit) return { result: "error", evidence: `check could not run: ${errorMessage(exit.err)}` }
+    if (proc.signalCode) return { result: "error", evidence: `check killed by ${proc.signalCode}` }
+    const text = evidence(`check exited ${exit.code}`, stdout, stderr)
+    if (exit.code === 0) return { result: "pass", evidence: text }
+    if (exit.code === 1) return { result: "unmet", evidence: text }
+    return { result: "error", evidence: text }
+  } catch (err) {
+    return { result: "error", evidence: `check could not run: ${errorMessage(err)}` }
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 // ---- Judge prompts  ----
@@ -79,11 +187,16 @@ const judgeUser = (condition: string) =>
 Condition: ${condition}`
 
 export interface Interface {
-  readonly set: (sessionID: SessionID, condition: string) => Effect.Effect<void>
+  readonly set: (sessionID: SessionID, condition: string, check?: string) => Effect.Effect<void>
   readonly get: (sessionID: SessionID) => Effect.Effect<Goal | undefined>
   readonly clear: (sessionID: SessionID) => Effect.Effect<void>
   /** Increment the re-entry counter, returning the new count. */
   readonly bumpReact: (sessionID: SessionID) => Effect.Effect<number>
+  /**
+   * Run the active goal's check executable with `cwd` as its working directory.
+   * Never fails — a check that cannot run comes back as `result: "error"`.
+   */
+  readonly check: (input: { id: string; cwd: string; timeoutMs?: number }) => Effect.Effect<CheckResult>
   /**
    * Run the judge over the conversation against the active goal's condition.
    * `msgs` is the main thread's message list; it is converted to native model
@@ -114,11 +227,11 @@ export const layer = Layer.effect(
       }),
     )
 
-    const set = Effect.fn("SessionGoal.set")(function* (sessionID: SessionID, condition: string) {
+    const set = Effect.fn("SessionGoal.set")(function* (sessionID: SessionID, condition: string, check?: string) {
       const data = yield* InstanceState.get(state)
-      data.goals.set(sessionID, { condition, react: 0 })
-      yield* elog.info("goal set", { sessionID, condition })
-      yield* bus.publish(Event.Updated, { sessionID, goal: { condition } })
+      data.goals.set(sessionID, { condition, react: 0, ...(check ? { check } : {}) })
+      yield* elog.info("goal set", { sessionID, condition, check })
+      yield* bus.publish(Event.Updated, { sessionID, goal: { condition, check } })
     })
 
     const get = Effect.fn("SessionGoal.get")(function* (sessionID: SessionID) {
@@ -139,6 +252,12 @@ export const layer = Layer.effect(
       if (!goal) return 0
       goal.react += 1
       return goal.react
+    })
+
+    const check = Effect.fn("SessionGoal.check")(function* (input: { id: string; cwd: string; timeoutMs?: number }) {
+      const result = yield* Effect.promise(() => runCheck(input))
+      yield* elog.info("goal check", { id: input.id, cwd: input.cwd, result: result.result })
+      return result
     })
 
     const evaluate = Effect.fn("SessionGoal.evaluate")(function* (input: {
@@ -235,7 +354,7 @@ export const layer = Layer.effect(
       return yield* Effect.promise(() => generateObject(params).then((r) => Verdict.parse(r.object)))
     })
 
-    return Service.of({ set, get, clear, bumpReact, evaluate })
+    return Service.of({ set, get, clear, bumpReact, check, evaluate })
   }),
 )
 
