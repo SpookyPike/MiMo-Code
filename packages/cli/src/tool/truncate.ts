@@ -56,7 +56,11 @@ export function formatToolTruncationHint(file: string, outcome: "success" | "err
 
 export interface Interface {
   readonly cleanup: () => Effect.Effect<void>
-  readonly write: (text: string) => Effect.Effect<string>
+  /**
+   * Writes the full text — or the raw bytes, when the caller has them — to a
+   * fresh file under the truncation directory and returns its path.
+   */
+  readonly write: (content: string | Uint8Array) => Effect.Effect<string>
   /**
    * Same preview as `previewToolOutput`; when truncated, writes the full text
    * to the truncation directory and appends the tool-result file-path hint.
@@ -85,10 +89,12 @@ export const layer = Layer.effect(
       }
     })
 
-    const write = Effect.fn("Truncate.write")(function* (text: string) {
+    const write = Effect.fn("Truncate.write")(function* (content: string | Uint8Array) {
       const file = path.join(TRUNCATION_DIR, ToolID.ascending())
       yield* fs.ensureDir(TRUNCATION_DIR).pipe(Effect.orDie)
-      yield* fs.writeFileString(file, text).pipe(Effect.orDie)
+      yield* (typeof content === "string" ? fs.writeFileString(file, content) : fs.writeFile(file, content)).pipe(
+        Effect.orDie,
+      )
       return file
     })
 

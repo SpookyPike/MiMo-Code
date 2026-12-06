@@ -1802,6 +1802,37 @@ describe("shell_spill_preserves_bytes_and_exit", () => {
       },
     })
   })
+
+  test("spills invalid UTF-8 verbatim and keeps a nonzero exit", async () => {
+    // 0xff and 0xfe are never valid UTF-8 lead bytes, so the decoded preview
+    // carries U+FFFD where they were. A spill file written from that text would
+    // not be byte-exact; the recovery path has to hold the emitted bytes.
+    const invalid = Buffer.from([0xff, 0xfe])
+    const filler = "字🙂".repeat(4000)
+    const tail = "TAIL-BIN-SENTINEL"
+    const script = `process.stdout.write(Buffer.from([0xff,0xfe]));process.stdout.write(String.fromCodePoint(0x5b57,0x1f642).repeat(4000));process.stdout.write(${JSON.stringify(tail)});process.exitCode=7`
+    const command = `${PS.has(sh()) ? "& " : ""}${bin} -e ${evalarg(script)}`
+    await Instance.provide({
+      directory: projectRoot,
+      fn: async () => {
+        const bash = await initBash()
+        const result = await Effect.runPromise(
+          bash.execute({ command, description: "Spill invalid UTF-8", max_output_tokens: 200 }, ctx),
+        )
+        mustTruncate(result)
+        expect(result.metadata.exit).toBe(7)
+        expect(Token.estimate(result.output)).toBeLessThanOrEqual(200)
+        expect(result.output).toContain(tail)
+        // The model-facing preview stays text: the invalid bytes decoded to the
+        // replacement character there.
+        expect(result.output).toContain("\uFFFD")
+        const filepath = (result.metadata as { outputPath?: string }).outputPath
+        expect(filepath).toBeTruthy()
+        const saved = await fs.readFile(filepath!)
+        expect(saved.equals(Buffer.concat([invalid, Buffer.from(filler), Buffer.from(tail)]))).toBe(true)
+      },
+    })
+  })
 })
 
 // Desktop turn-execution TP-R4-04b: real bash execution supplies the event owner.
