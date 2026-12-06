@@ -664,7 +664,6 @@ export const BashTool = Tool.define(
     ) {
       const bytes = input.maxOutputTokens * 4
       const keep = bytes * 2
-      let full = ""
       let first = ""
       let last = ""
       const list: Chunk[] = []
@@ -675,6 +674,11 @@ export const BashTool = Tool.define(
       let cut = false
       let expired = false
       let aborted = false
+      // Raw bytes not yet written to the spill file. Bounded by the byte window,
+      // or — when the window never overflows — by the whole output.
+      const pending: Uint8Array[] = []
+      let pendingBytes = 0
+      const spillPending = () => trunc.write(Buffer.concat(pending))
 
       yield* ctx.metadata({
         metadata: {
@@ -687,8 +691,34 @@ export const BashTool = Tool.define(
         Effect.gen(function* () {
           const handle = yield* spawner.spawn(cmd(input.shell, input.name, input.command, input.cwd, input.env))
 
+          // The spill file is the recovery path for the command's RAW output, so
+          // it is fed from the undecoded byte stream: Stream.decodeText replaces
+          // an invalid UTF-8 sequence with U+FFFD, and a file written from that
+          // text would not match the bytes the command actually produced. The
+          // model-facing preview below still reads the decoded text.
+          const writeSpill = (chunk: Uint8Array) =>
+            Effect.gen(function* () {
+              if (sink) {
+                sink.write(chunk)
+                return
+              }
+              pending.push(chunk)
+              pendingBytes += chunk.byteLength
+              if (pendingBytes <= bytes) return
+              file = yield* spillPending()
+              pending.length = 0
+              cut = true
+              sink = createWriteStream(file, { flags: "a" })
+              yield* ctx.metadata({
+                metadata: {
+                  output: last,
+                  description: input.description,
+                },
+              })
+            })
+
           const output = yield* Effect.forkScoped(
-            Stream.runForEach(Stream.decodeText(handle.all), (chunk) => {
+            Stream.runForEach(handle.all.pipe(Stream.tap(writeSpill), Stream.decodeText), (chunk) => {
               const size = Buffer.byteLength(chunk, "utf-8")
               total += size
               if (Buffer.byteLength(first, "utf-8") < Math.floor(bytes / 2)) {
@@ -704,32 +734,6 @@ export const BashTool = Tool.define(
               }
 
               last = preview(last + chunk)
-
-              if (file) {
-                sink?.write(chunk)
-              } else {
-                full += chunk
-                if (Buffer.byteLength(full, "utf-8") > bytes) {
-                  return trunc.write(full).pipe(
-                    Effect.andThen((next) =>
-                      Effect.sync(() => {
-                        file = next
-                        cut = true
-                        sink = createWriteStream(next, { flags: "a" })
-                        full = ""
-                      }),
-                    ),
-                    Effect.andThen(
-                      ctx.metadata({
-                        metadata: {
-                          output: last,
-                          description: input.description,
-                        },
-                      }),
-                    ),
-                  )
-                }
-              }
 
               return ctx.metadata({
                 metadata: {
@@ -790,8 +794,11 @@ export const BashTool = Tool.define(
       const raw = list.map((item) => item.text).join("")
       const end = Truncate.tailBytes(raw, bytes)
       if (end.cut) cut = true
+      // The byte window did not overflow, so every raw chunk is still buffered:
+      // spill the bytes, not the decoded text (an invalid sequence decodes
+      // longer than it was, which can trip this bound on its own).
       if (!file && end.cut) {
-        file = yield* trunc.write(raw)
+        file = yield* spillPending()
       }
 
       // Token-efficient post-cleanse: RTK-style ANSI strip / progress fold /
@@ -833,11 +840,11 @@ export const BashTool = Tool.define(
 
       // A byte bound is not a token bound: CJK, base64 and dense symbol runs
       // cost more tokens per byte than ASCII prose, so a capture that fits the
-      // byte window can still blow the caller's budget. Spill the raw text
+      // byte window can still blow the caller's budget. Spill the raw bytes
       // whenever the complete output exceeds the estimated-token budget, not
       // only when the byte window did.
       if (!file && Token.estimate(body) > input.maxOutputTokens) {
-        file = yield* trunc.write(raw)
+        file = yield* spillPending()
         cut = true
       }
 
