@@ -71,12 +71,16 @@ you also pass `model`.
           required: subagent_type, description, prompt
           optional: timeout_ms, command
 - status: poll actor state without blocking. required: actor_id.
-          Returns: { status: "pending"|"running"|"idle"|"unknown", executionState, actor_id, turnCount, ... }
+          Returns: { status: "pending"|"running"|"idle"|"unknown", executionState, actor_id, turnCount, delivery, ... }
           Use executionState to distinguish running, completed, failed, cancelled, and stopped.
           "idle" only means not executing; it does NOT mean the task completed.
           "stopped" means no active execution and no recorded terminal outcome. Partial text or
           turnCount is not proof of completion. Do not promise a pending completion notification;
           use send to resume unfinished work when appropriate. Only "completed" confirms success.
+          `delivery` is the receipt for that execution: status "admitted" (with receiptID,
+          inputMessageID, admission and consumed — admission is not parent consumption),
+          "pending" while it runs, "unverified" when nothing was recorded, and "not_applicable"
+          for a foreground actor. A `progress.md` or other file on disk is not delivery evidence.
 - wait:   block until actor completes (success/failure/cancelled) or timeout (default 10 min).
           required: actor_id. optional: timeout_ms.
           Returns: { status, executionState?, actor_id, result?, error? }; the same completion rules apply.

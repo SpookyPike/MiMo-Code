@@ -14,6 +14,8 @@ import { sortVisionModels } from "../provider/provider"
 import type { SessionPrompt } from "../session/prompt"
 import { Config } from "../config"
 import { ActorRegistry } from "@/actor/registry"
+import { terminalReceiptKey } from "@/actor/notification"
+import type { Actor } from "@/actor/schema"
 import { ActorWaiter } from "@/actor/waiter"
 import { spawnRef } from "@/actor/spawn-ref"
 import { TaskRegistry } from "@/task/registry"
@@ -405,6 +407,64 @@ export const ActorTool = Tool.define(
           return undefined
         })
 
+        // One receipt per terminal execution. `admitted` means the parent inbox
+        // holds the report — admission and parent consumption are reported
+        // separately, so a queued report is never read as a consumed one.
+        // `unverified` names why nothing was recorded; the report body is never
+        // copied here, only the ids and state that locate it.
+        const describeDelivery = Effect.fn("ActorTool.describeDelivery")(function* (
+          sessionID: SessionID,
+          entry: Actor & { executionActive: boolean },
+        ) {
+          if (!entry.background)
+            return {
+              status: "not_applicable" as const,
+              reason: "foreground actor: the caller receives the result directly",
+            }
+          if (entry.executionActive)
+            return { status: "pending" as const, reason: "the current execution has not settled" }
+          const controller = inboxControllerRef.current
+          const receipt = controller
+            ? yield* controller.findByIdempotencyKey(
+                terminalReceiptKey({
+                  sessionID,
+                  actorID: entry.actorID,
+                  ...(entry.resultMessageID ? { resultMessageID: entry.resultMessageID } : {}),
+                  ...(entry.time.completed !== undefined ? { completedAt: entry.time.completed } : {}),
+                }),
+              )
+            : undefined
+          if (receipt)
+            return {
+              status: "admitted" as const,
+              receiptID: receipt.id,
+              inputMessageID: String(receipt.inputMessageID),
+              admission: receipt.state,
+              consumed: receipt.consumed,
+              ...(receipt.outcome ? { outcome: receipt.outcome } : {}),
+              ...(receipt.error ? { error: receipt.error } : {}),
+            }
+          const parentSessionID =
+            entry.mode === "peer"
+              ? yield* sessions.get(sessionID).pipe(
+                  Effect.map((parent) => parent.parentID),
+                  Effect.catchCause(() => Effect.succeed(undefined)),
+                )
+              : sessionID
+          const receiverActorID = entry.parentActorID ?? "main"
+          const receiver = parentSessionID ? yield* actorRegistry.get(parentSessionID, receiverActorID) : undefined
+          return receiver
+            ? {
+                status: "unverified" as const,
+                reason:
+                  "no receipt for this execution: it may have expired, or the process died before admission was recorded",
+              }
+            : {
+                status: "unverified" as const,
+                reason: `report not delivered: receiver ${receiverActorID} is not registered in the parent session`,
+              }
+        })
+
         if (op.action === "list") {
           // Discovery surface: every actor of this session — main, siblings and
           // nested children — with the registry's derived liveness, so a worker
@@ -538,6 +598,7 @@ export const ActorTool = Tool.define(
           const found = yield* findActor(op.actor_id)
           if (!found) return unknownResponse("status", op.actor_id)
           const entry = yield* waiter.status(found.entry)
+          const delivery = yield* describeDelivery(found.sessionID, entry)
           const snapshot = {
             status: entry.status,
             executionActive: entry.executionActive,
@@ -551,6 +612,7 @@ export const ActorTool = Tool.define(
             lastOutcome: entry.lastOutcome,
             ...(entry.lastError !== undefined ? { error: entry.lastError } : {}),
             time: entry.time,
+            delivery,
           }
           return {
             title: `Actor status: ${entry.executionState}`,
