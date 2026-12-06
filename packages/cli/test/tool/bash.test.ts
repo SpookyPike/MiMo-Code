@@ -1906,6 +1906,83 @@ describe("shell_spill_preserves_bytes_and_exit", () => {
   })
 })
 
+describe("spill_writer_failure_is_terminal", () => {
+  test("rejects the pending write and never hangs the next one", async () => {
+    const failure = new Error("disk on fire")
+    const sink = new Writable({
+      highWaterMark: 1,
+      write(_data, _encoding, callback) {
+        // A disk that goes away mid-run: the stream dies carrying its own error.
+        sink.destroy(failure)
+        callback()
+      },
+    })
+    const first = await drainWrite(sink, Buffer.alloc(32)).then(
+      () => "resolved",
+      (error: Error) => `rejected: ${error.message}`,
+    )
+    expect(first).toBe("rejected: disk on fire")
+    // The sink is gone. A writer that waits for 'drain' here waits forever —
+    // exactly what hung the shell result — so the pre-check must reject at once
+    // instead of waiting on events that already fired.
+    const second = await new Promise<string>((resolve) => {
+      const timer = setTimeout(() => resolve("hung"), 1000)
+      drainWrite(sink, Buffer.alloc(32)).then(
+        () => {
+          clearTimeout(timer)
+          resolve("resolved")
+        },
+        (error: Error) => {
+          clearTimeout(timer)
+          resolve(`rejected: ${error.message}`)
+        },
+      )
+    })
+    expect(second).toBe("rejected: spill sink is closed")
+  })
+
+  test("returns a bounded result with its locator when the spill sink fails", async () => {
+    // A sink that cannot be opened (missing parent) is the cheapest real
+    // failure: the tool must still return, keep the locator and say the file is
+    // short instead of hanging on the dead stream or dying with it.
+    const missing = path.join(os.tmpdir(), `mimo-missing-spill-${process.pid}-${Date.now()}`, "tool_x")
+    const runtime = ManagedRuntime.make(
+      Layer.mergeAll(
+        CrossSpawnSpawner.defaultLayer,
+        AppFileSystem.defaultLayer,
+        Plugin.defaultLayer,
+        Layer.effect(
+          Truncate.Service,
+          Effect.succeed({
+            cleanup: () => Effect.void,
+            write: () => Effect.succeed(missing),
+            output: (text: string) => Effect.succeed({ content: text, truncated: false as const }),
+          }),
+        ),
+        Agent.defaultLayer,
+        Git.defaultLayer,
+      ),
+    )
+    try {
+      await Instance.provide({
+        directory: projectRoot,
+        fn: async () => {
+          const tool = await runtime.runPromise(BashTool.pipe(Effect.flatMap((info) => info.init())))
+          const result = await Effect.runPromise(
+            tool.execute({ command: fill("bytes", 40_000), description: "Spill into a dead sink" }, ctx),
+          )
+          mustTruncate(result)
+          expect(result.output).toContain(`Full output saved to: ${missing}`)
+          expect(result.output).toContain("is incomplete")
+          expect(Token.estimate(result.output)).toBeLessThanOrEqual(DEFAULT_MAX_OUTPUT_TOKENS)
+        },
+      })
+    } finally {
+      await runtime.dispose()
+    }
+  }, 20_000)
+})
+
 // Desktop turn-execution TP-R4-04b: real bash execution supplies the event owner.
 test("[TP-R4-04b] interactive bash publishes each real tool context without cross-session attribution", async () => {
   await using tmp = await tmpdir()
