@@ -361,19 +361,36 @@ function disjoint(text: string, head: string, tail: string) {
  * backpressure. `write()` returning false means the chunk was accepted but
  * queued; ignoring that lets a command that outruns the disk queue its entire
  * output in memory, so the bounded capture would buy nothing.
+ *
+ * A destroyed or failed sink is terminal: the promise REJECTS rather than
+ * waiting for a drain that can never fire, so one bad write cannot hang the
+ * whole tool. The listeners go on before `write()` because the stream may emit
+ * during the call, and `write()` may throw synchronously on a dead stream.
  */
 export function drainWrite(sink: Writable, chunk: Uint8Array) {
-  return new Promise<void>((resolve) => {
-    if (sink.write(chunk)) return resolve()
-    const done = () => {
-      sink.off("drain", done)
-      sink.off("error", done)
-      sink.off("close", done)
-      resolve()
+  return new Promise<void>((resolve, reject) => {
+    if (sink.destroyed || sink.writableEnded) return reject(new Error("spill sink is closed"))
+    let settled = false
+    const settle = (error?: Error) => {
+      if (settled) return
+      settled = true
+      sink.off("drain", onDrain)
+      sink.off("error", onError)
+      sink.off("close", onClose)
+      if (error) reject(error)
+      else resolve()
     }
-    sink.once("drain", done)
-    sink.once("error", done)
-    sink.once("close", done)
+    const onDrain = () => settle()
+    const onError = (error: Error) => settle(error)
+    const onClose = () => settle(new Error("spill sink closed"))
+    sink.once("drain", onDrain)
+    sink.once("error", onError)
+    sink.once("close", onClose)
+    try {
+      if (sink.write(chunk)) settle()
+    } catch (error) {
+      settle(error instanceof Error ? error : new Error(String(error)))
+    }
   })
 }
 
@@ -701,6 +718,9 @@ export const BashTool = Tool.define(
       const pending: Uint8Array[] = []
       let pendingBytes = 0
       const spillPending = () => trunc.write(Buffer.concat(pending))
+      // Set when the spill sink dies. Terminal for the spill only: later chunks
+      // stop writing, the result keeps its locator and says the file is short.
+      let spillError: string | undefined
 
       yield* ctx.metadata({
         metadata: {
@@ -721,7 +741,11 @@ export const BashTool = Tool.define(
           const writeSpill = (chunk: Uint8Array) =>
             Effect.gen(function* () {
               if (sink) {
-                yield* Effect.promise(() => drainWrite(sink!, chunk))
+                if (spillError) return
+                yield* Effect.tryPromise({
+                  try: () => drainWrite(sink!, chunk),
+                  catch: (cause) => (cause instanceof Error ? cause.message : String(cause)),
+                }).pipe(Effect.catch((message) => Effect.sync(() => (spillError ??= message))))
                 return
               }
               pending.push(chunk)
@@ -731,6 +755,12 @@ export const BashTool = Tool.define(
               pending.length = 0
               cut = true
               sink = createWriteStream(file, { flags: "a" })
+              // Terminal for the spill: record the failure so later chunks stop
+              // writing and the result can report a short archive. Without a
+              // listener here an 'error' event between writes crashes the process.
+              sink.on("error", (error: Error) => {
+                spillError ??= error.message
+              })
               yield* ctx.metadata({
                 metadata: {
                   output: last,
@@ -800,8 +830,14 @@ export const BashTool = Tool.define(
         yield* Effect.promise(
           () =>
             new Promise<void>((resolve) => {
-              stream.end(() => resolve())
-              stream.on("error", () => resolve())
+              if (stream.destroyed || stream.writableEnded) return resolve()
+              stream.once("close", () => resolve())
+              stream.once("error", () => resolve())
+              try {
+                stream.end(() => resolve())
+              } catch {
+                resolve()
+              }
             }),
         )
       }
@@ -813,6 +849,7 @@ export const BashTool = Tool.define(
         )
       }
       if (aborted) meta.push("User aborted the command")
+      if (spillError) meta.push(`spill file ${file} is incomplete: ${spillError}`)
       const raw = list.map((item) => item.text).join("")
       const end = Truncate.tailBytes(raw, bytes)
       if (end.cut) cut = true
