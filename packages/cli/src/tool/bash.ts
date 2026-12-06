@@ -2,6 +2,7 @@ import z from "zod"
 import { childProcessEnv } from "@/util/child-process-env"
 import os from "os"
 import { createWriteStream, existsSync, realpathSync } from "node:fs"
+import type { Writable } from "node:stream"
 import * as Tool from "./tool"
 import path from "path"
 import DESCRIPTION from "./bash.txt"
@@ -355,6 +356,27 @@ function disjoint(text: string, head: string, tail: string) {
   return Truncate.headBytes(head, Math.max(0, Buffer.byteLength(text, "utf-8") - Buffer.byteLength(tail, "utf-8")))
 }
 
+/**
+ * Write one chunk to the spill sink and wait for it when the stream reports
+ * backpressure. `write()` returning false means the chunk was accepted but
+ * queued; ignoring that lets a command that outruns the disk queue its entire
+ * output in memory, so the bounded capture would buy nothing.
+ */
+export function drainWrite(sink: Writable, chunk: Uint8Array) {
+  return new Promise<void>((resolve) => {
+    if (sink.write(chunk)) return resolve()
+    const done = () => {
+      sink.off("drain", done)
+      sink.off("error", done)
+      sink.off("close", done)
+      resolve()
+    }
+    sink.once("drain", done)
+    sink.once("error", done)
+    sink.once("close", done)
+  })
+}
+
 const parse = Effect.fn("BashTool.parse")(function* (command: string, ps: boolean) {
   const tree = yield* Effect.promise(() => parser().then((p) => (ps ? p.ps : p.bash).parse(command)))
   if (!tree) throw new Error("Failed to parse command")
@@ -699,7 +721,7 @@ export const BashTool = Tool.define(
           const writeSpill = (chunk: Uint8Array) =>
             Effect.gen(function* () {
               if (sink) {
-                sink.write(chunk)
+                yield* Effect.promise(() => drainWrite(sink!, chunk))
                 return
               }
               pending.push(chunk)
@@ -838,16 +860,6 @@ export const BashTool = Tool.define(
 
       const body = heuristic?.text ?? cleaned?.text ?? end.text
 
-      // A byte bound is not a token bound: CJK, base64 and dense symbol runs
-      // cost more tokens per byte than ASCII prose, so a capture that fits the
-      // byte window can still blow the caller's budget. Spill the raw bytes
-      // whenever the complete output exceeds the estimated-token budget, not
-      // only when the byte window did.
-      if (!file && Token.estimate(body) > input.maxOutputTokens) {
-        file = yield* spillPending()
-        cut = true
-      }
-
       const suffix = Truncate.tailBytes(raw, Math.max(0, bytes - Buffer.byteLength(first, "utf-8"))).text
       // Shrink the head, not the tail: the tail carries the failure at the end
       // of the output, which is what the model needs.
@@ -870,6 +882,15 @@ export const BashTool = Tool.define(
       // Final rendering: head, tail, omission marker, metadata, the conflict
       // notice and the recovery locator are all fitted to the same estimated
       // token budget. The byte capture above is only the streaming bound.
+      const extras = () => {
+        let text = ""
+        if (meta.length > 0) {
+          text += "\n\n<bash_metadata>\n" + meta.join("\n") + "\n</bash_metadata>"
+        }
+        text += annotation
+        if (cut && file) text += `\n\nFull output saved to: ${file}`
+        return text
+      }
       const render = (h: string, t: string) => {
         let text: string
         if (cut && file) {
@@ -883,12 +904,19 @@ export const BashTool = Tool.define(
         } else {
           text = body || "(no output)"
         }
-        if (meta.length > 0) {
-          text += "\n\n<bash_metadata>\n" + meta.join("\n") + "\n</bash_metadata>"
-        }
-        text += annotation
-        if (cut && file) text += `\n\nFull output saved to: ${file}`
-        return text
+        return text + extras()
+      }
+      // One rule for both ways the result can exceed the budget: a byte bound is
+      // not a token bound (CJK, base64 and dense symbol runs cost more tokens per
+      // byte than ASCII prose, so a capture inside the byte window can still blow
+      // the budget), and the timeout note, the exit status or the conflict notice
+      // can push an otherwise-fitting body over it. The fit below cannot shrink
+      // those, so spill the raw bytes and truncate the body instead of returning
+      // an over-budget result with no locator. An empty body has nothing to
+      // recover and keeps its plain rendering.
+      if (!(cut && file) && body && Token.estimate(render("", "")) > input.maxOutputTokens) {
+        file = yield* spillPending()
+        cut = true
       }
       const output = Truncate.fitTokenBudget(input.maxOutputTokens, head, suffix, render).output
 

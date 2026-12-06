@@ -94,15 +94,22 @@ export function tailBytes(text: string, maxBytes: number) {
 }
 
 /**
+ * Bytes of tail the fit keeps even when the budget is exhausted. The end of an
+ * output is where the failure line and the useful summary sit, so it is worth
+ * a few tokens of overshoot on a pathologically small budget.
+ */
+const TAIL_FLOOR_BYTES = 64
+
+/**
  * Fit a head/tail preview to an estimated-token budget.
  *
  * `render` builds the final text from the head and tail, so everything else in
  * the result — warning line, omission marker, metadata, recovery locator — is
- * charged against the same budget instead of riding along for free. The larger
- * side shrinks until the render fits. When even an empty head and tail do not
- * fit (a caller asked for a tiny payload), the render is returned as-is: the
- * recovery locator is worth more than the budget it overshoots, and dropping it
- * would leave the truncated result unrecoverable.
+ * charged against the same budget instead of riding along for free. Head and
+ * tail shrink together until the render fits, keeping the smaller end intact.
+ * When even that cannot fit (a caller asked for a tiny payload), the render is
+ * returned as-is: the recovery locator is worth more than the budget it
+ * overshoots, and dropping it would leave the truncated result unrecoverable.
  */
 export function fitTokenBudget(
   budget: number,
@@ -113,22 +120,27 @@ export function fitTokenBudget(
   let h = head
   let t = tail
   let output = render(h, t)
-  let used = estimate(output)
-  for (let i = 0; i < 8 && used > budget; i++) {
+  for (let i = 0; i < 4; i++) {
+    if (estimate(output) <= budget) break
     const hBytes = Buffer.byteLength(h, "utf-8")
     const tBytes = Buffer.byteLength(t, "utf-8")
-    // Nothing left to shrink: the markers and the recovery locator stay even
-    // when they alone exceed a very small budget.
     if (hBytes === 0 && tBytes === 0) break
-    // Shrink the larger side only: scaling both proportionally would shave
-    // characters off a short tail (the failure at the end of the output) while
-    // the head still dominates the budget. The 0.9 floor keeps the loop from
-    // crawling to the target one fractional percent at a time.
-    const ratio = Math.min(budget / used, 0.9)
-    if (hBytes >= tBytes) h = headBytes(h, Math.floor(hBytes * ratio))
-    else t = tailBytes(t, Math.floor(tBytes * ratio)).text
+    // What the fixed text costs on its own — warning line, omission marker,
+    // metadata, recovery locator. The rest of the budget is shared between head
+    // and tail by size, so both ends of the output survive the cut instead of
+    // one being emptied. The scale comes from the content's own token count, so
+    // it converges in a step or two even when the fixed text dominates.
+    const content = Math.max(0, budget - estimate(render("", "")))
+    const contentTokens = estimate(h) + estimate(t)
+    // 5% headroom: the estimate rounds per span, so an exact scale lands a
+    // token or two over the budget and the loop would shave bytes forever.
+    const scale = contentTokens > 0 ? Math.min(1, (content * 0.95) / contentTokens) : 1
+    const nextH = headBytes(h, Math.floor(hBytes * scale))
+    const nextT = tailBytes(t, Math.max(Math.min(tBytes, TAIL_FLOOR_BYTES), Math.floor(tBytes * scale))).text
+    if (nextH === h && nextT === t) break
+    h = nextH
+    t = nextT
     output = render(h, t)
-    used = estimate(output)
   }
   return { output, head: h, tail: t }
 }
