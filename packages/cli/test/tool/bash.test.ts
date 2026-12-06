@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { once } from "node:events"
+import { Writable } from "node:stream"
 import { Effect, Layer, ManagedRuntime } from "effect"
 import fs from "fs/promises"
 import os from "os"
@@ -6,7 +8,7 @@ import path from "path"
 import { Shell } from "../../src/shell/shell"
 import { Bus } from "../../src/bus"
 import * as BashInteractive from "../../src/tool/bash-interactive"
-import { BashTool, DEFAULT_MAX_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS_CEILING } from "../../src/tool/bash"
+import { BashTool, DEFAULT_MAX_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS_CEILING, drainWrite } from "../../src/tool/bash"
 import { Instance } from "../../src/project/instance"
 import { Filesystem, Token } from "../../src/util"
 import { tmpdir } from "../fixture/fixture"
@@ -1774,6 +1776,75 @@ describe("shell_cap", () => {
         }
       },
     })
+  })
+
+  test("re-fits the timeout note into a small requested budget", async () => {
+    await Instance.provide({
+      directory: projectRoot,
+      fn: async () => {
+        const bash = await initBash()
+        // The body is exactly 300 estimated tokens (dense CJK, 900 bytes — inside
+        // the 1200-byte capture window), so it fits the 300-token budget on its
+        // own; the timeout note appended afterwards is what pushes the assembled
+        // result over. The fit has to cover the note too.
+        const body = "字".repeat(300)
+        const code = `process.stdout.write(String.fromCodePoint(0x5b57).repeat(300));setTimeout(()=>{},5000)`
+        const command = `${PS.has(sh()) ? "& " : ""}${bin} -e ${evalarg(code)}`
+        const result = await Effect.runPromise(
+          bash.execute(
+            { command, description: "Timeout with note", timeout: 150, max_output_tokens: 300 },
+            ctx,
+          ),
+        )
+        mustTruncate(result)
+        expect(result.output).toContain("terminated command after exceeding timeout")
+        expect(Token.estimate(result.output)).toBeLessThanOrEqual(300)
+        const filepath = (result.metadata as { outputPath?: string }).outputPath
+        expect(filepath).toBeTruthy()
+        expect(result.output.endsWith(`Full output saved to: ${filepath}`)).toBe(true)
+        expect(await Filesystem.readText(filepath!)).toBe(body)
+      },
+    })
+  })
+})
+
+describe("spill_writer_applies_backpressure", () => {
+  test("awaits a slow sink and keeps the queued bytes bounded", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "mimo-spill-"))
+    const file = path.join(dir, "spill.bin")
+    const fd = await fs.open(file, "w")
+    const chunk = Buffer.alloc(64, 0x61)
+    const chunks = 200
+    const highWaterMark = 64
+    // A deliberately slow sink: one write per timer tick. A writer that ignores
+    // `write()` returning false would queue all 200 chunks (12.8 KB) here.
+    const sink = new Writable({
+      highWaterMark,
+      write(data, _encoding, callback) {
+        setTimeout(() => {
+          fd.write(data).then(
+            () => callback(),
+            (error) => callback(error),
+          )
+        }, 1)
+      },
+    })
+    let maxQueued = 0
+    let saved: Buffer
+    try {
+      for (let i = 0; i < chunks; i++) {
+        await drainWrite(sink, chunk)
+        maxQueued = Math.max(maxQueued, sink.writableLength)
+      }
+      sink.end()
+      await once(sink, "finish")
+      saved = await fs.readFile(file)
+    } finally {
+      await fd.close()
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+    expect(saved!.equals(Buffer.alloc(chunks * chunk.length, 0x61))).toBe(true)
+    expect(maxQueued).toBeLessThanOrEqual(highWaterMark)
   })
 })
 
