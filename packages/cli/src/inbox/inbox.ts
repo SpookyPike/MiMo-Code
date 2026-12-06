@@ -78,6 +78,9 @@ export interface AgentInput {
   senderActorID?: string
   content: string
   type?: string
+  // Identity of the producer's one logical input. A repeat of the same key
+  // returns the receipt already admitted instead of writing a second input.
+  idempotencyKey?: string
   legacyInboxID?: string
 }
 
@@ -141,6 +144,7 @@ export const layer = Layer.effect(
         }],
         type,
         legacyInboxID: input.legacyInboxID,
+        idempotencyKey: input.idempotencyKey,
         senderSessionID: input.senderSessionID,
         senderActorID: input.senderActorID,
       }, guard)

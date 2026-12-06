@@ -47,6 +47,7 @@ export interface Interface {
     guard?: AdmissionGuard,
   ) => Effect.Effect<Receipt>
   readonly getReceipt: (receiptId: string) => Effect.Effect<Receipt, ReceiptNotFound>
+  readonly findByIdempotencyKey: (key: string) => Effect.Effect<Receipt | undefined>
   readonly listAccepted: (lane: Lane) => Effect.Effect<Receipt[]>
   readonly claimNext: (
     lane: Lane,
@@ -268,6 +269,17 @@ export const layer: Layer.Layer<Service, never, Bus.Service> = Layer.effect(
       const row = yield* loadReceipt(receiptId)
       if (!row) return yield* Effect.fail(new ReceiptNotFound(receiptId))
       return toReceipt(row)
+    })
+
+    // Read-only projection for a producer that knows which input it admitted
+    // (a terminal actor report) but not the receipt id the lane assigned it.
+    const findByIdempotencyKey = Effect.fn("Inbox.findByIdempotencyKey")(function* (key: string) {
+      const row = yield* Effect.sync(() =>
+        Database.use((db) =>
+          db.select().from(InboxTable).where(and(eq(InboxTable.idempotency_key, key), promptOnly)).get(),
+        ),
+      )
+      return row ? toReceipt(row) : undefined
     })
 
     /** Fire-and-forget schedule: Controller owns receipts; kick only starts a lease when idle. */
@@ -646,6 +658,7 @@ export const layer: Layer.Layer<Service, never, Bus.Service> = Layer.effect(
     const impl: Interface = {
       accept,
       getReceipt,
+      findByIdempotencyKey,
       listAccepted,
       claimNext,
       ack,

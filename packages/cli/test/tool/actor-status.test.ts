@@ -9,7 +9,11 @@ import * as CrossSpawnSpawner from "../../src/effect/cross-spawn-spawner"
 import { Instance } from "../../src/project/instance"
 import { Session } from "../../src/session"
 import { SessionCheckpoint } from "../../src/session/checkpoint"
-import { MessageID, type SessionID } from "../../src/session/schema"
+import { MessageID, PartID, type SessionID } from "../../src/session/schema"
+import type { MessageV2 } from "../../src/session/message-v2"
+import { ProviderID, ModelID } from "../../src/provider/schema"
+import { InboxController } from "../../src/inbox"
+import { terminalReceiptKey } from "../../src/actor/notification"
 import { ActorTool } from "../../src/tool/actor"
 import { ActorRegistry } from "../../src/actor/registry"
 import { TaskRegistry } from "../../src/task/registry"
@@ -43,6 +47,7 @@ const it = testEffect(
     Team.defaultLayer,
     SessionCheckpoint.defaultLayer,
     TaskRegistry.defaultLayer,
+    InboxController.defaultLayer,
   ),
 )
 
@@ -57,6 +62,15 @@ interface StatusResponse {
   lastTurnTime?: number
   error?: string
   time?: { created: number; updated: number; completed?: number }
+  delivery?: {
+    status: "admitted" | "unverified" | "pending" | "not_applicable"
+    receiptID?: string
+    inputMessageID?: string
+    admission?: string
+    consumed?: boolean
+    outcome?: string
+    reason?: string
+  }
 }
 
 function parseOutput(output: string): StatusResponse {
@@ -389,6 +403,197 @@ describe("actor tool — status action", () => {
         expect(snap.status).toBe("unknown")
         expect(snap.actor_id).toBe(actorID)
         expect(snap.description).toBeUndefined()
+      }),
+    ),
+  )
+
+  // Plan 3 / item 3: the status projection carries the receipt for the
+  // execution that settled — ids and admission state, never the report body.
+  it.live("status projects the receipt of the settled execution", () =>
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const registry = yield* ActorRegistry.Service
+        const controller = yield* InboxController.Service
+        const chat = yield* sessions.create({ title: "receipt admitted" })
+        const actorID = yield* registry.allocateActorID(chat.id, "general")
+        yield* registry.register({
+          sessionID: chat.id,
+          actorID,
+          mode: "subagent",
+          agent: "general",
+          description: "reported task",
+          contextMode: "none",
+          background: true,
+          lifecycle: "ephemeral",
+        })
+        const resultMessageID = MessageID.ascending()
+        yield* registry.updateStatus(chat.id, actorID, {
+          status: "idle",
+          lastOutcome: "success",
+          resultMessageID,
+        })
+        const messageID = MessageID.ascending()
+        const message: MessageV2.User = {
+          id: messageID,
+          sessionID: chat.id,
+          agentID: "main",
+          role: "user",
+          time: { created: Date.now() },
+          agent: "build",
+          model: { providerID: ProviderID.make("test"), modelID: ModelID.make("test-model") },
+        }
+        const receipt = yield* controller.accept(
+          {
+            lane: { sessionID: chat.id, agentID: "main" },
+            message,
+            parts: [
+              {
+                id: PartID.ascending(),
+                messageID,
+                sessionID: chat.id,
+                type: "text",
+                text: "REPORT BODY THAT MUST NOT BE COPIED",
+              },
+            ] as MessageV2.Part[],
+            type: "actor_notification",
+            senderSessionID: chat.id,
+            senderActorID: actorID,
+            idempotencyKey: terminalReceiptKey({ sessionID: chat.id, actorID, resultMessageID }),
+          },
+          { deferKick: true },
+        )
+
+        const tool = yield* ActorTool
+        const def = yield* tool.init()
+        const result = yield* def.execute({ operation: { action: "status", actor_id: actorID } }, ctxFor(chat.id))
+        const snap = parseOutput(result.output)
+        expect(snap.delivery).toMatchObject({
+          status: "admitted",
+          receiptID: receipt.id,
+          inputMessageID: messageID,
+          admission: "accepted",
+          consumed: false,
+        })
+        expect(result.output).not.toContain("REPORT BODY THAT MUST NOT BE COPIED")
+      }),
+    ),
+  )
+
+  it.live("status says unverified when no receipt survives for the execution", () =>
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const registry = yield* ActorRegistry.Service
+        const chat = yield* sessions.create({ title: "receipt expired" })
+        const actorID = yield* registry.allocateActorID(chat.id, "general")
+        yield* registry.register({
+          sessionID: chat.id,
+          actorID,
+          mode: "subagent",
+          agent: "general",
+          description: "expired receipt",
+          contextMode: "none",
+          background: true,
+          lifecycle: "ephemeral",
+        })
+        yield* registry.updateStatus(chat.id, actorID, {
+          status: "idle",
+          lastOutcome: "success",
+          resultMessageID: MessageID.ascending(),
+        })
+
+        const tool = yield* ActorTool
+        const def = yield* tool.init()
+        const result = yield* def.execute({ operation: { action: "status", actor_id: actorID } }, ctxFor(chat.id))
+        const snap = parseOutput(result.output)
+        expect(snap.delivery?.status).toBe("unverified")
+        expect(snap.delivery?.receiptID).toBeUndefined()
+        expect(snap.delivery?.reason).toContain("expired")
+      }),
+    ),
+  )
+
+  it.live("status names a receiver that does not exist instead of implying delivery", () =>
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const registry = yield* ActorRegistry.Service
+        const chat = yield* sessions.create({ title: "receipt missing receiver" })
+        const actorID = yield* registry.allocateActorID(chat.id, "general")
+        yield* registry.register({
+          sessionID: chat.id,
+          actorID,
+          mode: "subagent",
+          parentActorID: "missing-parent",
+          agent: "general",
+          description: "orphaned report",
+          contextMode: "none",
+          background: true,
+          lifecycle: "ephemeral",
+        })
+        yield* registry.updateStatus(chat.id, actorID, {
+          status: "idle",
+          lastOutcome: "success",
+          resultMessageID: MessageID.ascending(),
+        })
+
+        const tool = yield* ActorTool
+        const def = yield* tool.init()
+        const result = yield* def.execute({ operation: { action: "status", actor_id: actorID } }, ctxFor(chat.id))
+        const snap = parseOutput(result.output)
+        expect(snap.delivery?.status).toBe("unverified")
+        expect(snap.delivery?.reason).toContain("missing-parent")
+      }),
+    ),
+  )
+
+  it.live("orphan_outcome_is_visible: an expired execution keeps its causal error and claims no delivery", () =>
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const registry = yield* ActorRegistry.Service
+        const chat = yield* sessions.create({ title: "receipt orphan" })
+        const actorID = yield* registry.allocateActorID(chat.id, "general")
+        yield* registry.register({
+          sessionID: chat.id,
+          actorID,
+          mode: "subagent",
+          agent: "general",
+          description: "crashed task",
+          contextMode: "none",
+          background: true,
+          lifecycle: "ephemeral",
+        })
+        const settled = yield* registry.failOrphan(
+          chat.id,
+          actorID,
+          "Subagent execution ended without a terminal outcome; no active execution remains.",
+          () => true,
+        )
+        expect(settled).toBe("failed")
+
+        const tool = yield* ActorTool
+        const def = yield* tool.init()
+        const result = yield* def.execute({ operation: { action: "status", actor_id: actorID } }, ctxFor(chat.id))
+        const snap = parseOutput(result.output)
+        expect(snap.executionState).toBe("failed")
+        expect(snap.error).toContain("no active execution remains")
+        expect(snap.delivery?.status).toBe("unverified")
+      }),
+    ),
+  )
+
+  it.live("status reports no delivery obligation for a foreground actor", () =>
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sessions = yield* Session.Service
+        const chat = yield* sessions.create({ title: "foreground main" })
+        const tool = yield* ActorTool
+        const def = yield* tool.init()
+        const result = yield* def.execute({ operation: { action: "status", actor_id: "main" } }, ctxFor(chat.id))
+        const snap = parseOutput(result.output)
+        expect(snap.delivery?.status).toBe("not_applicable")
       }),
     ),
   )

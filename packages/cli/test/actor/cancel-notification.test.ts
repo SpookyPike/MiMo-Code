@@ -15,7 +15,7 @@ import { Plugin } from "../../src/plugin"
 import { Provider as ProviderSvc } from "../../src/provider"
 import { Env } from "../../src/env"
 import { ModelID, ProviderID } from "../../src/provider/schema"
-import { SessionID } from "../../src/session/schema"
+import { MessageID, SessionID } from "../../src/session/schema"
 import { Question } from "../../src/question"
 import { Todo } from "../../src/session/todo"
 import { Session } from "../../src/session"
@@ -43,6 +43,8 @@ import { ActorExecution, type Execution } from "../../src/actor/execution"
 import { ActorRegistry } from "../../src/actor/registry"
 import { ActorWaiter } from "../../src/actor/waiter"
 import { Actor } from "../../src/actor/spawn"
+import { makeTerminalNotifier } from "../../src/actor/notification"
+import { ActorTool } from "../../src/tool/actor"
 import { Worktree } from "../../src/worktree"
 import { Memory } from "../../src/memory"
 import { History } from "../../src/history"
@@ -190,6 +192,8 @@ function makeLayer() {
   const inboxLayer = Inbox.defaultLayer
   return Layer.mergeAll(
     TestLLMServer.layer,
+    ActorWaiter.defaultLayer,
+    TaskRegistry.defaultLayer,
     Actor.layer.pipe(
       Layer.provideMerge(prompt),
       Layer.provide(Worktree.defaultLayer),
@@ -365,6 +369,126 @@ describe("Actor cancel notification (T41 unified terminal-status bridge)", () =>
       Effect.provide(Logger.layer([Logger.make((options) => { messages.push(String(options.message)) })])),
     )
   })
+  // Plan 3 / item 3: the receipt names what actually arrived — a partial result,
+  // or no body at all — instead of letting the outcome imply a full report.
+  it.live("[receipt] a partial result and an empty result each admit one receipt that says so", () =>
+    provideTmpdirServer(
+      Effect.fnUntraced(function* () {
+        const sessions = yield* Session.Service
+        const registry = yield* ActorRegistry.Service
+        const inbox = yield* Inbox.Service
+        const parent = yield* sessions.create({ title: "receipt names the report" })
+        const actorID = yield* registry.allocateActorID(parent.id, "general")
+        yield* registry.register({
+          sessionID: parent.id,
+          actorID,
+          mode: "subagent",
+          agent: "general",
+          description: "half a report",
+          contextMode: "none",
+          background: true,
+          lifecycle: "ephemeral",
+        })
+        const notifyTerminal = makeTerminalNotifier({ inbox, registry, sessions })
+
+        yield* registry.updateStatus(parent.id, actorID, {
+          status: "idle",
+          lastOutcome: "failure",
+          lastError: "provider unreachable",
+          resultMessageID: MessageID.ascending(),
+        })
+        yield* notifyTerminal({
+          sessionID: parent.id,
+          actorID,
+          source: "spawn",
+          status: "failed",
+          error: "provider unreachable",
+          result: "partial findings",
+        })
+        const failed = yield* parentInboxRows(parent.id)
+        expect(failed).toHaveLength(1)
+        expect(notificationText(failed[0])).toContain("Error: provider unreachable")
+        expect(notificationText(failed[0])).toContain("Partial result: partial findings")
+
+        // A later execution that produced no body at all is still one receipt.
+        yield* registry.updateStatus(parent.id, actorID, { status: "running" })
+        yield* registry.updateStatus(parent.id, actorID, {
+          status: "idle",
+          lastOutcome: "success",
+          resultMessageID: MessageID.ascending(),
+        })
+        yield* notifyTerminal({ sessionID: parent.id, actorID, source: "spawn", status: "completed" })
+        const both = yield* parentInboxRows(parent.id)
+        expect(both).toHaveLength(2)
+        expect(notificationText(both[1])).toContain("(no output)")
+        expect(new Set(both.map((row) => row.idempotency_key)).size).toBe(2)
+      }),
+      { git: true, config: providerCfg },
+    ),
+  )
+  // Plan 3 / item 3: a terminal outcome whose report could not be admitted
+  // leaves no receipt. A task journal on disk is not delivery evidence, and the
+  // status projection names the receiver that was missing.
+  it.live("[receipt] an undeliverable report leaves no receipt and names the missing receiver", () =>
+    provideTmpdirServer(
+      Effect.fnUntraced(function* ({ llm }) {
+        const actor = yield* Actor.Service
+        const sessions = yield* Session.Service
+        const registry = yield* ActorRegistry.Service
+        const inbox = yield* Inbox.Service
+        const parent = yield* sessions.create({ title: "missing receiver receipt" })
+        yield* llm.text("finished")
+        const child = yield* actor.spawn({
+          mode: "subagent",
+          sessionID: parent.id,
+          parentActorID: "missing-parent",
+          agentType: "build",
+          task: "finish",
+          context: "none",
+          tools: [],
+          background: true,
+          model: ref,
+        })
+        yield* Deferred.await(child.outcome)
+
+        // The worker's journal exists; the parent inbox still holds nothing.
+        const journal = `${Instance.current.directory}/tasks/T1/progress.md`
+        yield* Effect.promise(() => Bun.write(journal, "## §1 Goal\n- finished\n"))
+
+        // Replaying the same settled execution admits nothing either.
+        const notifyTerminal = makeTerminalNotifier({ inbox, registry, sessions })
+        yield* notifyTerminal({
+          sessionID: child.sessionID,
+          actorID: child.actorID,
+          source: "spawn",
+          status: "completed",
+          result: "finished",
+        })
+        expect((yield* parentInboxRows(parent.id, "missing-parent")).length).toBe(0)
+
+        const tool = yield* ActorTool
+        const def = yield* tool.init()
+        const result = yield* def.execute({ operation: { action: "status", actor_id: child.actorID } }, {
+          sessionID: parent.id,
+          messageID: MessageID.ascending(),
+          agent: "build",
+          abort: new AbortController().signal,
+          extra: {},
+          messages: [],
+          metadata: () => Effect.void,
+          ask: () => Effect.void,
+        })
+        const delivery = JSON.parse(result.output).delivery
+        expect(delivery.status).toBe("unverified")
+        expect(delivery.reason).toContain("missing-parent")
+        expect(delivery.receiptID).toBeUndefined()
+
+        // No wake was spent trying to deliver it.
+        expect(yield* llm.calls).toBe(1)
+      }),
+      { git: true, config: providerCfg },
+    ),
+  )
   // Desktop tool-step-schema: real inbox-woken execution entry, isolated LLM.
   for (const mode of ["subagent", "peer"] as const) {
     for (const terminal of ["success", "failure", "cancelled"] as const) {
