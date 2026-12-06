@@ -9,14 +9,28 @@ import { Log } from "../util"
 import { ToolID } from "./schema"
 import { TRUNCATION_DIR } from "./truncation-dir"
 import {
+  DEFAULT_MAX_OUTPUT_TOKENS,
   MAX_BYTES,
   MAX_LINES,
+  MAX_OUTPUT_TOKENS_CEILING,
+  fitTokenBudget,
+  headBytes,
   previewToolOutput,
+  tailBytes,
   type PreviewOptions,
   type PreviewResult,
 } from "./preview"
 
-export { MAX_BYTES, MAX_LINES, previewToolOutput }
+export {
+  DEFAULT_MAX_OUTPUT_TOKENS,
+  MAX_BYTES,
+  MAX_LINES,
+  MAX_OUTPUT_TOKENS_CEILING,
+  fitTokenBudget,
+  headBytes,
+  previewToolOutput,
+  tailBytes,
+}
 export type { PreviewResult }
 export type Options = PreviewOptions
 

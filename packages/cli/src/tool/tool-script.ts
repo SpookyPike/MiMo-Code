@@ -6,7 +6,7 @@ import ts from "typescript"
 import { Effect, Exit } from "effect"
 import type { Tool as AiTool } from "ai"
 import { EffectBridge, InstanceState } from "@/effect"
-import { Log, Filesystem, ToolCompat } from "@/util"
+import { Log, Filesystem, Token, ToolCompat } from "@/util"
 import { Agent } from "@/agent/agent"
 import type { ModelID, ProviderID } from "../provider/schema"
 import { MessageV2 } from "../session/message-v2"
@@ -35,7 +35,11 @@ const MAX_FILE_BYTES = 10 * 1024 * 1024
 const EXEC_PROGRESS_DEBOUNCE_MS = 150
 const TRACE_TAIL_ENTRIES = 20
 const EXEC_COMMAND_DEFAULT_YIELD_TIME_MS = 10_000
-const EXEC_COMMAND_DEFAULT_MAX_OUTPUT_TOKENS = 10_000
+const EXEC_COMMAND_DEFAULT_MAX_OUTPUT_TOKENS = Truncate.DEFAULT_MAX_OUTPUT_TOKENS
+/** Aggregate cap for the model-facing `exec` result — the same hard inline
+ *  ceiling the shell enforces per call. Nested results are individually
+ *  capped; their SUM was not. */
+const EXEC_RESULT_MAX_TOKENS = Truncate.MAX_OUTPUT_TOKENS_CEILING
 
 const ExecCommandParameters = z.object({
   cmd: z.string().describe("Shell command to execute."),
@@ -52,7 +56,9 @@ const ExecCommandParameters = z.object({
     .int()
     .positive()
     .optional()
-    .describe(`Output token budget. Defaults to ${EXEC_COMMAND_DEFAULT_MAX_OUTPUT_TOKENS} tokens.`),
+    .describe(
+      `Output token budget. Defaults to ${EXEC_COMMAND_DEFAULT_MAX_OUTPUT_TOKENS} tokens; larger requests are clamped to the ${Truncate.MAX_OUTPUT_TOKENS_CEILING}-token hard ceiling.`,
+    ),
   workdir: z
     .string()
     .optional()
@@ -588,11 +594,31 @@ export const ToolScriptTool = Tool.define(
               durationMs: t.durationMs,
               ...(t.error && { error: t.error.slice(0, 200) }),
             }))
+          // Aggregate cap for the model-facing result. Each nested shell call is
+          // capped on its own, but their SUM is not: three valid exec_command
+          // results still assemble into a model response far past the ceiling.
+          // Keep the head (status envelope, error text) and the tail (trace,
+          // closing tag) and point at the spilled full text.
+          const boundedOutput = (text: string) =>
+            Effect.gen(function* () {
+              if (Token.estimate(text) <= EXEC_RESULT_MAX_TOKENS) return text
+              const file = yield* truncate.write(text)
+              const suffix = Truncate.tailBytes(text, EXEC_RESULT_MAX_TOKENS * 2).text
+              const head = Truncate.headBytes(
+                text,
+                Math.max(0, Buffer.byteLength(text, "utf-8") - Buffer.byteLength(suffix, "utf-8")),
+              )
+              return Truncate.fitTokenBudget(EXEC_RESULT_MAX_TOKENS, head, suffix, (h, t) =>
+                `${h}\n\n…output truncated (original token count: ${Token.estimate(text)})…\n\n${t}\n\nFull output saved to: ${file}`,
+              ).output
+            })
           if (Buffer.byteLength(code, "utf8") > MAX_CODE_BYTES) {
             return {
               title: "code too large",
               metadata: terminalMetadata("code_error"),
-              output: `<exec status="code_error">\n<error_message>\ncode exceeds ${MAX_CODE_BYTES} bytes\n</error_message>\n</exec>`,
+              output: yield* boundedOutput(
+                `<exec status="code_error">\n<error_message>\ncode exceeds ${MAX_CODE_BYTES} bytes\n</error_message>\n</exec>`,
+              ),
             }
           }
 
@@ -694,7 +720,9 @@ export const ToolScriptTool = Tool.define(
             return {
               title: "transpile error",
               metadata: terminalMetadata("code_error"),
-              output: `<exec status="code_error">\n<error_message>\n${formatDiagnostics(result.diagnostics ?? [])}\n</error_message>\n</exec>`,
+              output: yield* boundedOutput(
+                `<exec status="code_error">\n<error_message>\n${formatDiagnostics(result.diagnostics ?? [])}\n</error_message>\n</exec>`,
+              ),
             }
           }
           const transpiled = result.outputText
@@ -1081,7 +1109,9 @@ return { __undef: __out.value === undefined, json: __out.value === undefined ? "
             return {
               title: status,
               metadata: terminalMetadata(status),
-              output: `<exec status="${status}">\n<error_message>\n${explained}\n</error_message>\n${logBlock}${traceBlock}</exec>`,
+              output: yield* boundedOutput(
+                `<exec status="${status}">\n<error_message>\n${explained}\n</error_message>\n${logBlock}${traceBlock}</exec>`,
+              ),
             }
           }
 
@@ -1101,7 +1131,9 @@ return { __undef: __out.value === undefined, json: __out.value === undefined ? "
             return {
               title: "result too large",
               metadata: terminalMetadata("budget_exceeded"),
-              output: `<exec status="budget_exceeded">\n<error_message>\nreturned value is ${returnedBytes} bytes (max ${MAX_RESULT_BYTES}). Aggregate or slice the data before returning.\n</error_message>\n${warningsBlock}${logBlock}${traceBlock}</exec>`,
+              output: yield* boundedOutput(
+                `<exec status="budget_exceeded">\n<error_message>\nreturned value is ${returnedBytes} bytes (max ${MAX_RESULT_BYTES}). Aggregate or slice the data before returning.\n</error_message>\n${warningsBlock}${logBlock}${traceBlock}</exec>`,
+              ),
             }
           }
 
@@ -1109,7 +1141,9 @@ return { __undef: __out.value === undefined, json: __out.value === undefined ? "
           return {
             title: `${subParts.length} tool calls`,
             metadata: terminalMetadata("completed"),
-            output: `<exec status="completed">\n<return_value>\n${returnedText}\n</return_value>\n${warningsBlock}${logBlock}${traceBlock}</exec>`,
+            output: yield* boundedOutput(
+              `<exec status="completed">\n<return_value>\n${returnedText}\n</return_value>\n${warningsBlock}${logBlock}${traceBlock}</exec>`,
+            ),
           }
         }).pipe(Effect.orDie),
     }

@@ -30,7 +30,9 @@ import * as BashTokenEfficient from "./bash_token_efficient_pipeline"
 import * as BashTokenEfficientHeuristic from "./bash_token_efficient_heuristic"
 
 const MAX_METADATA_LENGTH = 30_000
-export const DEFAULT_MAX_OUTPUT_TOKENS = 30_000
+/** Shared with `exec_command` (which routes into this tool) — see preview.ts. */
+export const DEFAULT_MAX_OUTPUT_TOKENS = Truncate.DEFAULT_MAX_OUTPUT_TOKENS
+export const MAX_OUTPUT_TOKENS_CEILING = Truncate.MAX_OUTPUT_TOKENS_CEILING
 const DEFAULT_TIMEOUT = Flag.MIMOCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS || 2 * 60 * 1000
 const PS = new Set(["powershell", "pwsh"])
 // Delete targets under the OS temp dir are exempt from the forced-ask
@@ -148,7 +150,7 @@ const Parameters = z.object({
     .int()
     .positive()
     .describe(
-      `Maximum approximate tokens returned inline. Defaults to ${DEFAULT_MAX_OUTPUT_TOKENS}. Full output is saved to tool storage when this limit is exceeded.`,
+      `Maximum approximate tokens returned inline. Defaults to ${DEFAULT_MAX_OUTPUT_TOKENS}; a larger request is clamped to the ${MAX_OUTPUT_TOKENS_CEILING}-token hard ceiling. Full output is saved to tool storage when this limit is exceeded.`,
     )
     .optional(),
   workdir: z
@@ -343,44 +345,14 @@ function preview(text: string) {
   return "...\n\n" + text.slice(-MAX_METADATA_LENGTH)
 }
 
-function headBytes(text: string, maxBytes: number) {
-  const buf = Buffer.from(text, "utf-8")
-  if (buf.length <= maxBytes) return text
-  let end = maxBytes
-  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--
-  return buf.subarray(0, end).toString("utf-8")
-}
-
-function tail(text: string, maxBytes: number) {
-  if (Buffer.byteLength(text, "utf-8") <= maxBytes) {
-    return {
-      text,
-      cut: false,
-    }
-  }
-
-  const lines = text.split("\n")
-  const out: string[] = []
-  let bytes = 0
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const size = Buffer.byteLength(lines[i], "utf-8") + (out.length > 0 ? 1 : 0)
-    if (bytes + size > maxBytes) {
-      if (out.length === 0) {
-        const buf = Buffer.from(lines[i], "utf-8")
-        let start = buf.length - maxBytes
-        if (start < 0) start = 0
-        while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++
-        out.unshift(buf.subarray(start).toString("utf-8"))
-      }
-      break
-    }
-    out.unshift(lines[i])
-    bytes += size
-  }
-  return {
-    text: out.join("\n"),
-    cut: true,
-  }
+/**
+ * Shrink `head` so it cannot overlap `tail` inside `text`. A dense capture
+ * (CJK, base64) fits the byte window yet blows the token budget, and a split
+ * that leaves no gap would count the omitted middle as negative and print the
+ * same bytes twice.
+ */
+function disjoint(text: string, head: string, tail: string) {
+  return Truncate.headBytes(head, Math.max(0, Buffer.byteLength(text, "utf-8") - Buffer.byteLength(tail, "utf-8")))
 }
 
 const parse = Effect.fn("BashTool.parse")(function* (command: string, ps: boolean) {
@@ -720,7 +692,7 @@ export const BashTool = Tool.define(
               const size = Buffer.byteLength(chunk, "utf-8")
               total += size
               if (Buffer.byteLength(first, "utf-8") < Math.floor(bytes / 2)) {
-                first = headBytes(first + chunk, Math.floor(bytes / 2))
+                first = Truncate.headBytes(first + chunk, Math.floor(bytes / 2))
               }
               list.push({ text: chunk, size })
               used += size
@@ -816,7 +788,7 @@ export const BashTool = Tool.define(
       }
       if (aborted) meta.push("User aborted the command")
       const raw = list.map((item) => item.text).join("")
-      const end = tail(raw, bytes)
+      const end = Truncate.tailBytes(raw, bytes)
       if (end.cut) cut = true
       if (!file && end.cut) {
         file = yield* trunc.write(raw)
@@ -857,23 +829,22 @@ export const BashTool = Tool.define(
         })
       }
 
-      let output = heuristic?.text ?? cleaned?.text ?? end.text
-      if (!output) output = "(no output)"
+      const body = heuristic?.text ?? cleaned?.text ?? end.text
 
-      if (cut && file) {
-        const suffix = tail(raw, bytes - Buffer.byteLength(first, "utf-8")).text
-        // Count only while the complete output is still in the bounded capture.
-        if (used === total) {
-          const removed = raw.slice(first.length, raw.length - suffix.length)
-          output = `Warning: truncated output (original token count: ${Token.estimate(raw)})\n\n${first}\n…${Token.estimate(removed)} tokens truncated…\n${suffix}`
-        } else {
-          output = `Warning: truncated output\n\n${first}\n…output truncated…\n${suffix}`
-        }
+      // A byte bound is not a token bound: CJK, base64 and dense symbol runs
+      // cost more tokens per byte than ASCII prose, so a capture that fits the
+      // byte window can still blow the caller's budget. Spill the raw text
+      // whenever the complete output exceeds the estimated-token budget, not
+      // only when the byte window did.
+      if (!file && Token.estimate(body) > input.maxOutputTokens) {
+        file = yield* trunc.write(raw)
+        cut = true
       }
 
-      if (meta.length > 0) {
-        output += "\n\n<bash_metadata>\n" + meta.join("\n") + "\n</bash_metadata>"
-      }
+      const suffix = Truncate.tailBytes(raw, Math.max(0, bytes - Buffer.byteLength(first, "utf-8"))).text
+      // Shrink the head, not the tail: the tail carries the failure at the end
+      // of the output, which is what the model needs.
+      const head = disjoint(raw, first, suffix)
 
       // Conflict-ownership affordance. When this command left git mid-merge with
       // unmerged paths, the result itself carries the rule (the conflict belongs
@@ -882,13 +853,37 @@ export const BashTool = Tool.define(
       // not re-read a system prompt assembled requests ago. Appended after command
       // output and never blocking; a tool-storage pointer may follow it so a
       // truncated result always ends with the address of its complete output.
-      output += yield* MergeConflict.annotate({
+      const annotation = yield* MergeConflict.annotate({
         git: gitSvc,
         cwd: input.cwd,
         command: input.command,
-        output,
+        output: body,
       })
-      if (cut && file) output += `\n\nFull output saved to: ${file}`
+
+      // Final rendering: head, tail, omission marker, metadata, the conflict
+      // notice and the recovery locator are all fitted to the same estimated
+      // token budget. The byte capture above is only the streaming bound.
+      const render = (h: string, t: string) => {
+        let text: string
+        if (cut && file) {
+          // Count only while the complete output is still in the bounded capture.
+          if (used === total) {
+            const removed = raw.slice(h.length, raw.length - t.length)
+            text = `Warning: truncated output (original token count: ${Token.estimate(raw)})\n\n${h}\n…${Token.estimate(removed)} tokens truncated…\n${t}`
+          } else {
+            text = `Warning: truncated output\n\n${h}\n…output truncated…\n${t}`
+          }
+        } else {
+          text = body || "(no output)"
+        }
+        if (meta.length > 0) {
+          text += "\n\n<bash_metadata>\n" + meta.join("\n") + "\n</bash_metadata>"
+        }
+        text += annotation
+        if (cut && file) text += `\n\nFull output saved to: ${file}`
+        return text
+      }
+      const output = Truncate.fitTokenBudget(input.maxOutputTokens, head, suffix, render).output
 
       return {
         title: input.description,
@@ -922,6 +917,13 @@ export const BashTool = Tool.define(
                 throw new Error(`Invalid timeout value: ${params.timeout}. Timeout must be a positive number.`)
               }
               const timeout = params.timeout ?? DEFAULT_TIMEOUT
+              // One ceiling for every caller: a direct `bash` call and a nested
+              // `exec_command` alias both arrive here, so the clamp cannot be
+              // bypassed by asking a different tool for more.
+              const maxOutputTokens = Math.min(
+                params.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+                MAX_OUTPUT_TOKENS_CEILING,
+              )
               const ps = PS.has(name)
               const root = yield* parse(params.command, ps)
               const scan = yield* collect(root, cwd, ps, shell)
@@ -968,17 +970,37 @@ export const BashTool = Tool.define(
                     description: params.description,
                   }),
                 ).pipe(Effect.orDie)
+                // The user saw the whole session in their terminal; the model
+                // gets the same bounded rendering as a non-interactive result,
+                // with the complete text spilled to tool storage.
+                const raw =
+                  interactiveResult.output ||
+                  `(interactive command completed with exit code ${interactiveResult.exitCode})`
+                let interactiveOutput = raw
+                let interactivePath: string | undefined
+                if (Token.estimate(raw) > maxOutputTokens) {
+                  interactivePath = yield* trunc.write(raw)
+                  const suffix = Truncate.tailBytes(raw, maxOutputTokens * 2).text
+                  interactiveOutput = Truncate.fitTokenBudget(
+                    maxOutputTokens,
+                    disjoint(raw, raw, suffix),
+                    suffix,
+                    (h, t) =>
+                      `Warning: truncated output (original token count: ${Token.estimate(raw)})\n\n${h}\n…output truncated…\n${t}\n\nFull output saved to: ${interactivePath}`,
+                  ).output
+                }
                 return {
                   title: params.description,
                   metadata: {
-                    output: interactiveResult.output || "(interactive command completed)",
+                    output: interactivePath
+                      ? preview(interactiveOutput)
+                      : interactiveResult.output || "(interactive command completed)",
                     exit: interactiveResult.exitCode,
                     description: params.description,
-                    truncated: false,
+                    truncated: interactivePath !== undefined,
+                    ...(interactivePath ? { outputPath: interactivePath } : {}),
                   },
-                  output:
-                    interactiveResult.output ||
-                    `(interactive command completed with exit code ${interactiveResult.exitCode})`,
+                  output: interactiveOutput,
                 }
               }
 
@@ -990,7 +1012,7 @@ export const BashTool = Tool.define(
                   cwd,
                   env: yield* shellEnv(ctx, cwd),
                   timeout,
-                  maxOutputTokens: params.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+                  maxOutputTokens,
                   description: params.description,
                 },
                 ctx,
