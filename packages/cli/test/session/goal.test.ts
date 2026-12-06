@@ -201,4 +201,15 @@ describe("Goal deterministic check", () => {
     expect(result.result).toBe("unmet")
     expect(result.evidence.length).toBeLessThan(2_100)
   })
+
+  // The drain grace belongs to the pipes, not to the check's runtime: a check
+  // slower than the grace must still hand its diagnostics to the operator.
+  unix("a check slower than the drain grace keeps its diagnostics", async () => {
+    await using tmp = await tmpdir({})
+    await using check = await installCheck('#!/bin/sh\nsleep 3\necho "3 tests failed" >&2\nexit 1\n')
+    const result = await runGoal(tmp.path, (goal) => goal.check({ id: check.name, cwd: tmp.path }))
+    expect(result.result).toBe("unmet")
+    expect(result.evidence).toContain("check exited 1")
+    expect(result.evidence).toContain("3 tests failed")
+  })
 })

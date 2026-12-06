@@ -100,18 +100,27 @@ export type CheckResult = {
   evidence: string
 }
 
-const drain = async (stream: Readable | null) => {
-  let text = ""
-  if (!stream) return text
-  // Keep consuming past the cap so the check never blocks on a full pipe;
-  // only the head is retained.
-  for await (const chunk of stream) if (text.length < CHECK_EVIDENCE_LIMIT) text += String(chunk)
-  return text
+const drain = (stream: Readable | null) => {
+  const out = { text: "" }
+  const done = (async () => {
+    if (!stream) return
+    // Keep consuming past the cap so the check never blocks on a full pipe;
+    // only the head is retained.
+    for await (const chunk of stream) if (out.text.length < CHECK_EVIDENCE_LIMIT) out.text += String(chunk)
+  })()
+  return { out, done: done.catch(() => undefined) }
 }
 
-/** A grandchild holding the pipe open must not outlive the check's own exit. */
-const boundedDrain = (read: Promise<string>) =>
-  Promise.race([read, new Promise<string>((done) => setTimeout(() => done(""), CHECK_DRAIN_GRACE_MS).unref())])
+/**
+ * Wait for the drains to settle, but only after the check itself has exited:
+ * the grace exists for a grandchild holding the pipe open, and must never
+ * pre-empt a check that is simply slower than the grace.
+ */
+const settle = (drains: Promise<unknown>[]) =>
+  Promise.race([
+    Promise.all(drains),
+    new Promise<void>((done) => setTimeout(done, CHECK_DRAIN_GRACE_MS).unref()),
+  ])
 
 const evidence = (status: string, stdout: string, stderr: string) => {
   const output = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n").slice(0, CHECK_EVIDENCE_LIMIT)
@@ -144,19 +153,19 @@ async function runCheck(input: { id: string; cwd: string; timeoutMs?: number }):
       abort: controller.signal,
       kill: "SIGTERM",
     })
-    const exited = proc.exited.then(
+    // Start draining immediately so the check never blocks on a full pipe, but
+    // only give the pipes their grace once the process is gone.
+    const stdout = drain(proc.stdout)
+    const stderr = drain(proc.stderr)
+    const exit = await proc.exited.then(
       (code) => ({ code }),
       (err: unknown) => ({ err }),
     )
-    const [stdout, stderr, exit] = await Promise.all([
-      boundedDrain(drain(proc.stdout)),
-      boundedDrain(drain(proc.stderr)),
-      exited,
-    ])
+    await settle([stdout.done, stderr.done])
     if (timedOut) return { result: "error", evidence: `check timed out after ${timeoutMs}ms` }
     if ("err" in exit) return { result: "error", evidence: `check could not run: ${errorMessage(exit.err)}` }
     if (proc.signalCode) return { result: "error", evidence: `check killed by ${proc.signalCode}` }
-    const text = evidence(`check exited ${exit.code}`, stdout, stderr)
+    const text = evidence(`check exited ${exit.code}`, stdout.out.text, stderr.out.text)
     if (exit.code === 0) return { result: "pass", evidence: text }
     if (exit.code === 1) return { result: "unmet", evidence: text }
     return { result: "error", evidence: text }
