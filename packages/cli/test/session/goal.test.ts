@@ -212,4 +212,17 @@ describe("Goal deterministic check", () => {
     expect(result.evidence).toContain("check exited 1")
     expect(result.evidence).toContain("3 tests failed")
   })
+
+  // The deadline governs the process, not the pipes: a check that exits just
+  // before it, while a grandchild keeps the pipe open, has a real verdict.
+  unix("an exit before the deadline is not turned into a timeout by the pipe grace", async () => {
+    await using tmp = await tmpdir({})
+    await using check = await installCheck(
+      '#!/bin/sh\nsleep 4 &\necho "grandchild holds the pipe" >&2\nexit 1\n',
+    )
+    const result = await runGoal(tmp.path, (goal) => goal.check({ id: check.name, cwd: tmp.path, timeoutMs: 500 }))
+    expect(result.result).toBe("unmet")
+    expect(result.evidence).toContain("check exited 1")
+    expect(result.evidence).toContain("grandchild holds the pipe")
+  })
 })

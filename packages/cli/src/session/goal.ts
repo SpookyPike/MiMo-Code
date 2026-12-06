@@ -161,6 +161,10 @@ async function runCheck(input: { id: string; cwd: string; timeoutMs?: number }):
       (code) => ({ code }),
       (err: unknown) => ({ err }),
     )
+    // The deadline governs the process, so it stops mattering once the process
+    // is gone: a real exit must not become a timeout because the pipes took
+    // their grace to close. `timedOut` already latched if it fired earlier.
+    clearTimeout(timer)
     await settle([stdout.done, stderr.done])
     if (timedOut) return { result: "error", evidence: `check timed out after ${timeoutMs}ms` }
     if ("err" in exit) return { result: "error", evidence: `check could not run: ${errorMessage(exit.err)}` }
