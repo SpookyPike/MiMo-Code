@@ -221,6 +221,21 @@ function normalizePath(input?: string) {
   return input
 }
 
+/**
+ * The text `run` hands to the session.
+ *
+ * With `--command` the positional arguments are that command's `arguments` —
+ * data, not prose — so they reach SessionPrompt.command verbatim: quoting them
+ * here would deliver literal quotes (and break any argument form whose parser
+ * expects the raw text, e.g. `/goal check=<id> -- <condition>`). Only the
+ * free-text message path quotes space-containing arguments into the message.
+ */
+export function buildRunMessage(input: { message: string[]; passthrough?: string[]; command?: string }) {
+  const args = [...input.message, ...(input.passthrough ?? [])]
+  if (input.command) return args.join(" ")
+  return args.map((arg) => (arg.includes(" ") ? `"${arg.replace(/"/g, '\\"')}"` : arg)).join(" ")
+}
+
 export const RunCommand = cmd({
   command: "run [message..]",
   describe: "run mimocode with a message",
@@ -310,9 +325,7 @@ export const RunCommand = cmd({
       })
   },
   handler: async (args) => {
-    let message = [...args.message, ...(args["--"] || [])]
-      .map((arg) => (arg.includes(" ") ? `"${arg.replace(/"/g, '\\"')}"` : arg))
-      .join(" ")
+    let message = buildRunMessage({ message: args.message, passthrough: args["--"], command: args.command })
 
     const directory = await (async () => {
       if (!args.dir) return undefined
