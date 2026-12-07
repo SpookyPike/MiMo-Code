@@ -9,7 +9,7 @@ import { bootstrap } from "../bootstrap"
 import { EOL } from "os"
 import { Filesystem, Log } from "../../util"
 import { createOpencodeClient, type OpencodeClient, type ToolPart } from "@mimo-ai/sdk/v2"
-import { Server } from "../../server/server"
+import { authHeaders, createSession, inProcessClient } from "./run-client"
 import { Provider } from "../../provider"
 import { Agent } from "../../agent/agent"
 import { Permission } from "../../permission"
@@ -393,8 +393,7 @@ export const RunCommand = cmd({
       if (baseID) return baseID
 
       const name = title()
-      const result = await sdk.session.create({ title: name, permission: rules })
-      return result.data?.id
+      return await createSession(sdk, { title: name, permission: rules })
     }
 
     async function execute(sdk: OpencodeClient) {
@@ -686,25 +685,17 @@ export const RunCommand = cmd({
       }
     }
 
+    const headers = authHeaders(args.password)
+
     if (args.attach) {
-      const headers = (() => {
-        const password = args.password ?? process.env.MIMOCODE_SERVER_PASSWORD
-        if (!password) return undefined
-        const username = process.env.MIMOCODE_SERVER_USERNAME ?? "mimocode"
-        const auth = `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`
-        return { Authorization: auth }
-      })()
       const sdk = createOpencodeClient({ baseUrl: args.attach, directory, headers })
       return await execute(sdk)
     }
 
     await bootstrap(process.cwd(), async () => {
-      const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
-        const request = new Request(input, init)
-        return Server.Default().app.fetch(request)
-      }) as typeof globalThis.fetch
-      const sdk = createOpencodeClient({ baseUrl: "http://opencode.internal", fetch: fetchFn })
-      await execute(sdk)
+      // In-process, but through the same HTTP surface — and therefore the same
+      // auth middleware, which rejects an unauthenticated POST /session.
+      await execute(inProcessClient(args.password))
     })
   },
 })
