@@ -835,7 +835,7 @@ export const layer = Layer.effect(
     // (`agent.checkpoint-writer.model`) only reaches it if something resolves it
     // first. That happens behind the same late-bind as the capture above, for the
     // same cycle reason. See checkpoint-writer-model-ref.ts.
-    const resolveWriterModel: CheckpointWriterModelResolver = CheckpointWriterModel.resolve(agents, provider)
+    const resolveWriterModel: CheckpointWriterModelResolver = CheckpointWriterModel.resolve(agents, provider, config)
     checkpointWriterModelRef.current = resolveWriterModel
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {

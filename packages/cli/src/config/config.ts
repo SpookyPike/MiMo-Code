@@ -267,6 +267,10 @@ const InfoSchema = Schema.Struct({
         description:
           "Whether to fork the parent agent's message prefix into the writer session for prefix-cache reuse. Requires provider cache-breakpoint support. Default: true.",
       }),
+      writer_inherit_providers: Schema.optional(Schema.Array(Schema.String)).annotate({
+        description:
+          "Provider IDs whose sessions keep writing their own checkpoints instead of using agent.checkpoint-writer.model. Use this to keep a local model's checkpoint on the box rather than sending it to the pinned writer. Default: [] (the pin applies to every provider).",
+      }),
       push_caps: Schema.optional(
         Schema.Struct({
           tasks_ledger: Schema.optional(PositiveInt).annotate({

@@ -43,7 +43,8 @@ describe("checkpoint writer model pin", () => {
         Effect.gen(function* () {
           const agents = yield* Agent.Service
           const provider = yield* Provider.Service
-          expect(yield* CheckpointWriterModel.resolve(agents, provider)()).toEqual({
+          const config = yield* Config.Service
+          expect(yield* CheckpointWriterModel.resolve(agents, provider, config)()).toEqual({
             providerID: "pin-provider",
             modelID: "pin-model",
           })
@@ -59,8 +60,9 @@ describe("checkpoint writer model pin", () => {
         Effect.gen(function* () {
           const agents = yield* Agent.Service
           const provider = yield* Provider.Service
+          const config = yield* Config.Service
           // ProviderTest's fake provider resolves any bare tier to its one model.
-          expect(yield* CheckpointWriterModel.resolve(agents, provider)("openai")).toEqual({
+          expect(yield* CheckpointWriterModel.resolve(agents, provider, config)("openai")).toEqual({
             providerID: "openai",
             modelID: "gpt-5.2",
           })
@@ -76,9 +78,34 @@ describe("checkpoint writer model pin", () => {
         Effect.gen(function* () {
           const agents = yield* Agent.Service
           const provider = yield* Provider.Service
-          expect(yield* CheckpointWriterModel.resolve(agents, provider)(ProviderID.make("session-provider"))).toBeUndefined()
+          const config = yield* Config.Service
+          expect(yield* CheckpointWriterModel.resolve(agents, provider, config)(ProviderID.make("session-provider"))).toBeUndefined()
         }),
       { config: {} },
+    ),
+  )
+  it.live(
+    "a provider listed in checkpoint.writer_inherit_providers keeps the parent's model",
+    provideTmpdirInstance(
+      () =>
+        Effect.gen(function* () {
+          const agents = yield* Agent.Service
+          const provider = yield* Provider.Service
+          const config = yield* Config.Service
+          // The pin is well-formed; the opt-out wins for the listed provider
+          // only, so the same config still pins every other provider.
+          expect(yield* CheckpointWriterModel.resolve(agents, provider, config)(ProviderID.make("local"))).toBeUndefined()
+          expect(yield* CheckpointWriterModel.resolve(agents, provider, config)(ProviderID.make("cloud"))).toEqual({
+            providerID: "pin-provider",
+            modelID: "pin-model",
+          })
+        }),
+      {
+        config: {
+          agent: { "checkpoint-writer": { model: "pin-provider/pin-model" } },
+          checkpoint: { writer_inherit_providers: ["local"] },
+        },
+      },
     ),
   )
 })

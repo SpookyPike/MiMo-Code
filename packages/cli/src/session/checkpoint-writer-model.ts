@@ -2,6 +2,7 @@ export * as CheckpointWriterModel from "./checkpoint-writer-model"
 
 import { Effect } from "effect"
 import type { Agent } from "@/agent/agent"
+import type { Config } from "@/config"
 import type { Provider } from "@/provider"
 import { ProviderID } from "@/provider/schema"
 import type { CheckpointWriterModelRef } from "./checkpoint-writer-model-ref"
@@ -30,9 +31,18 @@ import type { CheckpointWriterModelRef } from "./checkpoint-writer-model-ref"
  * (`checkpoint-writer-model-ref.ts`), the same way it stashes prefix capture.
  * `providerID` is the parent session's provider; a bare tier name is resolved
  * against it, exactly as a subagent spawned from that turn would be.
+ *
+ * `checkpoint.writer_inherit_providers` opts a provider out of the pin: a
+ * session running on one of those providers keeps the parent's model, so a
+ * local model's checkpoint stays on the box instead of being sent to a cloud
+ * writer. It yields `undefined` before the pin is even read, which is the same
+ * "inherit" answer a pinless agent gives.
  */
-export const resolve = (agents: Agent.Interface, provider: Provider.Interface) => (providerID?: string) =>
+export const resolve = (agents: Agent.Interface, provider: Provider.Interface, config: Config.Interface) => (providerID?: string) =>
   Effect.gen(function* () {
+    const cfg = yield* config.get()
+    const inherit = cfg.checkpoint?.writer_inherit_providers ?? []
+    if (providerID && inherit.includes(providerID)) return undefined as CheckpointWriterModelRef | undefined
     const writer = yield* agents.get("checkpoint-writer")
     if (!writer) return undefined as CheckpointWriterModelRef | undefined
     if (writer.modelRef) {
