@@ -219,6 +219,17 @@ export class OpenAIResponsesLanguageModel implements LanguageModelV3 {
 
     warnings.push(...inputWarnings)
 
+    // GPT-6.2 never caches the top-level `instructions` field (openai/codex#62312):
+    // a reusable system prompt sent there is billed as fresh input on every step
+    // while the rest of the prefix caches normally. Leading `input` with it as a
+    // `developer` message caches from the second step on, and is the same shape the
+    // converter emits for `systemMessageMode: "developer"`. A model that takes no
+    // system role at all (`"remove"`) keeps the field.
+    const instructions = modelConfig.systemMessageMode === "remove" ? openaiOptions?.instructions : undefined
+    if (openaiOptions?.instructions && modelConfig.systemMessageMode !== "remove") {
+      input.unshift({ role: "developer", content: openaiOptions.instructions })
+    }
+
     const strictJsonSchema = openaiOptions?.strictJsonSchema ?? false
 
     let include: OpenAIResponsesIncludeOptions = openaiOptions?.include
@@ -294,7 +305,7 @@ export class OpenAIResponsesLanguageModel implements LanguageModelV3 {
       previous_response_id: openaiOptions?.previousResponseId,
       store: openaiOptions?.store,
       user: openaiOptions?.user,
-      instructions: openaiOptions?.instructions,
+      instructions,
       service_tier: openaiOptions?.serviceTier,
       include,
       prompt_cache_key: openaiOptions?.promptCacheKey,
@@ -1815,10 +1826,13 @@ function getResponsesModelConfig(modelId: string): ResponsesModelConfig {
     }
   }
 
-  // o series reasoning models:
+  // o series and gpt-5/gpt-6 reasoning models. The gpt-6 family must not fall
+  // through to the non-reasoning defaults: that drops the reasoning effort and
+  // sends the system prompt as a `system` item instead of a `developer` one.
   if (
     modelId.startsWith("o") ||
     modelId.startsWith("gpt-5") ||
+    modelId.startsWith("gpt-6") ||
     modelId.startsWith("codex-") ||
     modelId.startsWith("computer-use")
   ) {
