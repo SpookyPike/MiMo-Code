@@ -1,6 +1,7 @@
 import fs from "fs/promises"
 import path from "path"
-import { checkpointPath, tasksDir } from "./checkpoint-paths"
+import { checkpointPath, notesPath, tasksDir } from "./checkpoint-paths"
+import { NOTES_TEMPLATE } from "./checkpoint-templates"
 import type { SessionID } from "./schema"
 import { Log } from "../util"
 
@@ -98,6 +99,26 @@ export function renderProgressDiffBlock(items: ProgressDiffItem[]): string {
     "  (progress: tasks/<TID>/progress.md, last-reconciled-written-at: <written-at from above>)",
   )
   return lines.join("\n")
+}
+
+/**
+ * True when notes.md holds anything the writer has not reconciled yet.
+ *
+ * "Reconciled" is exactly the harness's own reset state: the file is back to
+ * the NOTES_TEMPLATE header with no entries under it. So anything else — a
+ * main-agent entry appended since the last fire, or a legacy session whose
+ * notes were never reset — counts as work worth starting a writer for. A
+ * missing file means there is nothing to lose and nothing to reconcile.
+ *
+ * Used by tryStartCheckpointWriter's no-work gate (plan §2.1), which must not
+ * start a writer when the boundary has not moved AND nothing is dirty.
+ */
+export async function hasUnreconciledNotes(sessionID: SessionID): Promise<boolean> {
+  const body = await Bun.file(notesPath(sessionID))
+    .text()
+    .catch(() => "")
+  if (!body.trim()) return false
+  return body.trim() !== NOTES_TEMPLATE.trim()
 }
 
 // High-level convenience: scan + render in one call

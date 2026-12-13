@@ -16,6 +16,7 @@ import { Session as SessionNs } from "../../src/session"
 import { MessageID, PartID } from "../../src/session/schema"
 import { ModelID, ProviderID } from "../../src/provider/schema"
 import { ProviderTest } from "../fake/provider"
+import * as CheckpointContext from "../../src/session/checkpoint-context"
 import { testEffect } from "../lib/effect"
 import * as CrossSpawnSpawner from "../../src/effect/cross-spawn-spawner"
 
@@ -30,7 +31,7 @@ const ref = {
 // `outcomes` so the test can resolve it as success or failure on demand. This
 // lets us drive the checkpoint settle-watcher to a chosen terminal state and
 // then observe whether the watermark (last_checkpoint_message_id) advanced.
-const outcomes: Deferred.Deferred<AgentOutcome>[] = []
+const outcomes: { actorID: string; outcome: Deferred.Deferred<AgentOutcome> }[] = []
 const controllableActor = Layer.effect(
   Actor.Service,
   Effect.gen(function* () {
@@ -41,8 +42,9 @@ const controllableActor = Layer.effect(
         Effect.gen(function* () {
           counter += 1
           const outcome = yield* Deferred.make<AgentOutcome>()
-          outcomes.push(outcome)
-          return { actorID: `${input.agentType}-${counter}`, sessionID: input.sessionID, outcome }
+          const actorID = `${input.agentType}-${counter}`
+          outcomes.push({ actorID, outcome })
+          return { actorID, sessionID: input.sessionID, outcome }
         }),
       cancel: () => Effect.void,
       getForkContext: () => Effect.succeed(undefined),
@@ -109,8 +111,8 @@ function seedAndStartWriter() {
       promptOps: {} as never,
     })
     expect(started).toBe("started")
-    const outcome = outcomes[idxBefore]
-    return { info, outcome }
+    const { actorID, outcome } = outcomes[idxBefore]
+    return { info, outcome, actorID }
   })
 }
 
@@ -145,10 +147,15 @@ describe("checkpoint watermark is transactional (advances only on writer success
     provideTmpdirInstance(() =>
       Effect.gen(function* () {
         const svc = yield* SessionCheckpoint.Service
-        const { info, outcome } = yield* seedAndStartWriter()
+        const { info, outcome, actorID } = yield* seedAndStartWriter()
 
         const before = yield* svc.lastBoundary(info.id).pipe(Effect.catch(() => Effect.succeed(undefined)))
         expect(before ?? undefined).toBeUndefined()
+
+        // A publish record is what the preStop hook writes after the content
+        // validator passed and the rename landed. Success alone is not enough:
+        // actor/spawn.ts reports success even after the hook gave up.
+        CheckpointContext.recordPublish(info.id, actorID)
 
         // Resolve THIS writer's outcome as SUCCESS.
         yield* Deferred.succeed(outcome, { status: "success" } as AgentOutcome)
@@ -162,6 +169,62 @@ describe("checkpoint watermark is transactional (advances only on writer success
           yield* Effect.sleep("50 millis")
         }
         expect(wm).toBeTruthy()
+      }),
+    ),
+  )
+
+  it.live(
+    "writer SUCCESS with NO publish record → watermark does NOT advance (preStop gave up after MAX_PRE_REACT)",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const svc = yield* SessionCheckpoint.Service
+        const { info, outcome } = yield* seedAndStartWriter()
+
+        // This is the pre-existing defect the gate exists for: actor/spawn.ts
+        // delivers status:"success" even when the preStop hook exhausted
+        // MAX_PRE_REACT with unresolved validation errors. Nothing was
+        // published, so the delta must stay uncovered.
+        yield* Deferred.succeed(outcome, { status: "success" } as AgentOutcome)
+
+        yield* Effect.sleep("500 millis")
+        const after = yield* svc.lastBoundary(info.id).pipe(Effect.catch(() => Effect.succeed(undefined)))
+        expect(after ?? undefined).toBeUndefined()
+      }),
+    ),
+  )
+
+  it.live(
+    "publish record + FAILURE outcome → watermark does NOT advance",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const svc = yield* SessionCheckpoint.Service
+        const { info, outcome, actorID } = yield* seedAndStartWriter()
+
+        // Both halves are required. A publication the actor never confirmed is
+        // not a committed checkpoint.
+        CheckpointContext.recordPublish(info.id, actorID)
+        yield* Deferred.succeed(outcome, { status: "failure", error: "boom" })
+
+        yield* Effect.sleep("500 millis")
+        const after = yield* svc.lastBoundary(info.id).pipe(Effect.catch(() => Effect.succeed(undefined)))
+        expect(after ?? undefined).toBeUndefined()
+      }),
+    ),
+  )
+
+  it.live(
+    "publish record from ANOTHER actor does not authorize this writer's advance",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const svc = yield* SessionCheckpoint.Service
+        const { info, outcome } = yield* seedAndStartWriter()
+
+        CheckpointContext.recordPublish(info.id, "some-other-writer")
+        yield* Deferred.succeed(outcome, { status: "success" } as AgentOutcome)
+
+        yield* Effect.sleep("500 millis")
+        const after = yield* svc.lastBoundary(info.id).pipe(Effect.catch(() => Effect.succeed(undefined)))
+        expect(after ?? undefined).toBeUndefined()
       }),
     ),
   )

@@ -1,6 +1,7 @@
 import fs from "fs/promises"
 import path from "path"
-import { SessionID } from "./schema"
+import { Data, Effect } from "effect"
+import { SessionID, MessageID } from "./schema"
 import { ProjectID } from "@/project/schema"
 import {
   metaDir,
@@ -18,6 +19,7 @@ import {
   type Violation,
 } from "./checkpoint-validator"
 import { CHECKPOINT_SECTION_BUDGETS, MEMORY_SECTION_BUDGETS } from "./checkpoint-templates"
+import * as CheckpointContext from "./checkpoint-context"
 import * as Telemetry from "./telemetry"
 
 /**
@@ -40,7 +42,9 @@ export async function loadPriorDiscoveredTitles(
  * Caller passes pre-computed `priorTitles` and `expectedRevisions` so they
  * are not re-read on each retry attempt.
  *
- * Used by `tryStartCheckpointWriter`'s validate-retry loop.
+ * Used by `tryStartCheckpointWriter`'s validate-retry loop, and by the
+ * splitover plugin's preStop hook in LEGACY mode — where the writer edited
+ * checkpoint.md in place, so the disk copy IS the candidate.
  */
 export async function runValidatorsForCkpt(
   sessionID: SessionID,
@@ -52,6 +56,35 @@ export async function runValidatorsForCkpt(
   },
 ): Promise<Violation[]> {
   const checkpointContent = await Bun.file(checkpointPath(sessionID)).text().catch(() => "")
+  return runValidatorsForCkptContent(checkpointContent, { ...injected, sessionID })
+}
+
+/**
+ * The same validators, against content held in memory instead of read from
+ * `checkpoint.md`.
+ *
+ * This is the single source of validation outcomes, and it is what makes the
+ * patch writer work at all: under patch mode `checkpoint.md` on disk is
+ * UNCHANGED until publication, so a disk-reading validator would report
+ * `topic-missing` on every preStop and loop the writer up to MAX_PRE_REACT
+ * against a file it was never supposed to have written yet. preStop therefore
+ * validates the assembled document here, and only a clean result is published.
+ *
+ * MEMORY.md stays a disk read: project memory is still edited in place (the
+ * atomic guarantee covers checkpoint.md only — see plan §1b limitations), so the
+ * on-disk copy is the candidate for those rules.
+ */
+export async function runValidatorsForCkptContent(
+  checkpointContent: string,
+  injected: {
+    priorTitles: Set<string>
+    expectedRevisions: { id: string; expectedText: string }[]
+    projectID: ProjectID
+    budgets?: { checkpoint: number; memory: number; progress_per_task: number }
+    /** Session the content belongs to. Telemetry correlation only. */
+    sessionID?: SessionID
+  },
+): Promise<Violation[]> {
   const memoryContent = await Bun.file(memoryPath(injected.projectID)).text().catch(() => "")
 
   const violations: Violation[] = []
@@ -96,7 +129,7 @@ export async function runValidatorsForCkpt(
   // even when the preStop hook gave up after MAX_PRE_REACT, so a green actor
   // outcome does not imply a valid file. Counts only: no file text, no paths.
   Telemetry.record("checkpoint.validate", {
-    session_id: sessionID,
+    session_id: injected.sessionID,
     checkpoint_present: checkpointContent.length > 0,
     memory_present: memoryContent.length > 0,
     violations: violations.length,
@@ -130,6 +163,92 @@ export async function runTaskProgressValidators(sessionID: SessionID): Promise<V
     }
   }
   return violations
+}
+
+/**
+ * Why a publication did not happen. Typed so callers can distinguish a
+ * caller error (empty content) from an I/O failure without string matching.
+ */
+export class CheckpointPublishError extends Data.TaggedError("CheckpointPublishError")<{
+  readonly reason: "empty" | "io"
+  readonly detail: string
+  readonly cause?: unknown
+}> {}
+
+/**
+ * Publish validated checkpoint content atomically (plan §1b).
+ *
+ * Write `checkpoint.md.tmp` → `fh.sync()` → `rename` onto `checkpoint.md`, then
+ * record the publication. The rename is the commit point: readers open by path,
+ * so they see either the whole old file or the whole new one, never a torn
+ * write, and an open fd keeps the old inode alive until it is closed.
+ *
+ * The publish record is written only AFTER the rename succeeds, and the settle
+ * watcher advances `last_checkpoint_message_id` only when it finds one. That
+ * ordering is what makes the two facts transactional:
+ *   - death before rename  → prior complete file + old watermark (consistent);
+ *   - death after rename   → newer file + old watermark = re-cover, never a gap;
+ *   - both done            → file and watermark move together.
+ *
+ * SCOPE: the atomic guarantee covers `checkpoint.md` only. `MEMORY.md` and
+ * `notes.md` are still written in place by the writer, and main-agent file
+ * tools can still edit `checkpoint.md` behind the writer's back (the patch
+ * tool's base-hash CAS catches that and re-snapshots once).
+ *
+ * `node:fs/promises` rather than `Bun.file` on purpose: this is core code that
+ * also ships through `script/build-node.ts` (AGENTS.md, "Bun and Node
+ * runtimes"). The `Bun.file` reads at checkpoint-retry.ts:32 are legacy.
+ */
+export function publishCheckpoint(input: {
+  sessionID: SessionID
+  actorID: string
+  content: string
+  endMessageID?: MessageID
+}): Effect.Effect<void, CheckpointPublishError> {
+  return Effect.gen(function* () {
+    if (input.content.trim().length === 0) {
+      return yield* new CheckpointPublishError({
+        reason: "empty",
+        detail: "refusing to publish empty checkpoint content",
+      })
+    }
+
+    const dir = metaDir(input.sessionID)
+    const target = checkpointPath(input.sessionID)
+    const tmp = `${target}.tmp`
+
+    yield* Effect.tryPromise({
+      try: async () => {
+        await fs.mkdir(dir, { recursive: true })
+        const fh = await fs.open(tmp, "w")
+        try {
+          await fh.writeFile(input.content, "utf-8")
+          // Durability before visibility: without the sync the rename could be
+          // ordered ahead of the data on a crash, leaving a complete-LOOKING
+          // name pointing at a truncated inode.
+          await fh.sync()
+        } finally {
+          await fh.close()
+        }
+        await fs.rename(tmp, target)
+      },
+      catch: (cause) =>
+        new CheckpointPublishError({
+          reason: "io",
+          detail: `failed to publish checkpoint.md: ${cause instanceof Error ? cause.message : String(cause)}`,
+          cause,
+        }),
+    })
+
+    CheckpointContext.recordPublish(input.sessionID, input.actorID, { endMessageID: input.endMessageID })
+
+    Telemetry.record("checkpoint.publish", {
+      session_id: input.sessionID,
+      writer_actor_id: input.actorID,
+      end_message_id: input.endMessageID,
+      bytes: Buffer.byteLength(input.content),
+    })
+  })
 }
 
 /**

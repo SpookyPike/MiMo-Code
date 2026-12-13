@@ -15,6 +15,7 @@ import { TaskRegistry } from "../../src/task/registry"
 import { SessionCheckpoint } from "../../src/session/checkpoint"
 import { checkpointPath } from "../../src/session/checkpoint-paths"
 import { SessionPrune } from "../../src/session/prune"
+import * as CheckpointContext from "../../src/session/checkpoint-context"
 import { Database } from "../../src/storage"
 import { SessionTable, MessageTable } from "../../src/session/session.sql"
 import { Log } from "../../src/util"
@@ -71,8 +72,13 @@ const recordingActor = Layer.effect(
             task: input.task,
           }
           const outcome = yield* Deferred.make<AgentOutcome>()
+          const actorID = `${input.agentType}-${counter}`
           if (settleNextSuccess.value) {
             settleNextSuccess.value = false
+            // Faithful stand-in for the preStop hook: a writer that reports
+            // success has already published. The settle watcher gates on the
+            // publish record, not the outcome.
+            CheckpointContext.recordPublish((input.parentSessionID ?? input.sessionID) as never, actorID)
             yield* Deferred.succeed(outcome, { status: "success", finalText: "ok" })
           }
           pendingOutcomes.push(outcome)

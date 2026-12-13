@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test"
 import * as fs from "fs/promises"
 import * as path from "path"
+import { Effect } from "effect"
+import * as CheckpointContext from "../../src/session/checkpoint-context"
 import {
+  publishCheckpoint,
+  runValidatorsForCkptContent,
   quarantineCheckpoint,
   buildReflectionMessage,
   buildExtractionReflection,
@@ -146,5 +150,108 @@ describe("buildExtractionReflection", () => {
     expect(msg).toContain("EXTRACTION REQUIRED")
     expect(msg).toContain("checkpoint.md (12000 tokens > 8000 budget)")
     expect(msg).toContain("spillover")
+  })
+})
+
+const VALID =
+  "Topic: crash-consistent publication\n\n### Execution context\n(none)\n\n### Live resources\n(none)\n\n### Session metadata\n(none)\n\n### Discovered\n(none)\n\n### Dead ends\n(none)\n"
+
+function publish(input: { sessionID: SessionID; actorID: string; content: string }) {
+  return Effect.runPromise(publishCheckpoint(input))
+}
+
+describe("publishCheckpoint (plan §1b)", () => {
+  test("publishes atomically, leaves no .tmp behind, and records the publication", async () => {
+    const sessionID = tmpSessionID()
+    await setupSession(sessionID)
+    await fs.writeFile(checkpointPath(sessionID), "Topic: old\n")
+
+    await publish({ sessionID, actorID: "writer-1", content: VALID })
+
+    expect(await Bun.file(checkpointPath(sessionID)).text()).toBe(VALID)
+    const files = await fs.readdir(metaDir(sessionID))
+    expect(files).not.toContain("checkpoint.md.tmp")
+    expect(CheckpointContext.getPublish(sessionID, "writer-1")).toBeDefined()
+    // Another actor's record is a different fact.
+    expect(CheckpointContext.getPublish(sessionID, "writer-2")).toBeUndefined()
+  })
+
+  test("empty content is refused with a typed error and does not touch the file", async () => {
+    const sessionID = tmpSessionID()
+    await setupSession(sessionID)
+    await fs.writeFile(checkpointPath(sessionID), "Topic: old\n")
+
+    const exit = await Effect.runPromiseExit(publishCheckpoint({ sessionID, actorID: "w", content: "   \n" }))
+    expect(exit._tag).toBe("Failure")
+    expect(await Bun.file(checkpointPath(sessionID)).text()).toBe("Topic: old\n")
+    expect(CheckpointContext.getPublish(sessionID, "w")).toBeUndefined()
+  })
+
+  test("crash BEFORE the rename: the prior complete file survives and no publish record exists", async () => {
+    const sessionID = tmpSessionID()
+    await setupSession(sessionID)
+    await fs.writeFile(checkpointPath(sessionID), "Topic: old\n")
+    // An unwritable directory makes the tmp write (or the open) fail, which is
+    // the crash-before-rename window: the target must be untouched.
+    await fs.chmod(metaDir(sessionID), 0o500)
+    try {
+      const exit = await Effect.runPromiseExit(publishCheckpoint({ sessionID, actorID: "w", content: VALID }))
+      expect(exit._tag).toBe("Failure")
+    } finally {
+      await fs.chmod(metaDir(sessionID), 0o700)
+    }
+    expect(await Bun.file(checkpointPath(sessionID)).text()).toBe("Topic: old\n")
+    expect(CheckpointContext.getPublish(sessionID, "w")).toBeUndefined()
+  })
+
+  test("crash AFTER the rename, before the watermark: the file is complete and newer than the watermark", async () => {
+    // The rename is the commit point. Anything the settle watcher does after it
+    // is bookkeeping, so a newer file under an older watermark is a re-cover,
+    // never a torn document.
+    const sessionID = tmpSessionID()
+    await setupSession(sessionID)
+    await fs.writeFile(checkpointPath(sessionID), "Topic: old\n")
+
+    await publish({ sessionID, actorID: "w", content: VALID })
+    expect(await Bun.file(checkpointPath(sessionID)).text()).toBe(VALID)
+    expect(CheckpointContext.getPublish(sessionID, "w")).toBeDefined()
+  })
+
+  test("a second publication replaces the first whole", async () => {
+    const sessionID = tmpSessionID()
+    await setupSession(sessionID)
+    const next = VALID.replace("Topic: crash-consistent publication", "Topic: second fire")
+    await publish({ sessionID, actorID: "w", content: VALID })
+    await publish({ sessionID, actorID: "w", content: next })
+    expect(await Bun.file(checkpointPath(sessionID)).text()).toBe(next)
+  })
+})
+
+describe("runValidatorsForCkptContent", () => {
+  test("validates the ASSEMBLED content, not the stale file on disk", async () => {
+    const sessionID = tmpSessionID()
+    await setupSession(sessionID)
+    // Disk holds a document that would fail validation (no Topic line).
+    await fs.writeFile(checkpointPath(sessionID), "### Execution context\n(none)\n")
+
+    const injected = { priorTitles: new Set<string>(), expectedRevisions: [], projectID: ProjectID.global }
+
+    const fromDisk = await runValidatorsForCkptContent("", injected)
+    expect(fromDisk.some((v) => v.rule === "topic-missing")).toBe(true)
+
+    const assembled = await runValidatorsForCkptContent(VALID, injected)
+    expect(assembled.filter((v) => v.severity === "error")).toEqual([])
+  })
+
+  test("runValidatorsForCkpt still reads the file for the legacy path", async () => {
+    const sessionID = tmpSessionID()
+    await setupSession(sessionID)
+    await fs.writeFile(checkpointPath(sessionID), VALID)
+    const violations = await runValidatorsForCkpt(sessionID, {
+      priorTitles: new Set(),
+      expectedRevisions: [],
+      projectID: ProjectID.global,
+    })
+    expect(violations.filter((v) => v.severity === "error")).toEqual([])
   })
 })

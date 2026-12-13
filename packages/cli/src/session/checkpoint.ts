@@ -46,7 +46,14 @@ import { adjustBoundaryForApiInvariants } from "./boundary"
 import { alignToNonToolResultUser } from "./checkpoint-align"
 import { loadPriorDiscoveredTitles } from "./checkpoint-retry"
 import * as CheckpointContext from "./checkpoint-context"
-import { buildProgressDiff } from "./checkpoint-progress-reconcile"
+import {
+  buildProgressDiff,
+  buildProgressDiffItems,
+  hasUnreconciledNotes,
+  renderProgressDiffBlock,
+  type ProgressDiffItem,
+} from "./checkpoint-progress-reconcile"
+import { hashContent, indexSections } from "./checkpoint-merge"
 import { isBoundaryUser, isRebuildBoundary, renderTailDigest } from "./tail-digest"
 
 const log = Log.create({ service: "session.checkpoint" })
@@ -488,7 +495,33 @@ function composeWriterPrompt(input: {
   notesFile: string
   rangeDesc: string
   progressDiff: string  // Spec ② Chain 2: empty string when nothing to reconcile
+  /**
+   * Present only when `checkpoint.writer_patch` is on. Its presence switches the
+   * prompt from "edit checkpoint.md" to "send patches through checkpoint_patch",
+   * and moves the notes reset out of the model's hands (see NOTES_RESET below).
+   */
+  patch?: {
+    baseHash: string
+    maxBatches: number
+    maxCorrectiveRounds: number
+    tokenCeiling: number
+    headings: string[]
+    taskLedger: string
+    activeIntent: string
+  }
 }): string {
+  const patch = input.patch
+  const notesReset = patch
+    ? [
+        "For notes.md: do NOT write NOTES_PATH. The harness resets notes.md to its template AFTER the checkpoint is published, so a crash between a model-driven reset and publication cannot lose the entries. Anything in notes.md you want kept must reach checkpoint §9 (or §3/§7/§11) through a checkpoint_patch batch in this fire.",
+      ].join("\n")
+    : [
+        "  For notes.md:",
+        "    If notes.md contains volatile operational state to retain, write the §9 entry first using `edit` on CHECKPOINT_PATH. Wait for the tool to report that the edit succeeded, then read §9 back and confirm that it contains the migrated state from notes.md.",
+        "    Only after confirming the §9 edit succeeded (when required) and all other required notes migrations succeeded may you overwrite notes.md. The notes reset is the LAST tool call of the fire. Never reset notes.md first or include its reset in the same batch as any migration or confirmation.",
+        "    If a required §9 edit was skipped, failed, or could not be confirmed, or any other required notes migration is unconfirmed, leave notes.md untouched and report that it was preserved because migration was not confirmed. Stop the fire and follow the failure response below.",
+        "    On success, use `write` to overwrite NOTES_PATH with the NOTES_TEMPLATE header from Turn 1 byte-for-byte and with no scratch entries (see SECRET EXCLUSION). The main agent appends fresh entries in subsequent turns.",
+      ].join("\n")
   return [
     "<system-reminder>",
     "You are now operating in checkpoint-writer mode. Ignore the general coding-assistant framing in the system prompt above. The read, write, edit, glob, grep, and task tools are available; do not invoke others.",
@@ -513,7 +546,57 @@ function composeWriterPrompt(input: {
     "",
     input.progressDiff,
     "",
-    PROMPT_CHECKPOINT_WRITER.replace("{{SECTION_BUDGETS}}", renderSectionBudgets(CHECKPOINT_SECTION_BUDGETS)),
+    patch
+      ? [
+          "========================================================================",
+          "PATCH MODE — THE HARNESS OWNS CHECKPOINT_PATH.",
+          "========================================================================",
+          "",
+          `BASE_HASH = ${patch.baseHash}`,
+          "That hash identifies the checkpoint snapshot this fire started from. Every",
+          "`checkpoint_patch` call must echo it verbatim as `base_hash`.",
+          "",
+          "Do NOT write CHECKPOINT_PATH with write/edit/apply_patch. Send only the",
+          "sections that CHANGED through `checkpoint_patch`, one batch per section:",
+          "  { base_hash, batches: [{ section, body, source_message_ids }] }",
+          "`body` is the content BELOW the heading and its italic _instruction_ line;",
+          "never repeat the heading or the italic line. A section you do not send is",
+          "carried forward byte-for-byte, so do not resend unchanged sections.",
+          "",
+          `Budget for this fire: ${patch.maxBatches} batches, ${patch.tokenCeiling} estimated`,
+          `tokens of patch bodies, ${patch.maxCorrectiveRounds} corrective round(s). Going over any of`,
+          "them switches this fire to the legacy in-place writer.",
+          "",
+          "Section headings in the snapshot:",
+          ...patch.headings.map((heading) => `  ${heading}`),
+          "",
+          "§7 and §9 bodies CONTAIN required `### ` sub-sections (### Discovered /",
+          "### Dead ends under §7; ### Execution context / ### Live resources /",
+          "### Session metadata under §9). They are part of the body, so a batch for",
+          "§7 or §9 must carry them; dropping one fails validation.",
+          "========================================================================",
+          "",
+          "§1 ACTIVE INTENT — exact user text, bound to the message that carries it.",
+          "Quote it verbatim (SECRET EXCLUSION still applies). Do not substitute your",
+          "own recollection of the request.",
+          "",
+          patch.activeIntent,
+          "",
+          "§4 TASK TREE — rendered by the harness from the task registry, which is the",
+          "authoritative source. Do NOT call the `task` tool and do NOT re-derive",
+          "statuses. Copy this block into §4, adding the",
+          "`(progress: tasks/<id>/progress.md, last-reconciled-written-at: <n>)` suffix",
+          "for any task the SUBAGENT PROGRESS block lists as NEW or CHANGED, and",
+          "carrying an existing marker forward otherwise.",
+          "",
+          patch.taskLedger,
+          "",
+        ].join("\n")
+      : "",
+    PROMPT_CHECKPOINT_WRITER.replace("{{SECTION_BUDGETS}}", renderSectionBudgets(CHECKPOINT_SECTION_BUDGETS)).replace(
+      "{{NOTES_RESET}}",
+      notesReset,
+    ),
     "</system-reminder>",
     "",
     `Write the next checkpoint for this session.`,
@@ -522,6 +605,80 @@ function composeWriterPrompt(input: {
     "",
     "Use the `task` tool for ALL task state ops (create / start / progress / done / abandon / approve / rename / block / unblock / batch_create). Follow the file edit, notes reset, and failure response instructions above. If the fire completes successfully, reply with exactly CHECKPOINT_COMPLETE.",
   ].join("\n")
+}
+
+/**
+ * Render §4's task tree from the task registry (plan §2.2). The writer used to
+ * call the `task` tool for this and then re-derive statuses; the harness owns
+ * the DB, so it renders the tree once, deterministically, and the writer only
+ * writes prose around it. Order is by id (creation order), not by status, so
+ * two renders of the same registry are byte-identical.
+ */
+function renderTaskLedger(tasks: TaskRegistry.Interface, sessionID: SessionID): Effect.Effect<string> {
+  return tasks
+    .list({ session_id: sessionID, include_terminal: true })
+    .pipe(
+      Effect.map((rows) => {
+        if (rows.length === 0) return "(no tasks registered)"
+        const statusIcon = (status: string) =>
+          ({ open: "🔵", in_progress: "🔄", blocked: "🟡", done: "✅", abandoned: "❌" })[status] ?? status
+        const ordered = [...rows].sort((a, b) => a.id.localeCompare(b.id))
+        const byParent = new Map<string, typeof ordered>()
+        for (const row of ordered) {
+          if (!row.parent_task_id) continue
+          const bucket = byParent.get(row.parent_task_id) ?? []
+          bucket.push(row)
+          byParent.set(row.parent_task_id, bucket)
+        }
+        const lines: string[] = []
+        for (const row of ordered.filter((t) => !t.parent_task_id)) {
+          lines.push(`${statusIcon(row.status)} ${row.id} — ${row.summary}`)
+          for (const sub of byParent.get(row.id) ?? []) {
+            lines.push(`  ${statusIcon(sub.status)} ${sub.id} — ${sub.summary}`)
+          }
+        }
+        // A sub-task whose parent is outside the slice would otherwise vanish.
+        const orphans = ordered.filter((t) => t.parent_task_id && !ordered.some((p) => p.id === t.parent_task_id))
+        for (const orphan of orphans) {
+          lines.push(`${statusIcon(orphan.status)} ${orphan.id} — ${orphan.summary} (parent ${orphan.parent_task_id} not in registry)`)
+        }
+        return lines.join("\n")
+      }),
+      Effect.catch(() => Effect.succeed("(task registry unavailable)")),
+    )
+}
+
+/**
+ * The exact user text §1 must quote, bound to the active-intent message.
+ *
+ * §1 is the anchor the next cycle reasons from, so a paraphrase loses the one
+ * thing it exists to preserve. The harness knows which message is the newest
+ * real user turn at or below the watermark; handing the writer that exact text
+ * removes the "which user message was the intent?" guess without letting it
+ * invent a quote.
+ */
+function renderActiveIntent(
+  sessionID: SessionID,
+  msgs: MessageV2.WithParts[],
+  watermarkIdx: number,
+): Effect.Effect<string> {
+  return Effect.sync(() => {
+    for (let i = Math.min(watermarkIdx, msgs.length - 1); i >= 0; i--) {
+      const msg = msgs[i]
+      if (msg.info.role !== "user") continue
+      if (isBoundaryUser(msg)) continue
+      const text = userMsgText(msg.parts as Array<{ type: string; text?: string; synthetic?: boolean }>)
+      if (!text.trim()) continue
+      const messageID = msg.info.id
+      return [
+        `ACTIVE_INTENT_MESSAGE_ID = ${messageID}`,
+        "Exact user text of that message (quote it verbatim in §1; SECRET EXCLUSION still applies):",
+        "",
+        truncateVerbatimUserMsg(text, 500, messageID),
+      ].join("\n")
+    }
+    return `ACTIVE_INTENT_MESSAGE_ID = (none found above the watermark for session ${sessionID})`
+  })
 }
 
 export function aggregateWriterCacheMetrics(
@@ -878,6 +1035,56 @@ export const layer: Layer.Layer<
       const taskMemDir = path.join(sessMemDir, "tasks")
       const notesFile = notesPath(input.sessionID)
 
+      const cfg = yield* config.get()
+      const patchMode = cfg.checkpoint?.writer_patch === true
+
+      // The committed watermark and the candidate boundary are both needed by
+      // the no-work gate below, so they are resolved before anything touches
+      // the filesystem.
+      const parentRow = yield* Effect.sync(() =>
+        Database.use((d) =>
+          d.select({ last: SessionTable.last_checkpoint_message_id })
+            .from(SessionTable)
+            .where(eq(SessionTable.id, input.sessionID))
+            .get(),
+        ),
+      ).pipe(Effect.catch(() => Effect.succeed(undefined as { last: MessageID | null } | undefined)))
+      const lastCheckpointMessageID = parentRow?.last ?? undefined
+
+      const watermarkIdx = msgs.findIndex((m) => m.info.id === endMessageID)
+      if (watermarkIdx < 0) {
+        log.warn("tryStartCheckpointWriter: watermark message not found, skipping", {
+          sessionID: input.sessionID,
+          endMessageID,
+        })
+        return "skipped" as const
+      }
+
+      // Plan §2.1: no-work detection, HOISTED above every mkdir, template
+      // bootstrap and whole-file read the writer would otherwise pay for. A
+      // writer started with nothing new to cover burns a full model run and,
+      // under fork:false, still lands on the empty-delta bail below — after
+      // paying to create the very files it was meant to leave alone.
+      //
+      // "No work" needs BOTH halves to be quiet: the boundary must not have
+      // moved past the committed watermark, AND nothing unreconciled may be
+      // waiting (a subagent's fresh progress.md, or notes the main agent wrote
+      // since the last reset). A no-op is never a successful watermark advance.
+      const progressItems = yield* Effect.promise(() =>
+        buildProgressDiffItems(input.sessionID).catch(() => [] as ProgressDiffItem[]),
+      )
+      const boundaryUnchanged = lastCheckpointMessageID !== undefined && lastCheckpointMessageID === endMessageID
+      if (boundaryUnchanged && progressItems.length === 0) {
+        const unreconciledNotes = yield* Effect.promise(() => hasUnreconciledNotes(input.sessionID))
+        if (!unreconciledNotes) {
+          log.info("tryStartCheckpointWriter: no new covered range and nothing unreconciled, skipping", {
+            sessionID: input.sessionID,
+            endMessageID,
+          })
+          return "skipped" as const
+        }
+      }
+
       // Ensure dirs exist before writer fires
       yield* Effect.promise(() => fs.mkdir(sessMemDir, { recursive: true }))
       yield* Effect.promise(() => fs.mkdir(taskMemDir, { recursive: true }))
@@ -905,8 +1112,38 @@ export const layer: Layer.Layer<
             .join("\n")
         : "This is the first checkpoint of this session. No prior checkpoint exists; MEMORY.md and the task narrative directory likely don't exist yet either."
 
-      const progressDiff = yield* Effect.promise(() => buildProgressDiff(input.sessionID))
-      const promptText = composeWriterPrompt({ checkpointFile, memoryFile, taskMemDir, notesFile, rangeDesc, progressDiff })
+      const progressDiff = renderProgressDiffBlock(progressItems)
+
+      // Patch mode captures ONE base snapshot here, before the writer exists,
+      // so every batch in the attempt references the same document and a batch
+      // arriving late cannot be merged onto a half-updated file. The hash is
+      // the CAS token the writer must echo; the tool compares it against the
+      // file on disk to detect an external edit (the only conflict source left
+      // once the writer stops writing the file itself).
+      const baseSnapshot = patchMode
+        ? yield* Effect.promise(() => Bun.file(checkpointFile).text().catch(() => ""))
+        : undefined
+      const patchPrompt = patchMode
+        ? {
+            baseHash: hashContent(baseSnapshot ?? ""),
+            maxBatches: cfg.checkpoint?.writer_patch_max_batches ?? 3,
+            maxCorrectiveRounds: cfg.checkpoint?.writer_patch_max_corrective_rounds ?? 1,
+            tokenCeiling: cfg.checkpoint?.writer_patch_token_ceiling ?? 50_000,
+            headings: indexSections(baseSnapshot ?? "").map((section) => section.title),
+            taskLedger: yield* renderTaskLedger(taskRegistry, input.sessionID),
+            activeIntent: yield* renderActiveIntent(input.sessionID, msgs, watermarkIdx),
+          }
+        : undefined
+
+      const promptText = composeWriterPrompt({
+        checkpointFile,
+        memoryFile,
+        taskMemDir,
+        notesFile,
+        rangeDesc,
+        progressDiff,
+        patch: patchPrompt,
+      })
 
       // v6: spawn writer as subagent — shared sessionID, automatic
       // ActorRegistry registration, automatic tool whitelist enforcement
@@ -931,7 +1168,6 @@ export const layer: Layer.Layer<
       // The writer forks the parent's full prefix by default for prefix-cache
       // reuse. Users who need cold-start delta-only behavior can set
       // `checkpoint.fork: false` in their config.
-      const cfg = yield* config.get()
       // A writer pinned to a model of its own cannot reuse the parent's prefix:
       // the fork branch captures the PARENT agent's system + tools for the
       // parent's model, so sending that prefix to a different model would build
@@ -955,31 +1191,12 @@ export const layer: Layer.Layer<
       const writerModel = pinnedModel ?? input.model
       const forkMode = (cfg.checkpoint?.fork ?? true) && !distinctPin
 
-      const parentRow = yield* Effect.sync(() =>
-        Database.use((d) =>
-          d.select({ last: SessionTable.last_checkpoint_message_id })
-            .from(SessionTable)
-            .where(eq(SessionTable.id, input.sessionID))
-            .get(),
-        ),
-      ).pipe(Effect.catch(() => Effect.succeed(undefined as { last: MessageID | null } | undefined)))
-      const lastCheckpointMessageID = parentRow?.last ?? undefined
-
       // Hoisted watermark + delta computation: must run BEFORE session.create
       // so an empty-delta fork:false call short-circuits to "skipped" without
       // creating a child session or invoking actor.spawn. Pre-fix, the
       // empty-delta path fell through to spawn → runLoop's
       // `isForkAgent && !forkCtx → break` → settle watcher resolved success →
       // parent's last_checkpoint_message_id advanced silently (stale checkpoint).
-      const watermarkIdx = msgs.findIndex((m) => m.info.id === endMessageID)
-      if (watermarkIdx < 0) {
-        log.warn("tryStartCheckpointWriter: watermark message not found, skipping", {
-          sessionID: input.sessionID,
-          endMessageID,
-        })
-        return "skipped" as const
-      }
-
       // For fork:false only: precompute the aligned delta and bail if empty.
       // fork:true uses msgs.slice(0, watermarkIdx + 1) which is never empty
       // given msgs.length > 0 and watermarkIdx >= 0.
@@ -1137,7 +1354,21 @@ export const layer: Layer.Layer<
         description: `checkpoint writer for session ${input.sessionID} covering ${rangeDesc}`,
         task: promptText,
         context: "full",
-        tools: ["read", "write", "edit", "apply_patch", "glob", "grep", "task"],
+        // Exact list, never a sentinel: `checkpoint_patch` is writer-only
+        // authority. The runtime gate (session/prompt.ts whitelistFor) reads
+        // this array off the actor row, so an exact entry here IS the
+        // admission control — a `mcp:*`-style sentinel would hand the tool to
+        // every actor that inherits it.
+        tools: [
+          "read",
+          "write",
+          "edit",
+          "apply_patch",
+          "glob",
+          "grep",
+          "task",
+          ...(patchMode ? ["checkpoint_patch"] : []),
+        ],
         model: {
           providerID: writerModel.providerID as ProviderID,
           modelID: writerModel.modelID as ModelID,
@@ -1157,6 +1388,23 @@ export const layer: Layer.Layer<
       CheckpointContext.set(input.sessionID, actorID, {
         priorTitles,
         expectedRevisions: [],
+        // Patch mode: the base snapshot captured before the spawn, the CAS
+        // token derived from it, and the per-attempt budget counters. Absent
+        // in legacy mode, which is what makes the splitover hook validate the
+        // file on disk instead of an assembled document.
+        patch:
+          patchMode && baseSnapshot !== undefined
+            ? {
+                base: baseSnapshot,
+                baseHash: hashContent(baseSnapshot),
+                batches: [],
+                resnapshots: 0,
+                fallback: false,
+                correctiveRounds: 0,
+                maxCorrectiveRounds: cfg.checkpoint?.writer_patch_max_corrective_rounds ?? 1,
+                patchTokens: 0,
+              }
+            : undefined,
       })
 
       writers.set(input.sessionID, { writing: result.outcome })
@@ -1175,7 +1423,17 @@ export const layer: Layer.Layer<
       // tied to the layer's lifetime — no orphan fiber on shutdown.
       yield* Effect.gen(function* () {
         const outcome = yield* Deferred.await(result.outcome)
-        if (outcome.status === "success") {
+
+        // The gate is NOT the actor outcome. `actor/spawn.ts` delivers
+        // status:"success" even when the preStop hook gave up after
+        // MAX_PRE_REACT with unresolved validation errors, so a green outcome
+        // is not evidence that a valid checkpoint exists. The publish record is
+        // written only by publishCheckpoint, after the content validator passed
+        // AND the rename landed — that is the only thing that may move the
+        // watermark.
+        const attempt = CheckpointContext.get(input.sessionID, result.actorID)
+        const published = CheckpointContext.getPublish(input.sessionID, result.actorID) !== undefined
+        if (outcome.status === "success" && published) {
           yield* Effect.sync(() =>
             Database.use((d) =>
               d.update(SessionTable)
@@ -1183,6 +1441,11 @@ export const layer: Layer.Layer<
                 .where(eq(SessionTable.id, input.sessionID))
                 .run(),
             ),
+          )
+        } else if (outcome.status === "success") {
+          log.warn(
+            "checkpoint writer reported success with no publish record — leaving watermark unchanged so the delta is re-covered",
+            { sessionID: input.sessionID, actorID: result.actorID },
           )
         } else {
           // Classify instead of count. This is the replacement for the failure
@@ -1229,7 +1492,8 @@ export const layer: Layer.Layer<
           writer_actor_id: result.actorID,
           candidate_message_id: endMessageID,
           actor_status: outcome.status,
-          committed: outcome.status === "success",
+          published,
+          committed: outcome.status === "success" && published,
           ...(outcome.status === "failure"
             ? { failure_kind: outcome.failure?.kind, failure_name: outcome.failure?.name }
             : {}),
@@ -1262,6 +1526,16 @@ export const layer: Layer.Layer<
             writerActorID: result.actorID,
             status: outcome.status === "success" ? ("completed" as const) : ("failed" as const),
             ...stats,
+            // Plan §2: fallback and corrective traffic are counted against the
+            // savings, so "the patch writer rarely falls back" is a measurement
+            // rather than an assumption. Absent on a legacy attempt, which had
+            // no patch budget to exceed.
+            ...(attempt?.patch
+              ? {
+                  fallback_count: attempt.patch.fallback ? 1 : 0,
+                  corrective_rounds: attempt.patch.correctiveRounds,
+                }
+              : {}),
           })
           .pipe(Effect.ignore)
 

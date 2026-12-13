@@ -1,11 +1,82 @@
-import type { SessionID } from "./schema"
+import type { SessionID, MessageID } from "./schema"
+
+/**
+ * One section-level patch batch, as delivered by the `checkpoint_patch` tool.
+ *
+ * A batch carries only the sections that CHANGED. Everything the model does not
+ * name is copied byte-for-byte out of the captured base, so an unchanged
+ * section can never drift between two fires.
+ */
+export type PatchBatch = {
+  /** Section heading, e.g. "§5 Current work" (see resolveSection). */
+  section: string
+  /** New body for that section, everything after the heading + italic line. */
+  body: string
+  /** Message IDs this batch's content came from (provenance, not a gate). */
+  source_message_ids: string[]
+}
+
+/**
+ * Patch-writer attempt state (plan §2). Present only while
+ * `checkpoint.writer_patch` is on; absent means the legacy in-place flow, where
+ * the writer edits checkpoint.md itself and preStop validates from disk.
+ */
+export type PatchState = {
+  /**
+   * checkpoint.md content captured when the writer started — the merge base
+   * every batch applies to. Deliberately a single captured snapshot: batches
+   * accumulated across the attempt all reference this one base, so a batch
+   * arriving late cannot be merged onto a half-updated document.
+   */
+  base: string
+  /** sha256 of `base`; the CAS token the model must echo as `base_hash`. */
+  baseHash: string
+  /** Batches accumulated across the attempt, in arrival order. */
+  batches: PatchBatch[]
+  /** External-edit re-snapshots already taken. The contract allows exactly one. */
+  resnapshots: number
+  /** Out of budget or conflicting → the writer must use the legacy path. */
+  fallback: boolean
+  /** Corrective rounds already requested at preStop. */
+  correctiveRounds: number
+  /** Ceiling captured at spawn from checkpoint.writer_patch_max_corrective_rounds. */
+  maxCorrectiveRounds: number
+  /** Estimated tokens across all accumulated batch bodies (budget proxy). */
+  patchTokens: number
+}
+
+/**
+ * Written by `publishCheckpoint` and read by the settle watcher. Its presence
+ * means "this actor's content passed the content validator AND landed on disk
+ * via rename" — the only condition under which the watermark may advance.
+ *
+ * Load-bearing: `actor/spawn.ts` delivers `status: "success"` even when the
+ * preStop hook gave up after MAX_PRE_REACT with unresolved errors, so actor
+ * outcome alone is not evidence that a valid file exists.
+ */
+export type PublishRecord = {
+  /** Message the published content covers, for observability only. */
+  endMessageID?: MessageID
+}
 
 export type CheckpointContext = {
   priorTitles: Set<string>
   expectedRevisions: { id: string; expectedText: string }[]
+  patch?: PatchState
 }
 
 const store = new Map<string, CheckpointContext>()
+
+/**
+ * Publish records live in their own store rather than on the attempt context.
+ *
+ * They answer a question about the SESSION's durable state ("did this actor's
+ * content pass validation and land on disk?"), not about the attempt's
+ * bookkeeping, and they must be recordable even when the attempt context is
+ * absent — a publication is a fact about the file, not about the writer's
+ * in-memory slot.
+ */
+const publishRecords = new Map<string, PublishRecord>()
 
 function key(sessionID: SessionID, actorID: string): string {
   return `${sessionID}:${actorID}`
@@ -21,13 +92,50 @@ export function get(sessionID: SessionID, actorID: string): CheckpointContext | 
   return structuredClone(ctx)
 }
 
+/**
+ * Live (non-cloned) view for in-place mutation — `publishCheckpoint` records the
+ * publication, the `checkpoint_patch` tool accumulates batches, and preStop
+ * counts corrective rounds. `get` clones, which is right for readers and wrong
+ * for every one of those.
+ */
+export function peek(sessionID: SessionID, actorID: string): CheckpointContext | undefined {
+  return store.get(key(sessionID, actorID))
+}
+
+/**
+ * Resolve the entry for an actor whose parent session is not in hand. The
+ * `checkpoint_patch` tool runs in the writer's CHILD session but the entry is
+ * keyed on the PARENT (the writer writes the parent's artifacts), and the tool
+ * context carries no parentSessionID. Actor IDs are unique per spawn, and the
+ * store holds one entry per running writer, so a scan is both correct and
+ * cheap — an index would just be state to keep in sync on remove().
+ */
+export function findByActor(actorID: string): { sessionID: SessionID; ctx: CheckpointContext } | undefined {
+  const suffix = `:${actorID}`
+  for (const [k, ctx] of store) {
+    if (!k.endsWith(suffix)) continue
+    return { sessionID: k.slice(0, k.length - suffix.length) as SessionID, ctx }
+  }
+  return undefined
+}
+
+export function recordPublish(sessionID: SessionID, actorID: string, record: PublishRecord = {}): void {
+  publishRecords.set(key(sessionID, actorID), record)
+}
+
+export function getPublish(sessionID: SessionID, actorID: string): PublishRecord | undefined {
+  return publishRecords.get(key(sessionID, actorID))
+}
+
 export function remove(sessionID: SessionID, actorID: string): void {
   store.delete(key(sessionID, actorID))
+  publishRecords.delete(key(sessionID, actorID))
 }
 
 /** Test-only escape hatch. Resets store between tests. */
 export function _reset(): void {
   store.clear()
+  publishRecords.clear()
 }
 
 /** Test-only escape hatch. Returns total entry count. */

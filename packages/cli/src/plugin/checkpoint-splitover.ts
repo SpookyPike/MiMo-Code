@@ -1,10 +1,21 @@
+import fs from "fs/promises"
 import type { Hooks, PluginInput } from "@mimo-ai/plugin"
+import { Effect } from "effect"
 import { Log } from "../util"
 import type { ProjectID } from "../project/schema"
 import type { SessionID } from "../session/schema"
-import { runValidatorsForCkpt, buildExtractionReflection, buildReflectionMessage } from "../session/checkpoint-retry"
-import { checkpointPath, memoryPath } from "../session/checkpoint-paths"
+import {
+  runValidatorsForCkpt,
+  runValidatorsForCkptContent,
+  publishCheckpoint,
+  buildExtractionReflection,
+  buildReflectionMessage,
+} from "../session/checkpoint-retry"
+import { checkpointPath, memoryPath, notesPath } from "../session/checkpoint-paths"
+import { assemblePatch, indexSections } from "../session/checkpoint-merge"
+import { NOTES_TEMPLATE } from "../session/checkpoint-templates"
 import * as CheckpointContext from "../session/checkpoint-context"
+import * as Telemetry from "../session/telemetry"
 
 const log = Log.create({ service: "plugin.checkpoint-splitover" })
 
@@ -27,34 +38,178 @@ export async function CheckpointSplitoverPlugin(pluginInput: PluginInput): Promi
         const sessionID = (input.parentSessionID ?? input.sessionID) as SessionID
         const ctx = CheckpointContext.get(sessionID, input.actorID) ?? EMPTY_CTX
         try {
-          const violations = await runValidatorsForCkpt(sessionID, {
-            priorTitles: ctx.priorTitles,
-            expectedRevisions: ctx.expectedRevisions,
-            projectID,
-          })
-          if (violations.length === 0) return
-
-          const extractRequired = violations.filter((v) => v.severity === "extract-required")
-          if (extractRequired.length > 0) {
-            output.continue = true
-            output.reason = buildExtractionReflection(extractRequired)
-            return
-          }
-
-          const errors = violations.filter((v) => v.severity === "error")
-          if (errors.length > 0) {
-            output.continue = true
-            output.reason = buildReflectionMessage(errors, {
-              checkpoint: checkpointPath(sessionID),
-              memory: memoryPath(projectID),
-            })
-            return
-          }
-          // warn-only → fall through, leave output untouched
+          if (ctx.patch) return await runPatchMode(sessionID, input.actorID, ctx, output, projectID)
+          return await runLegacyMode(sessionID, input.actorID, ctx, output, projectID)
         } catch (err) {
           log.error("checkpoint-splitover hook failed", { err, sessionID, actorID: input.actorID })
         }
       },
     },
   }
+}
+
+/**
+ * LEGACY mode: the writer edited checkpoint.md in place, so the disk copy IS
+ * the candidate and the disk-reading validator is correct.
+ *
+ * A clean validation records the publication here — there is no rename to
+ * perform, the content is already at its final path — and that record is what
+ * lets the settle watcher advance the watermark. Without it a successful legacy
+ * writer would never commit, which is why this hook, not the actor outcome,
+ * owns the decision.
+ */
+async function runLegacyMode(
+  sessionID: SessionID,
+  actorID: string,
+  ctx: CheckpointContext.CheckpointContext,
+  output: { continue?: boolean; reason?: string },
+  projectID: ProjectID,
+): Promise<void> {
+  const violations = await runValidatorsForCkpt(sessionID, {
+    priorTitles: ctx.priorTitles,
+    expectedRevisions: ctx.expectedRevisions,
+    projectID,
+  })
+  if (violations.length === 0) {
+    recordLegacyPublish(sessionID, actorID)
+    return
+  }
+
+  const extractRequired = violations.filter((v) => v.severity === "extract-required")
+  if (extractRequired.length > 0) {
+    output.continue = true
+    output.reason = buildExtractionReflection(extractRequired)
+    return
+  }
+
+  const errors = violations.filter((v) => v.severity === "error")
+  if (errors.length > 0) {
+    output.continue = true
+    output.reason = buildReflectionMessage(errors, {
+      checkpoint: checkpointPath(sessionID),
+      memory: memoryPath(projectID),
+    })
+    return
+  }
+  // warn-only → fall through, leave output untouched. A warn-only fire still
+  // published: the content is on disk and nothing blocks the watermark.
+  recordLegacyPublish(sessionID, actorID)
+}
+
+/**
+ * PATCH mode: checkpoint.md on disk is UNCHANGED until publication, so the
+ * candidate is the assembled in-memory document. Validating the disk here
+ * would report `topic-missing` on every preStop and loop the writer up to
+ * MAX_PRE_REACT against a file it was never supposed to have written.
+ *
+ * Order is the contract: assemble → validate → publish (tmp + fsync + rename +
+ * publish record) → notes reset. preStop runs before outcome resolution, so the
+ * rename always precedes the watermark advance.
+ */
+async function runPatchMode(
+  sessionID: SessionID,
+  actorID: string,
+  ctx: CheckpointContext.CheckpointContext,
+  output: { continue?: boolean; reason?: string },
+  projectID: ProjectID,
+): Promise<void> {
+  const patch = ctx.patch
+  if (!patch) return
+  const maxCorrective = patch.maxCorrectiveRounds
+
+  const corrective = async (reason: string, kind: string): Promise<void> => {
+    const live = CheckpointContext.peek(sessionID, actorID)
+    if (live?.patch && live.patch.correctiveRounds < maxCorrective) {
+      live.patch.correctiveRounds += 1
+      output.continue = true
+      output.reason = reason
+      return
+    }
+    // Ceiling reached with the document still invalid: do NOT publish. No
+    // publish record means the settle watcher leaves the watermark alone, so
+    // the next threshold re-covers this range instead of skipping it. This is
+    // the MAX_PRE_REACT give-up path, and it is why the gate is not the actor
+    // outcome — spawn.ts reports success here.
+    log.warn("checkpoint patch attempt exhausted its corrective rounds without a valid document", {
+      sessionID,
+      actorID,
+      kind,
+    })
+    Telemetry.record("checkpoint.patch.abandoned", { session_id: sessionID, writer_actor_id: actorID, kind })
+  }
+
+  if (patch.batches.length === 0) {
+    return corrective(
+      "No checkpoint_patch batch was received, so nothing would be published. Send one batch per CHANGED section through `checkpoint_patch` with the BASE_HASH from your prompt, then reply CHECKPOINT_COMPLETE.",
+      "no-batches",
+    )
+  }
+
+  const assembled = assemblePatch(patch)
+  const violations = await runValidatorsForCkptContent(assembled.content, {
+    priorTitles: ctx.priorTitles,
+    expectedRevisions: ctx.expectedRevisions,
+    projectID,
+    sessionID,
+  })
+
+  const extractRequired = violations.filter((v) => v.severity === "extract-required")
+  if (extractRequired.length > 0) {
+    return corrective(buildExtractionReflection(extractRequired), "extract-required")
+  }
+
+  const errors = violations.filter((v) => v.severity === "error")
+  if (errors.length > 0) {
+    // Point the reflection at the path the writer can actually see. Under patch
+    // mode the file does not contain its work yet, so the message tells it to
+    // resend a batch rather than to re-read a stale document.
+    return corrective(
+      buildReflectionMessage(errors, {
+        checkpoint: checkpointPath(sessionID),
+        memory: memoryPath(projectID),
+      }) +
+        "\n\nNOTE: checkpoint.md does not yet contain this fire's patches. Fix the problems by sending corrected `checkpoint_patch` batches — do not try to read them back from CHECKPOINT_PATH.",
+      "validation-errors",
+    )
+  }
+
+  if (assembled.unknown.length > 0) {
+    // An unknown heading is a stale snapshot, not a bad document: the batch was
+    // dropped, so the section it meant to change is still carried forward. Worth
+    // one corrective round rather than silently publishing a half-applied patch.
+    return corrective(
+      `These batch sections do not match any heading in the checkpoint: ${assembled.unknown.join(", ")}. Valid headings are: ${indexSections(patch.base)
+        .map((section) => section.title)
+        .join(", ")}. Resend those batches with a correct section name.`,
+      "unknown-section",
+    )
+  }
+
+  try {
+    await Effect.runPromise(
+      publishCheckpoint({ sessionID, actorID, content: assembled.content }),
+    )
+  } catch (err) {
+    log.error("checkpoint publication failed; watermark will not advance", { err, sessionID, actorID })
+    Telemetry.record("checkpoint.publish.failed", { session_id: sessionID, writer_actor_id: actorID })
+    return
+  }
+
+  // Notes reset, HARNESS-side and strictly after publication. The model used to
+  // do this as its last tool call; a crash between that reset and the rename
+  // lost every entry it had just cleared. Here the entries are already in the
+  // published checkpoint, so the reset can only ever be redundant.
+  await fs.writeFile(notesPath(sessionID), NOTES_TEMPLATE, "utf-8").catch((err) => {
+    log.warn("notes reset after publish failed; notes.md left as-is", { err, sessionID })
+  })
+  Telemetry.record("checkpoint.notes_reset", { session_id: sessionID, writer_actor_id: actorID })
+}
+
+/**
+ * Record a publication that needed no rename (legacy in-place mode). Same
+ * record, same meaning: "this actor's content passed validation and is at its
+ * final path".
+ */
+function recordLegacyPublish(sessionID: SessionID, actorID: string): void {
+  CheckpointContext.recordPublish(sessionID, actorID)
 }

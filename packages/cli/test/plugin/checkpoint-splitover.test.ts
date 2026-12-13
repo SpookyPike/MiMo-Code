@@ -5,7 +5,10 @@ import type { ActorMatcher, ActorPreStopInput, ActorStopOutput, PluginInput } fr
 import { CheckpointSplitoverPlugin } from "../../src/plugin/checkpoint-splitover"
 import { matchesActor } from "../../src/plugin/matcher"
 import * as CheckpointContext from "../../src/session/checkpoint-context"
-import { checkpointPath, memoryPath, metaDir } from "../../src/session/checkpoint-paths"
+import { checkpointPath, memoryPath, metaDir, notesPath } from "../../src/session/checkpoint-paths"
+import { CHECKPOINT_TEMPLATE, NOTES_TEMPLATE } from "../../src/session/checkpoint-templates"
+import { applySectionBatches, hashContent } from "../../src/session/checkpoint-merge"
+import type { PatchState } from "../../src/session/checkpoint-context"
 import type { SessionID } from "../../src/session/schema"
 import type { ProjectID } from "../../src/project/schema"
 
@@ -430,5 +433,192 @@ describe("CheckpointSplitoverPlugin", () => {
       expect(output.continue).toBeUndefined()
       expect(output.reason).toBeUndefined()
     })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Patch mode (plan §1b + §2): preStop validates the ASSEMBLED document, then
+// publishes atomically. The disk copy is stale by construction until publish.
+// ---------------------------------------------------------------------------
+/**
+ * A checkpoint.md that passes the content validator: the raw template lacks the
+ * `### Execution context` / `### Live resources` / `### Session metadata` /
+ * `### Discovered` / `### Dead ends` sub-sections the validator requires, and
+ * those live inside §9 and §7 in a real v5 file.
+ */
+const PATCH_BASE =
+  "Topic: patch fixture\n\n" +
+  applySectionBatches(CHECKPOINT_TEMPLATE, [
+    { section: "§7", body: "### Discovered\n(none)\n\n### Dead ends\n(none)", source_message_ids: [] },
+    {
+      section: "§9",
+      body: "### Execution context\n(none)\n\n### Live resources\n(none)\n\n### Session metadata\n(none)",
+      source_message_ids: [],
+    },
+  ]).content
+
+function patchState(base: string, batches: PatchState["batches"]): PatchState {
+  return {
+    base,
+    baseHash: hashContent(base),
+    batches,
+    resnapshots: 0,
+    fallback: false,
+    correctiveRounds: 0,
+    maxCorrectiveRounds: 1,
+    patchTokens: 0,
+  }
+}
+
+describe("CheckpointSplitoverPlugin — patch mode", () => {
+  test("valid assembled content is published, notes reset, and the disk copy never had to match", async () => {
+    const sessionID = tmpSessionID()
+    const projectID = tmpProjectID()
+    const actorID = "act_patch_ok"
+    await setupSession(sessionID, projectID)
+    await fs.writeFile(memoryPath(projectID), CLEAN_MEMORY)
+    // Disk checkpoint.md is EMPTY: the writer never wrote it. A disk-reading
+    // validator would emit topic-missing and loop the writer.
+    await fs.writeFile(checkpointPath(sessionID), "")
+    await fs.writeFile(notesPath(sessionID), "# Session notes\n\n## [turn 1] keep me\n")
+
+    const base = PATCH_BASE
+    CheckpointContext.set(sessionID, actorID, {
+      priorTitles: new Set(),
+      expectedRevisions: [],
+      patch: patchState(base, [{ section: "§5", body: "patched body", source_message_ids: ["msg_1"] }]),
+    })
+
+    const hooks = await CheckpointSplitoverPlugin(fakeInput(projectID))
+    const reg = hooks["actor.preStop"]
+    if (!reg || typeof reg === "function") throw new Error("expected registration object")
+
+    const output: ActorStopOutput = {}
+    await reg.run({ ...fakeStopInput(sessionID), actorID }, output)
+
+    expect(output.continue).toBeUndefined()
+    expect(output.reason).toBeUndefined()
+
+    const published = await Bun.file(checkpointPath(sessionID)).text()
+    expect(published).toContain("patched body")
+    expect(published).toContain("### Execution context")
+    expect(CheckpointContext.getPublish(sessionID, actorID)).toBeDefined()
+
+    // Notes reset happens HARNESS-side, after publication.
+    expect(await Bun.file(notesPath(sessionID)).text()).toBe(NOTES_TEMPLATE)
+  })
+
+  test("no batches → one corrective round, nothing published", async () => {
+    const sessionID = tmpSessionID()
+    const projectID = tmpProjectID()
+    const actorID = "act_patch_empty"
+    await setupSession(sessionID, projectID)
+    await fs.writeFile(memoryPath(projectID), CLEAN_MEMORY)
+    await fs.writeFile(checkpointPath(sessionID), "")
+    await fs.writeFile(notesPath(sessionID), "# Session notes\n\n## [turn 1] keep me\n")
+
+    CheckpointContext.set(sessionID, actorID, {
+      priorTitles: new Set(),
+      expectedRevisions: [],
+      patch: patchState(PATCH_BASE, []),
+    })
+
+    const hooks = await CheckpointSplitoverPlugin(fakeInput(projectID))
+    const reg = hooks["actor.preStop"]
+    if (!reg || typeof reg === "function") throw new Error("expected registration object")
+
+    const output: ActorStopOutput = {}
+    await reg.run({ ...fakeStopInput(sessionID), actorID }, output)
+
+    expect(output.continue).toBe(true)
+    expect(output.reason).toContain("checkpoint_patch")
+    expect(CheckpointContext.getPublish(sessionID, actorID)).toBeUndefined()
+    // No publish → notes must NOT be reset: that would lose them.
+    expect(await Bun.file(notesPath(sessionID)).text()).toContain("keep me")
+
+    // Second attempt exhausts the corrective ceiling: no reentry, still no
+    // publish — so the settle watcher leaves the watermark alone and the range
+    // is re-covered instead of skipped.
+    const second: ActorStopOutput = {}
+    await reg.run({ ...fakeStopInput(sessionID), actorID }, second)
+    expect(second.continue).toBeUndefined()
+    expect(CheckpointContext.getPublish(sessionID, actorID)).toBeUndefined()
+  })
+
+  test("invalid assembled content → corrective reflection, nothing published", async () => {
+    const sessionID = tmpSessionID()
+    const projectID = tmpProjectID()
+    const actorID = "act_patch_bad"
+    await setupSession(sessionID, projectID)
+    await fs.writeFile(memoryPath(projectID), CLEAN_MEMORY)
+    await fs.writeFile(checkpointPath(sessionID), "")
+
+    // A batch that strips the required Topic line out of the document: the
+    // assembled content, not the disk, is what must fail.
+    const base = "### Execution context\n(none)\n\n### Live resources\n(none)\n\n### Session metadata\n(none)\n"
+    CheckpointContext.set(sessionID, actorID, {
+      priorTitles: new Set(),
+      expectedRevisions: [],
+      patch: patchState(base, [{ section: "§5", body: "body", source_message_ids: [] }]),
+    })
+
+    const hooks = await CheckpointSplitoverPlugin(fakeInput(projectID))
+    const reg = hooks["actor.preStop"]
+    if (!reg || typeof reg === "function") throw new Error("expected registration object")
+
+    const output: ActorStopOutput = {}
+    await reg.run({ ...fakeStopInput(sessionID), actorID }, output)
+
+    expect(output.continue).toBe(true)
+    expect(output.reason).toContain("<system-reminder>")
+    expect(CheckpointContext.getPublish(sessionID, actorID)).toBeUndefined()
+  })
+
+  test("an unknown batch section gets a corrective round naming the valid headings", async () => {
+    const sessionID = tmpSessionID()
+    const projectID = tmpProjectID()
+    const actorID = "act_patch_unknown"
+    await setupSession(sessionID, projectID)
+    await fs.writeFile(memoryPath(projectID), CLEAN_MEMORY)
+    await fs.writeFile(checkpointPath(sessionID), "")
+
+    CheckpointContext.set(sessionID, actorID, {
+      priorTitles: new Set(),
+      expectedRevisions: [],
+      patch: patchState(PATCH_BASE, [{ section: "§77 Nowhere", body: "x", source_message_ids: [] }]),
+    })
+
+    const hooks = await CheckpointSplitoverPlugin(fakeInput(projectID))
+    const reg = hooks["actor.preStop"]
+    if (!reg || typeof reg === "function") throw new Error("expected registration object")
+
+    const output: ActorStopOutput = {}
+    await reg.run({ ...fakeStopInput(sessionID), actorID }, output)
+
+    expect(output.continue).toBe(true)
+    expect(output.reason).toContain("§77 Nowhere")
+    expect(output.reason).toContain("§5 Current work")
+    expect(CheckpointContext.getPublish(sessionID, actorID)).toBeUndefined()
+  })
+
+  test("legacy mode records a publication so the watermark can advance", async () => {
+    const sessionID = tmpSessionID()
+    const projectID = tmpProjectID()
+    const actorID = "act_legacy_publish"
+    await setupSession(sessionID, projectID)
+    await fs.writeFile(checkpointPath(sessionID), CLEAN_CHECKPOINT)
+    await fs.writeFile(memoryPath(projectID), CLEAN_MEMORY)
+
+    CheckpointContext.set(sessionID, actorID, { priorTitles: new Set(), expectedRevisions: [] })
+
+    const hooks = await CheckpointSplitoverPlugin(fakeInput(projectID))
+    const reg = hooks["actor.preStop"]
+    if (!reg || typeof reg === "function") throw new Error("expected registration object")
+
+    const output: ActorStopOutput = {}
+    await reg.run({ ...fakeStopInput(sessionID), actorID }, output)
+
+    expect(output.continue).toBeUndefined()
+    expect(CheckpointContext.getPublish(sessionID, actorID)).toBeDefined()
   })
 })

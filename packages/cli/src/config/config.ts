@@ -271,6 +271,22 @@ const InfoSchema = Schema.Struct({
         description:
           "Provider IDs whose sessions keep writing their own checkpoints instead of using agent.checkpoint-writer.model. Use this to keep a local model's checkpoint on the box rather than sending it to the pinned writer. Default: [] (the pin applies to every provider).",
       }),
+      writer_patch: Schema.optional(Schema.Boolean).annotate({
+        description:
+          "Let the checkpoint writer send bounded section-level patches through the checkpoint_patch tool instead of editing checkpoint.md in place. The harness merges the batches onto one captured snapshot, validates the assembled document and publishes it atomically (tmp + fsync + rename) before the watermark advances. Off by default: the legacy in-place writer stays the default flow.",
+      }),
+      writer_patch_max_batches: Schema.optional(PositiveInt).annotate({
+        description:
+          "Ceiling on checkpoint_patch batches per checkpoint attempt. Exceeding it falls back to the legacy in-place writer for that attempt, and the fallback is counted in WriterCachePerf. Default: 3.",
+      }),
+      writer_patch_max_corrective_rounds: Schema.optional(NonNegativeInt).annotate({
+        description:
+          "Ceiling on corrective rounds the preStop validator may request from a patch-mode writer (e.g. it sent no batches, or the assembled document failed validation). Exceeding it falls back to the legacy writer. Default: 1.",
+      }),
+      writer_patch_token_ceiling: Schema.optional(PositiveInt).annotate({
+        description:
+          "Ceiling on estimated tokens across all patch bodies in one checkpoint attempt — the hard fence against an unbounded patch loop. Derived from the measured writer cost (39.981M output tokens over 724 hosts ≈ 55K per host), rounded down. This bounds patch volume, not the writer's re-sent prefix, which is cache-dominated. Default: 50000.",
+      }),
       push_caps: Schema.optional(
         Schema.Struct({
           tasks_ledger: Schema.optional(PositiveInt).annotate({

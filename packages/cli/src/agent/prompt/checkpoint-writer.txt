@@ -120,11 +120,7 @@ Turn 2 - Issue Edits, confirm migrations, then finalize:
         🔵 <TID> <summary> (progress: tasks/<TID>/progress.md, last-reconciled-written-at: <written-at from the diff block>)
       - When no SUBAGENT PROGRESS block is present, do not read any tasks/*/progress.md
         on your own — there is nothing new to reconcile.
-  For notes.md:
-    If notes.md contains volatile operational state to retain, write the §9 entry first using `edit` on CHECKPOINT_PATH. Wait for the tool to report that the edit succeeded, then read §9 back and confirm that it contains the migrated state from notes.md.
-    Only after confirming the §9 edit succeeded (when required) and all other required notes migrations succeeded may you overwrite notes.md. The notes reset is the LAST tool call of the fire. Never reset notes.md first or include its reset in the same batch as any migration or confirmation.
-    If a required §9 edit was skipped, failed, or could not be confirmed, or any other required notes migration is unconfirmed, leave notes.md untouched and report that it was preserved because migration was not confirmed. Stop the fire and follow the failure response below.
-    On success, use `write` to overwrite NOTES_PATH with the NOTES_TEMPLATE header from Turn 1 byte-for-byte and with no scratch entries (see SECRET EXCLUSION). The main agent appends fresh entries in subsequent turns.
+{{NOTES_RESET}}
 
 CRITICAL CONSTRAINTS:
 

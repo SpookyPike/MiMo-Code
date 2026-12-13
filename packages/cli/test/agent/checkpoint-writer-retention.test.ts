@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import path from "node:path"
+import { composeWriterPromptForTest } from "../../src/session/checkpoint"
 
 const PROMPT_PATH = path.join(import.meta.dir, "..", "..", "src", "agent", "prompt", "checkpoint-writer.txt")
 const PROMPT = await Bun.file(PROMPT_PATH).text()
@@ -69,7 +70,19 @@ describe("checkpoint-writer prompt: memory retention", () => {
   })
 
   test("notes reset is conditional on a confirmed §9 migration and runs last", () => {
-    const notesProcedure = PROMPT.match(/^  For notes\.md:\n([\s\S]*?)\n\n/m)?.[1] ?? ""
+    // The paragraph is a {{NOTES_RESET}} slot: legacy mode keeps the model-driven
+    // reset (asserted here), patch mode replaces it because the harness resets
+    // notes.md itself, after publication.
+    const legacy = composeWriterPromptForTest({
+      checkpointFile: "/tmp/example/checkpoint.md",
+      memoryFile: "/tmp/example/MEMORY.md",
+      taskMemDir: "/tmp/example/tasks",
+      notesFile: "/tmp/example/notes.md",
+      rangeDesc: "",
+      progressDiff: "",
+    })
+    expect(legacy).not.toContain("{{NOTES_RESET}}")
+    const notesProcedure = legacy.match(/^  For notes\.md:\n([\s\S]*?)\n\n/m)?.[1] ?? ""
     expect(notesProcedure).toMatch(
       /write the §9 entry first using `edit` on CHECKPOINT_PATH\. Wait for the tool to report that the edit succeeded, then read §9 back and confirm that it contains the migrated state from notes\.md\./i,
     )
@@ -79,7 +92,7 @@ describe("checkpoint-writer prompt: memory retention", () => {
     expect(notesProcedure).toMatch(
       /if a required §9 edit was skipped, failed, or could not be confirmed[^.]*leave notes\.md untouched and report/i,
     )
-    expect(PROMPT).toContain(
+    expect(legacy).toContain(
       'If a required notes migration was skipped, failed, or could not be confirmed, reply "notes.md was left untouched because a required migration was not confirmed."',
     )
   })
