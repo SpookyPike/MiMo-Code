@@ -87,7 +87,10 @@ intent. For each step record:
 - `input[0]`: a `developer` item in arm B, and in arm A the system text has
   already left `input`;
 - `reasoning.effort` or `reasoning_effort`: `medium` in both arms;
-- the tool schema list: identical JSON in both arms.
+- the tool schema list: identical JSON in both arms. `ProviderTransform.schema`
+  runs per provider before the wire, and both arms take the same branch (the
+  provider-specific ones key on google and gemini), so a difference here means a
+  real divergence and the run stops.
 
 Then record the provider-reported usage per step: `input_tokens`,
 `input_tokens_details.cached_tokens`, `output_tokens`, and the wall-clock time
@@ -126,9 +129,14 @@ These carry the risk, and they run after the cache numbers are in.
    produces a follow-up request that is still accepted.
 5. **Checkpoint recovery.** Resume the scratch session from its checkpoint and
    confirm the next request is accepted and still reports cached tokens.
-6. **Prefix stability.** The session prefix tests must pass with Responses
-   routing. Run `bun test test/session/llm-request-prefix.test.ts
-   test/session/prefix-snapshot.test.ts test/session/fork-prefix-invariant.test.ts`.
+6. **Prefix stability.** The session prefix tests cover harness-level prefix
+   construction and tool-surface determinism, not the wire shape, so a green run
+   says nothing about the Responses route. Run `bun test
+   test/session/llm-request-prefix.test.ts test/session/prefix-snapshot.test.ts
+   test/session/fork-prefix-invariant.test.ts` for the harness invariant, then
+   diff the two arms' serialized bodies for the wire one. If this route ever
+   becomes the default, re-baseline the per-role prefix hash against the wire
+   shape rather than the harness hash.
 
 ## Decision rule
 
