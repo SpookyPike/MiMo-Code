@@ -37,6 +37,9 @@ export interface PreviewOptions {
   outcome?: "success" | "error"
   /** Tool id recorded on the retained original, for provenance. */
   tool?: string
+  /** Owning session/part of the retained original, so its pin can be released. */
+  sessionID?: string
+  messageID?: string
 }
 
 /** Take a UTF-8 prefix of `line` that fits in `maxBytes` (single-line giant outputs). */

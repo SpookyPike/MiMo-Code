@@ -183,6 +183,18 @@ export const layer = Layer.effect(
       Effect.fn("ToolRegistry.state")(function* (ctx) {
         const custom: Tool.Def[] = []
 
+        // Retention release: a pinned tool original is evidence only while its
+        // session exists. This init runs once per instance inside the instance
+        // context (the layer body cannot reach the Bus, which is instance-scoped
+        // itself), so it is the nearest surface that can hear the delete without
+        // reaching into session/*. Fire-and-forget: the subscription dies with
+        // the instance's Bus, and a failure never blocks the delete.
+        Bus.subscribe(Session.Event.Deleted, (event) => {
+          Effect.runPromise(truncate.releaseSession(event.properties.sessionID)).catch((error: unknown) =>
+            log.warn("pinned original release failed", { error: String(error) }),
+          )
+        })
+
         function fromPlugin(id: string, def: ToolDefinition): Tool.Def {
           return {
             id,
@@ -206,7 +218,13 @@ export const layer = Layer.effect(
                     const output = typeof result === "string" ? result : result.output
                     const metadata = typeof result === "string" ? {} : (result.metadata ?? {})
                     const info = yield* agent.get(toolCtx.agent)
-                    const out = yield* truncate.output(output, {}, info)
+                    // Owner ids ride along so a later session delete can release
+                    // the pin (see the Session.Event.Deleted hook below).
+                    const out = yield* truncate.output(
+                      output,
+                      { sessionID: toolCtx.sessionID, messageID: toolCtx.messageID },
+                      info,
+                    )
                     const normalized = {
                       title: "",
                       output: out.truncated ? out.content : output,

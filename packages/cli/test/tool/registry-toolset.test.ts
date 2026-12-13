@@ -1,9 +1,14 @@
 import { describe, expect } from "bun:test"
-import { Effect, Layer } from "effect"
+import { Effect, FileSystem, Layer } from "effect"
+import { NodeFileSystem } from "@effect/platform-node"
 import { z } from "zod"
+import path from "path"
 import { createHash } from "node:crypto"
-import { ToolRegistry } from "../../src/tool"
+import { ToolRegistry, Truncate } from "../../src/tool"
 import { Agent, MCP_TOOL_ALLOWLIST_SENTINEL } from "../../src/agent/agent"
+import { Bus } from "../../src/bus"
+import { Session } from "../../src/session"
+import { Identifier } from "../../src/id/id"
 import { Permission } from "../../src/permission"
 import { ProviderID, ModelID } from "../../src/provider/schema"
 import * as CrossSpawnSpawner from "../../src/effect/cross-spawn-spawner"
@@ -12,7 +17,13 @@ import type { Config } from "../../src/config"
 import { provideTmpdirInstance } from "../fixture/fixture"
 
 const it = testEffect(
-  Layer.mergeAll(ToolRegistry.defaultLayer, Agent.defaultLayer, CrossSpawnSpawner.defaultLayer),
+  Layer.mergeAll(
+    ToolRegistry.defaultLayer,
+    Agent.defaultLayer,
+    CrossSpawnSpawner.defaultLayer,
+    Truncate.defaultLayer,
+    NodeFileSystem.layer,
+  ),
 )
 
 describe("ToolRegistry.tools: toolset selection", () => {
@@ -330,6 +341,36 @@ describe("ToolRegistry.tools: isolated-actor surface", () => {
         expect(general).not.toContain(MCP_TOOL_ALLOWLIST_SENTINEL)
         expect(general).toContain("mcp_tool_search")
         expect(explore).not.toContain(MCP_TOOL_ALLOWLIST_SENTINEL)
+      }),
+    ),
+  )
+
+  it.live("releases a session's pinned tool originals when the session is deleted", () =>
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const reg = yield* ToolRegistry.Service
+        const truncate = yield* Truncate.Service
+        const fs = yield* FileSystem.FileSystem
+        // Building the instance state installs the session.deleted hook.
+        yield* reg.ids()
+        yield* fs.makeDirectory(Truncate.DIR, { recursive: true })
+        const file = path.join(Truncate.DIR, Identifier.create("tool", "ascending", Date.now() - 10 * 86400_000))
+        yield* fs.writeFileString(file, "retained evidence")
+        yield* truncate.seal(file, { tool: "bash", sessionID: "ses_delete_me" })
+        yield* truncate.pin(file, "session:ses_delete_me")
+        expect((yield* truncate.original(file))?.pinned).toBe(true)
+
+        yield* Effect.promise(() =>
+          Bus.publish(Session.Event.Deleted, { sessionID: "ses_delete_me", info: {} } as never),
+        )
+        // The hook releases asynchronously; poll instead of guessing a delay.
+        let pinned = true
+        for (let i = 0; i < 40 && pinned; i++) {
+          yield* Effect.sleep("50 millis")
+          pinned = (yield* truncate.original(file))?.pinned ?? false
+        }
+        expect(pinned).toBe(false)
+        expect(yield* fs.exists(file)).toBe(true)
       }),
     ),
   )

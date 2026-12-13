@@ -1103,10 +1103,16 @@ export const BashTool = Tool.define(
                       .pipe(Effect.catch(() => Effect.void))
                   }
                   const suffix = Truncate.tailBytes(raw, maxOutputTokens * 2).text
-                  // No retained copy: keep the whole text rather than a preview
-                  // whose locator points at nothing.
+                  // No retained copy: the text is the only survivor, so hand over
+                  // as much as the hard ceiling allows — never the whole session,
+                  // which is what the budget exists to bound.
                   if (!interactivePath) {
-                    interactiveOutput = raw
+                    interactiveOutput = Truncate.fitTokenBudget(
+                      MAX_OUTPUT_TOKENS_CEILING,
+                      disjoint(raw, raw, suffix),
+                      suffix,
+                      (h, t) => `${h}\n…output truncated (the full output could not be retained)…\n${t}`,
+                    ).output
                   } else {
                     interactiveOutput = Truncate.fitTokenBudget(
                       maxOutputTokens,
@@ -1125,7 +1131,7 @@ export const BashTool = Tool.define(
                       : interactiveResult.output || "(interactive command completed)",
                     exit: interactiveResult.exitCode,
                     description: params.description,
-                    truncated: interactivePath !== undefined,
+                    truncated: interactiveOutput !== raw,
                     ...(interactivePath ? { outputPath: interactivePath } : {}),
                   },
                   output: interactiveOutput,

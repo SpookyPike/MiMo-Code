@@ -89,6 +89,25 @@ describe("sandbox non-deterministic mode", () => {
 
 const runtime = ManagedRuntime.make(Layer.mergeAll(Truncate.defaultLayer, Agent.defaultLayer))
 
+// A spool that cannot be written: the fallback path must still be bounded.
+const failingTruncate = Layer.effect(
+  Truncate.Service,
+  Effect.succeed({
+    cleanup: () => Effect.void,
+    write: () => Effect.fail(new Error("disk full")),
+    output: (text: string) => Effect.succeed({ content: text, truncated: false as const }),
+    seal: () => Effect.succeed(undefined),
+    original: () => Effect.succeed(undefined),
+    pin: () => Effect.void,
+    unpin: () => Effect.void,
+    releaseSession: () => Effect.succeed(0),
+    verify: () => Effect.succeed(false),
+    read: () => Effect.succeed(undefined),
+    usage: () => Effect.succeed({ files: 0, bytes: 0, pinned: 0, pinnedBytes: 0 }),
+  }),
+)
+const failingRuntime = ManagedRuntime.make(Layer.mergeAll(failingTruncate, Agent.defaultLayer))
+
 const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "mimocode-test-toolscript-"))
 const tmp = path.join(tmpRoot, "project")
 await fs.mkdir(tmp)
@@ -119,6 +138,7 @@ async function runToolScript(
     timeoutMs?: number
     toolWhitelist?: string[]
     mcp?: Record<string, any>
+    truncateFail?: boolean
     onMetadata?: (metadata: Record<string, unknown>) => void
   },
 ) {
@@ -131,9 +151,10 @@ async function runToolScript(
       directory: tmp,
       fn: async () => {
         expect(Instance.worktree).toBe("/")
-        const info = await runtime.runPromise(ToolScriptTool)
+        const active = opts?.truncateFail ? failingRuntime : runtime
+        const info = await active.runPromise(ToolScriptTool)
         const def = await Effect.runPromise(Tool.init(info))
-        return runtime.runPromise(
+        return active.runPromise(
           def.execute(
             {
               code,
@@ -1255,6 +1276,15 @@ describe("exec MCP dispatch", () => {
     )
     expect(result.output).toContain("denied:")
     expect(result.output).toContain("unknown tool")
+  })
+
+  test("spool failure still bounds the assembled result to the ceiling", async () => {
+    // A multi-MB script result with no durable spool: the fallback must stay
+    // inside the exec budget instead of returning the whole thing inline.
+    const result = await runToolScript(`return "x".repeat(200_000)`, [], undefined, { truncateFail: true })
+    expect(result.output).toContain("could not be retained")
+    expect(Token.estimate(result.output)).toBeLessThanOrEqual(8000)
+    expect(result.output).not.toContain("Full output saved to:")
   })
 
   test("the mcp:* sentinel opens MCP tools for an allowlisted actor", async () => {
