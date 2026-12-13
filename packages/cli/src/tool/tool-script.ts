@@ -7,7 +7,7 @@ import { Effect, Exit } from "effect"
 import type { Tool as AiTool } from "ai"
 import { EffectBridge, InstanceState } from "@/effect"
 import { Log, Filesystem, Token, ToolCompat } from "@/util"
-import { Agent } from "@/agent/agent"
+import { Agent, MCP_TOOL_ALLOWLIST_SENTINEL } from "@/agent/agent"
 import type { ModelID, ProviderID } from "../provider/schema"
 import { MessageV2 } from "../session/message-v2"
 import { evalScript, type HostFn } from "../workflow/sandbox"
@@ -659,8 +659,15 @@ export const ToolScriptTool = Tool.define(
           // A module-level ref would be overwritten by concurrent sessions.
           // Builtin ids win on collision — an MCP server must not shadow `read`.
           const mcpTools = (ctx.extra?.execMcp as { current?: Record<string, AiTool> } | undefined)?.current ?? {}
+          // The actor whitelist is the agent's toolAllowlist copied verbatim, so
+          // the `mcp:*` sentinel has to open this filter too: otherwise an
+          // allowlisted actor reaches MCP tools directly but not through exec.
           const mcpById = new Map(
-            Object.entries(mcpTools).filter(([id]) => !byId.has(id) && (!whitelist || whitelist.has(id))),
+            Object.entries(mcpTools).filter(
+              ([id]) =>
+                !byId.has(id) &&
+                (!whitelist || whitelist.has(id) || whitelist.has(MCP_TOOL_ALLOWLIST_SENTINEL)),
+            ),
           )
           const allTools = [
             ...[...byId.values()]

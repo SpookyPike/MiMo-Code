@@ -1256,4 +1256,18 @@ describe("exec MCP dispatch", () => {
     expect(result.output).toContain("denied:")
     expect(result.output).toContain("unknown tool")
   })
+
+  test("the mcp:* sentinel opens MCP tools for an allowlisted actor", async () => {
+    // An agent allowlist becomes the actor whitelist verbatim, and MCP tool names
+    // are only known per turn — the sentinel is the only entry that can name
+    // them, so it has to open the exec guest catalog as well as direct calls.
+    const mcp = {
+      srv_open: fakeMcpTool(async () => ({ output: "reached", metadata: {}, attachments: [] })),
+    }
+    const result = await runToolScript(`return await tools.srv_open({})`, [], undefined, {
+      mcp,
+      toolWhitelist: ["exec", "mcp:*"],
+    })
+    expect(result.output).toContain("reached")
+  })
 })

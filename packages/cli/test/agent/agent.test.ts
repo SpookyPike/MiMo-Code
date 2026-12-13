@@ -3,7 +3,7 @@ import { Effect, Layer } from "effect"
 import path from "path"
 import { provideInstance, tmpdir, provideTmpdirInstance } from "../fixture/fixture"
 import { Instance } from "../../src/project/instance"
-import { Agent } from "../../src/agent/agent"
+import { Agent, MCP_TOOL_ALLOWLIST_SENTINEL } from "../../src/agent/agent"
 import { Permission } from "../../src/permission"
 import { ToolRegistry } from "../../src/tool"
 import { ModelID, ProviderID } from "../../src/provider/schema"
@@ -306,6 +306,9 @@ test("general and explore agents use dedicated prompts", async () => {
       expect(general?.toolAllowlist).toContain("read")
       expect(general?.toolAllowlist).toContain("edit")
       expect(general?.toolAllowlist).toContain("actor")
+      // MCP tool names are only known per turn, so the sentinel is the only way
+      // an allowlisted agent keeps them (session/prompt.ts MCP gate).
+      expect(general?.toolAllowlist).toContain(MCP_TOOL_ALLOWLIST_SENTINEL)
       expect(general?.toolAllowlist).not.toContain("cron")
       expect(general?.toolAllowlist).not.toContain("question")
       expect(explore?.toolAllowlist).toBeArray()

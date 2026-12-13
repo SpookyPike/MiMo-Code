@@ -64,6 +64,15 @@ export const Info = z
   })
 export type Info = z.infer<typeof Info>
 
+/**
+ * `toolAllowlist` sentinel meaning "every request-authorized MCP tool". MCP
+ * tool names are only known per turn (server config + the turn's catalog), so
+ * an explicit allowlist cannot name them; without this entry an allowlisted
+ * agent would silently lose all MCP tools. Read by the MCP gate in
+ * session/prompt.ts and carried verbatim into an actor's runtime whitelist.
+ */
+export const MCP_TOOL_ALLOWLIST_SENTINEL = "mcp:*"
+
 export interface Interface {
   readonly get: (agent: string) => Effect.Effect<Info>
   readonly list: () => Effect.Effect<Info[]>
@@ -243,8 +252,12 @@ export const layer = Layer.effect(
             // user), `cron`/`workflow` (scheduling and phase orchestration are
             // the parent's), `plan_exit` (mode is a primary-agent concept).
             // `actor` stays: it collapses to the send/list variant, the worker's
-            // one channel back to its parent.
+            // one channel back to its parent. `mcp:*` keeps every request-
+            // authorized MCP tool available: MCP names are only known per turn,
+            // so an explicit allowlist would otherwise hide all of them
+            // (session/prompt.ts MCP gate).
             toolAllowlist: [
+              MCP_TOOL_ALLOWLIST_SENTINEL,
               "bash",
               "read",
               "read_image",
@@ -303,7 +316,10 @@ export const layer = Layer.effect(
             // already gate execution; this makes the *advertised* schema match,
             // so an isolated explorer does not pay for write/edit/task schemas it
             // can never call. Keep the two lists in step when adding a tool.
+            // `mcp:*` keeps request-authorized MCP tools visible (their names
+            // are only known per turn, so an explicit list would hide them).
             toolAllowlist: [
+              MCP_TOOL_ALLOWLIST_SENTINEL,
               "bash",
               "exec",
               "read",

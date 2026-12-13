@@ -3,7 +3,7 @@ import { Effect, Layer } from "effect"
 import { z } from "zod"
 import { createHash } from "node:crypto"
 import { ToolRegistry } from "../../src/tool"
-import { Agent } from "../../src/agent/agent"
+import { Agent, MCP_TOOL_ALLOWLIST_SENTINEL } from "../../src/agent/agent"
 import { Permission } from "../../src/permission"
 import { ProviderID, ModelID } from "../../src/provider/schema"
 import * as CrossSpawnSpawner from "../../src/effect/cross-spawn-spawner"
@@ -325,6 +325,11 @@ describe("ToolRegistry.tools: isolated-actor surface", () => {
         const explore = yield* ids("explore")
         for (const id of ["bash", "read", "glob", "grep", "exec", "actor"]) expect(explore).toContain(id)
         for (const id of ["edit", "write", "notebook_edit", "task"]) expect(explore).not.toContain(id)
+        // The `mcp:*` sentinel opens the MCP gate; it is not a tool id, so it must
+        // never appear as an advertised definition.
+        expect(general).not.toContain(MCP_TOOL_ALLOWLIST_SENTINEL)
+        expect(general).toContain("mcp_tool_search")
+        expect(explore).not.toContain(MCP_TOOL_ALLOWLIST_SENTINEL)
       }),
     ),
   )
