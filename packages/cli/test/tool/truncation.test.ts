@@ -1,6 +1,7 @@
 import { describe, test, expect } from "bun:test"
 import { NodeFileSystem } from "@effect/platform-node"
-import { Effect, FileSystem, Layer } from "effect"
+import { Effect, FileSystem, Layer, ManagedRuntime } from "effect"
+import { createHash } from "node:crypto"
 import { Truncate } from "../../src/tool"
 import { Identifier } from "../../src/id/id"
 import { Process } from "../../src/util"
@@ -114,7 +115,8 @@ describe("Truncate", () => {
 
         expect(result.truncated).toBe(true)
         expect(result.content).toContain("The tool call succeeded but the output was truncated")
-        expect(result.content).toContain("`grep`")
+        expect(result.content).toContain("`read`")
+        expect(result.content).toContain("`history`")
         if (!result.truncated) throw new Error("expected truncated")
         expect(result.outputPath).toBeDefined()
         expect(result.outputPath).toContain("tool_")
@@ -136,29 +138,19 @@ describe("Truncate", () => {
       }),
     )
 
-    it.live("suggests actor tool when agent has actor permission", () =>
+    it.live("hint points at a bounded read, never at spawning an actor", () =>
       Effect.gen(function* () {
         const svc = yield* Truncate.Service
         const lines = Array.from({ length: 100 }, (_, i) => `line${i}`).join("\n")
+        // An actor-capable agent gets the same hint: recovery is one bounded read,
+        // not a fresh isolated context.
         const agent = { permission: [{ permission: "actor", pattern: "*", action: "allow" as const }] }
         const result = yield* svc.output(lines, { maxLines: 10 }, agent as any)
 
         expect(result.truncated).toBe(true)
-        expect(result.content).toContain("`grep`")
-        expect(result.content).toContain("actor tool")
-      }),
-    )
-
-    it.live("omits actor tool hint when agent lacks actor permission", () =>
-      Effect.gen(function* () {
-        const svc = yield* Truncate.Service
-        const lines = Array.from({ length: 100 }, (_, i) => `line${i}`).join("\n")
-        const agent = { permission: [{ permission: "actor", pattern: "*", action: "deny" as const }] }
-        const result = yield* svc.output(lines, { maxLines: 10 }, agent as any)
-
-        expect(result.truncated).toBe(true)
-        expect(result.content).toContain("`grep`")
+        expect(result.content).toContain("`read`")
         expect(result.content).not.toContain("actor tool")
+        expect(result.content).not.toContain("delegate")
       }),
     )
 
@@ -269,6 +261,136 @@ describe("Truncate", () => {
         expect(yield* fs.exists(recent)).toBe(true)
         expect(yield* fs.exists(oldV1)).toBe(false)
         expect(yield* fs.exists(recentV1)).toBe(true)
+      }),
+    )
+
+    it.live("pinned originals survive cleanup and a restart", () =>
+      Effect.gen(function* () {
+        const svc = yield* Truncate.Service
+        const fs = yield* FileSystem.FileSystem
+        yield* fs.makeDirectory(Truncate.DIR, { recursive: true })
+
+        const old = path.join(Truncate.DIR, Identifier.create("tool", "ascending", Date.now() - 10 * DAY_MS))
+        const expired = path.join(Truncate.DIR, Identifier.create("tool", "ascending", Date.now() - 11 * DAY_MS))
+        yield* writeFileStringScoped(old, "retained evidence")
+        yield* writeFileStringScoped(expired, "expired spool")
+
+        const sealed = yield* svc.seal(old, { tool: "bash", sessionID: "ses_example" })
+        expect(sealed?.sha256).toBe(createHash("sha256").update("retained evidence").digest("hex"))
+        yield* svc.pin(old, "session:ses_example message:msg_example")
+        yield* svc.cleanup()
+
+        // The pin, not the timestamp, decides: an unpinned file of the same age
+        // is evicted, the referenced original is kept.
+        expect(yield* fs.exists(old)).toBe(true)
+        expect(yield* fs.exists(expired)).toBe(false)
+
+        // A fresh service instance reads the pin back from disk (restart), so
+        // cleanup cannot resurrect an eviction the process never remembered.
+        const runtime = ManagedRuntime.make(Truncate.defaultLayer)
+        try {
+          const kept = yield* Effect.promise(() =>
+            runtime.runPromise(
+              Effect.gen(function* () {
+                const fresh = yield* Truncate.Service
+                const record = yield* fresh.original(old)
+                yield* fresh.cleanup()
+                return record
+              }),
+            ),
+          )
+          expect(kept?.pinned).toBe(true)
+          expect(kept?.ref).toContain("ses_example")
+          expect(yield* fs.exists(old)).toBe(true)
+
+          // Exact rehydration of a byte range, verified against the hash.
+          const range = yield* svc.read(old, { offset: 9, limit: 8 })
+          expect(range?.text).toBe("evidence")
+          expect(yield* svc.verify(old)).toBe(true)
+        } finally {
+          yield* Effect.promise(() => runtime.dispose())
+        }
+      }),
+    )
+  })
+
+  describe("originals", () => {
+    it.live("keeps one immutable original per truncated result with an exact hash", () =>
+      Effect.gen(function* () {
+        const svc = yield* Truncate.Service
+        const text = Array.from({ length: 5000 }, (_, i) => `line-${i}`).join("\n")
+        const result = yield* svc.output(text, { maxLines: 100 })
+        if (!result.truncated) throw new Error("expected truncated")
+
+        const record = yield* svc.original(result.outputPath!)
+        expect(record?.bytes).toBe(Buffer.byteLength(text, "utf-8"))
+        expect(record?.sha256).toBe(createHash("sha256").update(text).digest("hex"))
+        // A successful result is retained evidence, not a 7-day temporary.
+        expect(record?.pinned).toBe(true)
+        expect(yield* svc.verify(result.outputPath!)).toBe(true)
+
+        const head = yield* svc.read(result.outputPath!, { offset: 0, limit: 9 })
+        expect(head?.text).toBe("line-0\nli")
+        const whole = yield* svc.read(result.outputPath!)
+        expect(whole?.text).toBe(text)
+
+        // A second truncation never overwrites the first original.
+        const again = yield* svc.output(text, { maxLines: 100 })
+        if (!again.truncated) throw new Error("expected truncated")
+        expect(again.outputPath).not.toBe(result.outputPath)
+        expect(yield* svc.original(again.outputPath!)).toBeDefined()
+        expect((yield* svc.read(result.outputPath!))?.text).toBe(text)
+      }),
+    )
+
+    it.live("retains a non-UTF-8 original byte for byte", () =>
+      Effect.gen(function* () {
+        const svc = yield* Truncate.Service
+        const fs = yield* FileSystem.FileSystem
+        // 0xff/0xfe are never valid UTF-8 lead bytes: a text round-trip would
+        // replace them, so the original has to be the raw bytes.
+        const raw = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("字🙂".repeat(50)), Buffer.from([0x80])])
+        const file = yield* svc.write(raw, { tool: "bash" })
+
+        const record = yield* svc.original(file)
+        expect(record?.bytes).toBe(raw.length)
+        expect(record?.sha256).toBe(createHash("sha256").update(raw).digest("hex"))
+        expect(yield* svc.verify(file)).toBe(true)
+        expect(Buffer.from(yield* fs.readFile(file)).equals(raw)).toBe(true)
+      }),
+    )
+
+    it.live("keeps multi-byte characters whole in a preview", () =>
+      Effect.gen(function* () {
+        const svc = yield* Truncate.Service
+        const text = "🙂字".repeat(4000)
+        const result = yield* svc.output(text, { maxBytes: 400 })
+
+        expect(result.truncated).toBe(true)
+        expect(result.content).not.toContain("\uFFFD")
+        expect(result.content).toContain("🙂")
+      }),
+    )
+
+    it.live("falls back to the preview when the spool is unavailable", () =>
+      Effect.gen(function* () {
+        const svc = yield* Truncate.Service
+        const fs = yield* FileSystem.FileSystem
+        // A regular file where the spool directory belongs: every write fails.
+        yield* fs.remove(Truncate.DIR, { recursive: true }).pipe(Effect.ignore)
+        yield* fs.writeFileString(Truncate.DIR, "not a directory").pipe(Effect.orDie)
+        try {
+          const result = yield* svc.output(Array.from({ length: 400 }, (_, i) => `line-${i}`).join("\n"), {
+            maxLines: 20,
+          })
+          expect(result.truncated).toBe(true)
+          expect("outputPath" in result).toBe(false)
+          expect(result.content).toContain("could not be retained")
+          // The informative first preview survives the storage failure.
+          expect(result.content).toContain("line-0")
+        } finally {
+          yield* fs.remove(Truncate.DIR, { recursive: true }).pipe(Effect.ignore)
+        }
       }),
     )
   })

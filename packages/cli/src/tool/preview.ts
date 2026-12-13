@@ -13,8 +13,13 @@ export const MAX_BYTES = 50 * 1024
  * routes into it). The default is what a caller that names no budget gets; the
  * ceiling is enforced at the tool, so neither a direct caller nor a nested one
  * can ask for an unbounded result.
+ *
+ * The default is deliberately small: every truncated result keeps an immutable
+ * original on disk, so a shorter first admission costs one bounded `read`
+ * instead of re-running the command. A caller that needs more inline text asks
+ * for it explicitly (up to `MAX_OUTPUT_TOKENS_CEILING`).
  */
-export const DEFAULT_MAX_OUTPUT_TOKENS = 4_000
+export const DEFAULT_MAX_OUTPUT_TOKENS = 2_000
 export const MAX_OUTPUT_TOKENS_CEILING = 8_000
 
 const ERROR_PATTERN = /error|exception|failed|fatal|traceback|panic|exit code/i
@@ -30,6 +35,8 @@ export interface PreviewOptions {
   direction?: "head" | "tail" | "head+tail"
   pressureCaps?: boolean
   outcome?: "success" | "error"
+  /** Tool id recorded on the retained original, for provenance. */
+  tool?: string
 }
 
 /** Take a UTF-8 prefix of `line` that fits in `maxBytes` (single-line giant outputs). */

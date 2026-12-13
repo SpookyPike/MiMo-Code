@@ -602,7 +602,12 @@ export const ToolScriptTool = Tool.define(
           const boundedOutput = (text: string) =>
             Effect.gen(function* () {
               if (Token.estimate(text) <= EXEC_RESULT_MAX_TOKENS) return text
-              const file = yield* truncate.write(text)
+              const file = yield* truncate.write(text, { tool: "exec", sessionID: ctx.sessionID, messageID: ctx.messageID }).pipe(
+                Effect.catch(() => Effect.succeed(undefined)),
+              )
+              // No retained copy: the whole script result is all that survives, so
+              // return it rather than a head/tail pair whose locator points nowhere.
+              if (!file) return text
               const suffix = Truncate.tailBytes(text, EXEC_RESULT_MAX_TOKENS * 2).text
               const head = Truncate.headBytes(
                 text,

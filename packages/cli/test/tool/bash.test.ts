@@ -1555,7 +1555,9 @@ describe("tool.bash truncation", () => {
       directory: projectRoot,
       fn: async () => {
         const bash = await initBash()
-        const lineCount = 1000
+        // Half the default budget: 1000 short numeric lines land exactly on the
+        // 2000-token default, so the fixture stays clearly inside it.
+        const lineCount = 500
         const result = await Effect.runPromise(
           bash.execute(
             {
@@ -1985,6 +1987,13 @@ describe("spill_writer_failure_is_terminal", () => {
             cleanup: () => Effect.void,
             write: () => Effect.succeed(missing),
             output: (text: string) => Effect.succeed({ content: text, truncated: false as const }),
+            seal: () => Effect.succeed(undefined),
+            original: () => Effect.succeed(undefined),
+            pin: () => Effect.void,
+            unpin: () => Effect.void,
+            verify: () => Effect.succeed(false),
+            read: () => Effect.succeed(undefined),
+            usage: () => Effect.succeed({ files: 0, bytes: 0, pinned: 0, pinnedBytes: 0 }),
           }),
         ),
         Agent.defaultLayer,
@@ -2003,6 +2012,60 @@ describe("spill_writer_failure_is_terminal", () => {
           expect(result.output).toContain(`Full output saved to: ${missing}`)
           expect(result.output).toContain("is incomplete")
           expect(Token.estimate(result.output)).toBeLessThanOrEqual(DEFAULT_MAX_OUTPUT_TOKENS)
+        },
+      })
+    } finally {
+      await runtime.dispose()
+    }
+  }, 20_000)
+
+  test("keeps a larger inline preview when the spool itself is unavailable", async () => {
+    // No durable storage at all: there is no file to point at, so the captured
+    // window is the only copy and must be handed over whole — above the default
+    // budget, still under the hard ceiling, and never with a dead locator.
+    const runtime = ManagedRuntime.make(
+      Layer.mergeAll(
+        CrossSpawnSpawner.defaultLayer,
+        AppFileSystem.defaultLayer,
+        Plugin.defaultLayer,
+        Layer.effect(
+          Truncate.Service,
+          Effect.succeed({
+            cleanup: () => Effect.void,
+            write: () => Effect.fail(new Error("disk full")),
+            output: (text: string) => Effect.succeed({ content: text, truncated: false as const }),
+            seal: () => Effect.succeed(undefined),
+            original: () => Effect.succeed(undefined),
+            pin: () => Effect.void,
+            unpin: () => Effect.void,
+            verify: () => Effect.succeed(false),
+            read: () => Effect.succeed(undefined),
+            usage: () => Effect.succeed({ files: 0, bytes: 0, pinned: 0, pinnedBytes: 0 }),
+          }),
+        ),
+        Agent.defaultLayer,
+        Git.defaultLayer,
+      ),
+    )
+    try {
+      await Instance.provide({
+        directory: projectRoot,
+        fn: async () => {
+          const tool = await runtime.runPromise(BashTool.pipe(Effect.flatMap((info) => info.init())))
+          const code = `process.stdout.write(String.fromCodePoint(0x5b57).repeat(20000));process.exitCode=4`
+          const result = await Effect.runPromise(
+            tool.execute(
+              { command: `${PS.has(sh()) ? "& " : ""}${bin} -e ${evalarg(code)}`, description: "No spool" },
+              ctx,
+            ),
+          )
+          mustTruncate(result)
+          expect(result.metadata.exit).toBe(4)
+          expect(result.output).not.toContain("Full output saved to:")
+          expect(result.output).toContain("could not be retained")
+          expect(Token.estimate(result.output)).toBeGreaterThan(DEFAULT_MAX_OUTPUT_TOKENS)
+          expect(Token.estimate(result.output)).toBeLessThanOrEqual(MAX_OUTPUT_TOKENS_CEILING)
+          expect((result.metadata as { outputPath?: string }).outputPath).toBeUndefined()
         },
       })
     } finally {

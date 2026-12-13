@@ -717,10 +717,24 @@ export const BashTool = Tool.define(
       // or — when the window never overflows — by the whole output.
       const pending: Uint8Array[] = []
       let pendingBytes = 0
-      const spillPending = () => trunc.write(Buffer.concat(pending))
+      const spillPending = () =>
+        trunc.write(Buffer.concat(pending), { tool: "bash", sessionID: ctx.sessionID, messageID: ctx.messageID, callID: ctx.callID }).pipe(
+          Effect.catch((error) =>
+            Effect.sync(() => {
+              storageDown = true
+              log.warn("bash spill unavailable", { error: error.message })
+              return ""
+            }),
+          ),
+        )
       // Set when the spill sink dies. Terminal for the spill only: later chunks
       // stop writing, the result keeps its locator and says the file is short.
       let spillError: string | undefined
+      // Set when the spool itself is unavailable (no durable storage). The result
+      // then keeps a larger inline preview instead of a locator: the whole
+      // captured window, fitted to the hard ceiling rather than the caller's
+      // budget, because nothing else survives.
+      let storageDown = false
 
       yield* ctx.metadata({
         metadata: {
@@ -754,6 +768,7 @@ export const BashTool = Tool.define(
               file = yield* spillPending()
               pending.length = 0
               cut = true
+              if (!file) return
               sink = createWriteStream(file, { flags: "a" })
               // Terminal for the spill: record the failure so later chunks stop
               // writing and the result can report a short archive. Without a
@@ -850,6 +865,7 @@ export const BashTool = Tool.define(
       }
       if (aborted) meta.push("User aborted the command")
       if (spillError) meta.push(`spill file ${file} is incomplete: ${spillError}`)
+      if (storageDown) meta.push("the full output could not be retained on disk; this preview is the only copy")
       const raw = list.map((item) => item.text).join("")
       const end = Truncate.tailBytes(raw, bytes)
       if (end.cut) cut = true
@@ -955,7 +971,27 @@ export const BashTool = Tool.define(
         file = yield* spillPending()
         cut = true
       }
-      const output = Truncate.fitTokenBudget(input.maxOutputTokens, head, suffix, render).output
+      // The captured window is the only surviving copy when the spool is down,
+      // so hand it over whole (up to the hard ceiling) instead of trimming it to
+      // a budget the caller would have backed with a file.
+      const budget = storageDown ? MAX_OUTPUT_TOKENS_CEILING : input.maxOutputTokens
+      const output = Truncate.fitTokenBudget(budget, head, suffix, render).output
+
+      // Seal before returning: the preview below is only honest if the original
+      // it points at is already complete, hashed and (for a successful command)
+      // pinned past the spool's retention window.
+      const sealed = cut && file ? yield* trunc.seal(file, {
+        tool: "bash",
+        sessionID: ctx.sessionID,
+        messageID: ctx.messageID,
+        callID: ctx.callID,
+        exit: code,
+      }) : undefined
+      if (cut && file && code === 0) {
+        yield* trunc
+          .pin(file, `session:${ctx.sessionID} message:${ctx.messageID}`)
+          .pipe(Effect.catch(() => Effect.void))
+      }
 
       return {
         title: input.description,
@@ -965,6 +1001,7 @@ export const BashTool = Tool.define(
           description: input.description,
           truncated: cut,
           ...(cut && file ? { outputPath: file } : {}),
+          ...(sealed ? { outputBytes: sealed.bytes, outputSha256: sealed.sha256 } : {}),
         },
         output,
       }
@@ -1051,15 +1088,34 @@ export const BashTool = Tool.define(
                 let interactiveOutput = raw
                 let interactivePath: string | undefined
                 if (Token.estimate(raw) > maxOutputTokens) {
-                  interactivePath = yield* trunc.write(raw)
+                  interactivePath = yield* trunc
+                    .write(raw, {
+                      tool: "bash",
+                      sessionID: ctx.sessionID,
+                      messageID: ctx.messageID,
+                      callID: ctx.callID,
+                      exit: interactiveResult.exitCode,
+                    })
+                    .pipe(Effect.catch(() => Effect.succeed(undefined)))
+                  if (interactivePath) {
+                    yield* trunc
+                      .pin(interactivePath, `session:${ctx.sessionID} message:${ctx.messageID}`)
+                      .pipe(Effect.catch(() => Effect.void))
+                  }
                   const suffix = Truncate.tailBytes(raw, maxOutputTokens * 2).text
-                  interactiveOutput = Truncate.fitTokenBudget(
-                    maxOutputTokens,
-                    disjoint(raw, raw, suffix),
-                    suffix,
-                    (h, t) =>
-                      `Warning: truncated output (original token count: ${Token.estimate(raw)})\n\n${h}\n…output truncated…\n${t}\n\nFull output saved to: ${interactivePath}`,
-                  ).output
+                  // No retained copy: keep the whole text rather than a preview
+                  // whose locator points at nothing.
+                  if (!interactivePath) {
+                    interactiveOutput = raw
+                  } else {
+                    interactiveOutput = Truncate.fitTokenBudget(
+                      maxOutputTokens,
+                      disjoint(raw, raw, suffix),
+                      suffix,
+                      (h, t) =>
+                        `Warning: truncated output (original token count: ${Token.estimate(raw)})\n\n${h}\n…output truncated…\n${t}\n\nFull output saved to: ${interactivePath}`,
+                    ).output
+                  }
                 }
                 return {
                   title: params.description,
