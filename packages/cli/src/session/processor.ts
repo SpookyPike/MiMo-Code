@@ -28,6 +28,7 @@ import { ResultRef } from "@/tool/settlement"
 import { isRecoverableError } from "@/tool/recoverable"
 import { getToolResultAttachments, getToolResultMetadata } from "@/tool/result-error"
 import { Log } from "@/util"
+import * as Telemetry from "./telemetry"
 import { isRecord } from "@/util/record"
 import { createTextNgramMonitor, type TextNgramMonitor } from "./prompt/text-ngram-detection"
 import { Flag } from "@/flag/flag"
@@ -792,6 +793,33 @@ export const layer: Layer.Layer<
             }
             const stepTokensIn = usage.tokens.input + usage.tokens.cache.read + usage.tokens.cache.write
             const stepTokensOut = usage.tokens.output + usage.tokens.reasoning
+            // Plan §0: finish boundary. Always recorded (never sampled) so a
+            // canary keeps full usage coverage; `cacheReport` keeps "provider
+            // reported 0" distinct from "provider did not report".
+            Telemetry.record("llm.finish", {
+              session_id: ctx.sessionID,
+              message_id: ctx.assistantMessage.id,
+              parent_id: ctx.assistantMessage.parentID,
+              agent_id: ctx.assistantMessage.agentID ?? "main",
+              lane: isMain ? "main" : "subagent",
+              provider_id: ctx.model.providerID,
+              model_id: ctx.model.id,
+              summary: ctx.assistantMessage.summary === true,
+              status: value.finishReason,
+              raw_status: value.rawFinishReason,
+              ttft_ms: ctx.firstTokenAt && ctx.stepStartedAt ? ctx.firstTokenAt - ctx.stepStartedAt : null,
+              latency_ms: ctx.stepStartedAt ? Date.now() - ctx.stepStartedAt : 0,
+              retrying: ctx.retrying,
+              usage: {
+                input: usage.tokens.input,
+                output: usage.tokens.output,
+                reasoning: usage.tokens.reasoning,
+                cache_read: usage.tokens.cache.read,
+                cache_write: usage.tokens.cache.write,
+                total: usage.tokens.total,
+                ...Telemetry.cacheReport(value.usage),
+              },
+            })
             if (ctx.agentMetrics) {
               ctx.agentMetrics.tokens_in += stepTokensIn
               ctx.agentMetrics.tokens_out += stepTokensOut
@@ -974,6 +1002,21 @@ export const layer: Layer.Layer<
           stack: e instanceof Error && e.stack ? redactString(e.stack) : undefined,
         })
         const error = parse(e)
+        // Plan §0: error boundary. Name and overflow flag only — never the
+        // provider message, which can carry credentials (see the redaction note
+        // above).
+        Telemetry.record("llm.error", {
+          session_id: ctx.sessionID,
+          message_id: ctx.assistantMessage.id,
+          agent_id: ctx.assistantMessage.agentID ?? "main",
+          lane: isMain ? "main" : "subagent",
+          provider_id: ctx.model.providerID,
+          model_id: ctx.model.id,
+          status: "error",
+          error_name: error.name,
+          overflow: MessageV2.ContextOverflowError.isInstance(error),
+          latency_ms: ctx.stepStartedAt ? Date.now() - ctx.stepStartedAt : 0,
+        })
         if (MessageV2.ContextOverflowError.isInstance(error)) {
           ctx.needsOverflowHandling = true
           yield* bus.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })

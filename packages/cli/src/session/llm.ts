@@ -40,8 +40,27 @@ import * as SessionRetry from "./retry"
 import { MCP_TOOL_SEARCH_ID, MCP_TOOL_USE_ID } from "@/tool/mcp-tool-search"
 import { TOOL_SCRIPT_EXCLUDED } from "@/tool/tool-script-ref"
 import { Flag } from "@/flag/flag"
+import * as Telemetry from "./telemetry"
 
 const log = Log.create({ service: "llm" })
+
+const RECOVERY_DUMP_HEADERS = [
+  "Summary of previous conversation from checkpoint files:",
+  "Summary of previous conversation:",
+]
+
+/**
+ * A rebuild dump or a compaction summary, recognized by the header
+ * `message-v2.ts` frames it with. Used only for a byte estimate, never to
+ * change what is sent.
+ */
+function isRecoveryDump(message: ModelMessage) {
+  if (message.role !== "user") return false
+  const text = typeof message.content === "string"
+    ? message.content
+    : message.content.map((part) => (part.type === "text" ? part.text : "")).join("")
+  return RECOVERY_DUMP_HEADERS.some((header) => text.startsWith(header) || text.includes(header))
+}
 
 type Result = Awaited<ReturnType<typeof streamText>>
 
@@ -697,6 +716,54 @@ const live: Layer.Layer<
       const executionScope = !input.ephemeral && (!input.agentID || input.agentID === "main")
         && execution?.sessionID === input.sessionID && execution.userMessageID === input.user.id
         ? { executionAttempt: execution.attempt, directory: execution.directory } : {}
+
+      // Plan §0: one structured record per final request. Counters always;
+      // component byte estimates only on a deterministic sample, so request
+      // assembly overhead stays a fraction of a percent.
+      if (Telemetry.enabled()) {
+        const requestKey = input.requestID ?? input.user.id
+        Telemetry.record("llm.request", {
+          session_id: input.sessionID,
+          parent_session_id: input.parentSessionID,
+          message_id: input.user.id,
+          assistant_message_id: input.assistantMessageID,
+          request_id: input.requestID,
+          attempt: execution?.attempt,
+          provider_id: input.model.providerID,
+          model_id: input.model.id,
+          variant: input.user.model.variant,
+          agent: input.agent.name,
+          agent_id: input.agentID ?? "main",
+          lane: input.agentID && input.agentID !== "main" ? "subagent" : "main",
+          // Ephemeral requests are the internal ones (title/summary/compaction),
+          // so this is the closest honest "trigger" at this boundary.
+          ephemeral: input.ephemeral === true,
+          tool_count: Object.keys(tools).length,
+          active_tool_count: activeTools.length,
+          message_count: messages.length,
+          retry_budget: input.retries ?? 0,
+          ...(Telemetry.takeRecovered({ sessionID: input.sessionID, agentID: input.agentID }) ?? {}),
+          ...(Telemetry.sampled(requestKey)
+            ? {
+                est_system_bytes: Telemetry.bytes(providerSystem),
+                est_tools_bytes: Telemetry.bytes(ProviderTransform.tools(tools, input.model)),
+                est_messages_bytes: Telemetry.bytes(messages),
+                est_tool_output_bytes: messages.reduce(
+                  (sum, message) => (message.role === "tool" ? sum + Telemetry.bytes(message.content) : sum),
+                  0,
+                ),
+                // The rebuild dump and the compaction summary both arrive as a
+                // synthetic user message with a fixed header
+                // (message-v2.ts:1215-1221), so they are separable without a
+                // new marker in the message layer.
+                est_rebuild_bytes: messages.reduce(
+                  (sum, message) => (message.role === "user" && isRecoveryDump(message) ? sum + Telemetry.bytes(message.content) : sum),
+                  0,
+                ),
+              }
+            : {}),
+        })
+      }
       const result = streamText({
         onError({ error }) {
           l.debug("streamText error", {

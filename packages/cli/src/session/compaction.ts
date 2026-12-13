@@ -14,7 +14,7 @@ import { Config } from "@/config"
 import { ModelID, ProviderID } from "@/provider/schema"
 import { Cause, Effect, Exit, Layer, Context } from "effect"
 import { InstanceState } from "@/effect"
-import { isOverflow as overflow } from "./overflow"
+import { compactionTokenCount, isOverflow as overflow } from "./overflow"
 import { makeRuntime } from "@/effect/run-service"
 import { fn } from "@/util/fn"
 import { errorMessage } from "@/util/error"
@@ -25,6 +25,7 @@ import { mediaToolKind } from "@/tool/media-kind"
 import { Database, and, eq, inArray } from "@/storage"
 import { InboxTable } from "@/inbox/inbox.sql"
 import { isBoundaryUser } from "./tail-digest"
+import * as Telemetry from "./telemetry"
 
 const log = Log.create({ service: "session.compaction" })
 
@@ -252,6 +253,112 @@ export function buildSummaryMessage(
     summary.trim(),
     "</conversation-summary>",
   ].join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// No-progress overflow guard (plan §1a)
+// ---------------------------------------------------------------------------
+
+export type ProjectionIdentity = {
+  summary_message_id: string
+  tail_start_id?: string
+  tail_end_id?: string
+}
+
+export type OverflowVerdict =
+  | {
+      state: "progress"
+      reason:
+        | "no-projection"
+        | "no-post-compaction-request"
+        | "input-reduced"
+        | "headroom"
+        | "new-user-input"
+        | "model-changed"
+    }
+  | {
+      state: "no-progress"
+      reason: "no-headroom"
+      projection: ProjectionIdentity
+      postCompactionTokens: number
+      currentTokens: number
+    }
+
+function projectionOf(message: MessageV2.WithParts) {
+  return message.parts.find(
+    (part): part is MessageV2.CompactionPart => part.type === "compaction" && part.projection?.version === 1,
+  )
+}
+
+/** Real user material, as opposed to a synthetic boundary/continue reminder. */
+function genuineUser(message: MessageV2.WithParts) {
+  if (message.info.role !== "user") return false
+  if (message.info.provenance) return false
+  if (message.parts.some((part) => part.type === "compaction")) return false
+  return !isSyntheticOnlyUser(message)
+}
+
+/**
+ * Decide whether another compaction of this lane can make progress. A
+ * full-context lane that loops overflow → compaction → overflow is the
+ * reliability defect plan §1a targets: the previous compaction left the very
+ * first request after it already at or above the compaction trigger, so the
+ * same span is being re-compacted into the same size, forever.
+ *
+ * State is derived from the stored compaction part, never from a counter, so a
+ * restart mid-loop reaches the same verdict.
+ */
+export function overflowVerdict(input: {
+  /** The lane's messages as the request layer sees them (oldest first). */
+  messages: MessageV2.WithParts[]
+  /** `providerID/modelID` of the request that overflowed. */
+  model: string
+  /** Compaction trigger for the current model — `usable()` in overflow.ts. */
+  usable: number
+  /** Tokens the overflowing request admitted, when the provider reported any. */
+  tokens?: MessageV2.Assistant["tokens"]
+}): OverflowVerdict {
+  const boundaryIdx = input.messages.findLastIndex((message) => projectionOf(message) !== undefined)
+  if (boundaryIdx < 0) return { state: "progress", reason: "no-projection" }
+  const boundary = input.messages[boundaryIdx]
+  const projection = projectionOf(boundary)!.projection!
+  // A model or window change invalidates the comparison: the headroom we would
+  // be measuring was measured against a different trigger.
+  const boundaryModel = boundary.info.role === "user" ? boundary.info.model : undefined
+  if (boundaryModel && `${boundaryModel.providerID}/${boundaryModel.modelID}` !== input.model)
+    return { state: "progress", reason: "model-changed" }
+  const after = input.messages.slice(boundaryIdx + 1)
+  // New genuine user material means this is not the same span any more.
+  if (after.some(genuineUser)) return { state: "progress", reason: "new-user-input" }
+  const first = after.find(
+    (message) =>
+      message.info.role === "assistant" &&
+      message.info.summary !== true &&
+      compactionTokenCount(message.info.tokens) > 0,
+  )
+  if (!first || first.info.role !== "assistant") return { state: "progress", reason: "no-post-compaction-request" }
+  const postCompactionTokens = compactionTokenCount(first.info.tokens)
+  // A provider-rejected request usually carries no usage at all (the assistant
+  // row keeps its zeroed token record), so an absent or all-zero report means
+  // "unknown", not "the input went down".
+  const reported = input.tokens && compactionTokenCount(input.tokens) > 0 ? compactionTokenCount(input.tokens) : undefined
+  const currentTokens = reported ?? postCompactionTokens
+  // Admitted input went down since that compaction: it is doing work.
+  if (currentTokens < postCompactionTokens) return { state: "progress", reason: "input-reduced" }
+  // The compaction produced headroom — the first request after it sat under the
+  // trigger. Growth from there is ordinary and compacting helps.
+  if (postCompactionTokens < input.usable) return { state: "progress", reason: "headroom" }
+  return {
+    state: "no-progress",
+    reason: "no-headroom",
+    projection: {
+      summary_message_id: projection.summary_message_id,
+      ...(projection.tail_start_id ? { tail_start_id: projection.tail_start_id } : {}),
+      ...(projection.tail_end_id ? { tail_end_id: projection.tail_end_id } : {}),
+    },
+    postCompactionTokens,
+    currentTokens,
+  }
 }
 
 export interface Interface {
@@ -712,21 +819,40 @@ export const layer: Layer.Layer<
 
     const processCompaction = Effect.fn("SessionCompaction.process")(function* (input: ProcessInput) {
       const progress: Progress = { boundary: false, projected: false }
+      const startedAt = Date.now()
       return yield* runCompaction(input, progress).pipe(
         Effect.onExit((exit) =>
-          Exit.isSuccess(exit)
-            ? Effect.void
-            : abandon(input, progress, exit.cause).pipe(
-                Effect.catchCause((cleanup) =>
-                  Effect.sync(() =>
-                    log.error("compaction cleanup failed", {
-                      sessionID: input.sessionID,
-                      boundary: input.parentID,
-                      cause: Cause.pretty(cleanup),
-                    }),
-                  ),
+          Effect.gen(function* () {
+            Telemetry.record("compaction.process", {
+              session_id: input.sessionID,
+              agent_id: input.agentID ?? "main",
+              trigger: input.overflow ? "provider-overflow" : input.auto ? "automatic" : "manual",
+              outcome: Exit.isSuccess(exit) ? exit.value : "failed",
+              projected: progress.projected,
+              wait_ms: Date.now() - startedAt,
+              summary_message_id: progress.summary?.().id,
+            })
+            if (Exit.isSuccess(exit)) {
+              if (progress.projected)
+                Telemetry.markRecovered({
+                  sessionID: input.sessionID,
+                  agentID: input.agentID,
+                  kind: input.overflow ? "provider-overflow-compaction" : "compaction",
+                })
+              return
+            }
+            yield* abandon(input, progress, exit.cause).pipe(
+              Effect.catchCause((cleanup) =>
+                Effect.sync(() =>
+                  log.error("compaction cleanup failed", {
+                    sessionID: input.sessionID,
+                    boundary: input.parentID,
+                    cause: Cause.pretty(cleanup),
+                  }),
                 ),
               ),
+            )
+          }),
         ),
       )
     })

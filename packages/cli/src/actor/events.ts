@@ -60,7 +60,18 @@ export const WriterCachePerf = BusEvent.define(
     total_input_tokens: z.number(),
     cache_read_tokens: z.number(),
     cache_write_tokens: z.number(),
+    /** cache reads / (ordinary input + reads + writes) — see aggregateWriterCacheMetrics. */
     cache_hit_rate: z.number(),
     num_llm_calls: z.number(),
+    /** Assistant calls that carried usage data, and those that carried none. */
+    num_usage_calls: z.number().optional(),
+    num_no_usage_calls: z.number().optional(),
+    /**
+     * Patch-writer accounting (plan §2). Absent until the writer-patch path
+     * populates them; fallback traffic must be counted against the savings so a
+     * low fallback rate is a measured result, not an assumption.
+     */
+    fallback_count: z.number().optional(),
+    corrective_rounds: z.number().optional(),
   }),
 )

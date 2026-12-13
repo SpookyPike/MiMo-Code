@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
-import { buildFileManifest, buildSummaryMessage, buildTail, shrinkLargeToolResults } from "../../src/session/compaction"
+import { buildFileManifest, buildSummaryMessage, buildTail, overflowVerdict, shrinkLargeToolResults } from "../../src/session/compaction"
 import { Token } from "../../src/util"
 import { MessageV2 } from "../../src/session/message-v2"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
@@ -183,4 +183,166 @@ test("tail budgets native Responses images using the parent adapter", async () =
     messages,
   )
   expect(await Effect.runPromise(buildTail({ messages, model, budget, languageProvider: "openai.chat" }))).toEqual([])
+})
+
+// ---------------------------------------------------------------------------
+// Plan §1a — no-progress overflow guard
+// ---------------------------------------------------------------------------
+
+const MODEL_REF = `${ProviderID.make("test")}/${ModelID.make("test")}`
+
+function boundary(
+  id: string,
+  projection: { summary: string; tailStart?: string; tailEnd?: string },
+): MessageV2.WithParts {
+  return {
+    info: {
+      id: MessageID.make(id),
+      sessionID,
+      role: "user",
+      time: { created: 1 },
+      agent: "build",
+      model: { providerID: ProviderID.make("test"), modelID: ModelID.make("test") },
+    },
+    parts: [
+      {
+        id: PartID.ascending(),
+        sessionID,
+        messageID: MessageID.make(id),
+        type: "compaction",
+        auto: true,
+        overflow: true,
+        projection: {
+          version: 1,
+          summary_message_id: MessageID.make(projection.summary),
+          summary: "<conversation-summary>earlier turns</conversation-summary>",
+          trigger: "provider-overflow",
+          ...(projection.tailStart ? { tail_start_id: MessageID.make(projection.tailStart) } : {}),
+          ...(projection.tailEnd ? { tail_end_id: MessageID.make(projection.tailEnd) } : {}),
+        },
+      },
+    ],
+  }
+}
+
+/** A completed assistant step that admitted `input` tokens. */
+function step(id: string, parentID: string, input: number, summary = false): MessageV2.WithParts {
+  return {
+    info: {
+      id: MessageID.make(id),
+      sessionID,
+      role: "assistant",
+      parentID: MessageID.make(parentID),
+      time: { created: 2 },
+      modelID: ModelID.make("test"),
+      providerID: ProviderID.make("test"),
+      mode: "build",
+      agent: "build",
+      summary: summary ? true : undefined,
+      path: { cwd: "/tmp/example", root: "/tmp/example" },
+      cost: 0,
+      tokens: { input, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    },
+    parts: [],
+  }
+}
+
+const USABLE = 100_000
+
+/** Token record as the provider normalizes it: `total` absent, parts summed. */
+function usage(input: number): MessageV2.Assistant["tokens"] {
+  return { input, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+}
+
+describe("no-progress overflow guard", () => {
+  test("no stored projection means there is nothing to compare — compaction proceeds", () => {
+    const verdict = overflowVerdict({
+      messages: [user("msg_u1", "work"), step("msg_a1", "msg_u1", 500_000)],
+      model: MODEL_REF,
+      usable: USABLE,
+    })
+    expect(verdict).toEqual({ state: "progress", reason: "no-projection" })
+  })
+
+  test("an identical projection with no headroom is terminal, and stays terminal when re-derived", () => {
+    // The loop the probe measured: compaction ran, the very first request after
+    // it was already over the trigger, and nothing shrank since.
+    const messages = [
+      user("msg_u1", "work"),
+      step("msg_a1", "msg_u1", 500_000),
+      boundary("msg_b1", { summary: "msg_s1", tailStart: "msg_t1", tailEnd: "msg_t2" }),
+      step("msg_s1", "msg_b1", 0, true),
+      step("msg_a2", "msg_b1", 480_000),
+    ]
+    const first = overflowVerdict({ messages, model: MODEL_REF, usable: USABLE, tokens: usage(480_000) })
+    expect(first.state).toBe("no-progress")
+    if (first.state !== "no-progress") return
+    expect(first.reason).toBe("no-headroom")
+    expect(first.projection).toEqual({
+      summary_message_id: "msg_s1",
+      tail_start_id: "msg_t1",
+      tail_end_id: "msg_t2",
+    })
+    expect(first.postCompactionTokens).toBeGreaterThan(USABLE)
+
+    // Restart mid-loop: the verdict is derived from the stored part, so a fresh
+    // call over the same rows reaches the same terminal answer.
+    const again = overflowVerdict({ messages: [...messages], model: MODEL_REF, usable: USABLE })
+    expect(again.state).toBe("no-progress")
+  })
+
+  test("genuine growth after a compaction that DID make headroom keeps compacting", () => {
+    const messages = [
+      user("msg_u1", "work"),
+      boundary("msg_b1", { summary: "msg_s1" }),
+      step("msg_s1", "msg_b1", 0, true),
+      // First request after the compaction fit under the trigger.
+      step("msg_a2", "msg_b1", 40_000),
+      step("msg_a3", "msg_b1", 500_000),
+    ]
+    expect(overflowVerdict({ messages, model: MODEL_REF, usable: USABLE, tokens: usage(500_000) })).toEqual({
+      state: "progress",
+      reason: "headroom",
+    })
+  })
+
+  test("admitted input that went down is progress even when the compaction left no headroom", () => {
+    const messages = [
+      user("msg_u1", "work"),
+      boundary("msg_b1", { summary: "msg_s1" }),
+      step("msg_s1", "msg_b1", 0, true),
+      step("msg_a2", "msg_b1", 480_000),
+      step("msg_a3", "msg_b1", 460_000),
+    ]
+    expect(
+      overflowVerdict({ messages, model: MODEL_REF, usable: USABLE, tokens: usage(460_000) }),
+    ).toEqual({ state: "progress", reason: "input-reduced" })
+  })
+
+  test("a provider-rejected request that reports no usage still counts as no progress", () => {
+    const messages = [
+      boundary("msg_b1", { summary: "msg_s1" }),
+      step("msg_s1", "msg_b1", 0, true),
+      step("msg_a2", "msg_b1", 480_000),
+    ]
+    // The assistant row keeps its zeroed token record when the request is
+    // rejected, so "unknown" must not read as "the input went down".
+    expect(overflowVerdict({ messages, model: MODEL_REF, usable: USABLE, tokens: usage(0) }).state).toBe("no-progress")
+  })
+
+  test("new genuine user material and a model change both reset the guard", () => {
+    const base = [
+      boundary("msg_b1", { summary: "msg_s1" }),
+      step("msg_s1", "msg_b1", 0, true),
+      step("msg_a2", "msg_b1", 480_000),
+    ]
+    expect(overflowVerdict({ messages: [...base, user("msg_u2", "new instruction")], model: MODEL_REF, usable: USABLE })).toEqual({
+      state: "progress",
+      reason: "new-user-input",
+    })
+    expect(overflowVerdict({ messages: base, model: `other/model`, usable: USABLE })).toEqual({
+      state: "progress",
+      reason: "model-changed",
+    })
+  })
 })

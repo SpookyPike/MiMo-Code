@@ -58,6 +58,7 @@ import { checkpointWriterModelRef, type CheckpointWriterModelResolver } from "./
 import { isBoundaryUser, isRebuildBoundary } from "./tail-digest"
 import { SessionCompaction } from "./compaction"
 import { usable, isOverflow as overflowCheck } from "./overflow"
+import * as Telemetry from "./telemetry"
 import { Config } from "@/config"
 import { isMemoryWriteEnabled } from "@/memory/write-gate"
 import { NotFoundError, Database, eq, and, inArray, isNull } from "@/storage"
@@ -1265,6 +1266,74 @@ export const layer = Layer.effect(
         })
         .pipe(Effect.ignore)
       return CHECKPOINT_OFF_FALLBACK_NOTICE
+    })
+
+    /**
+     * Plan §1a: is this overflow one that compacting cannot fix?
+     *
+     * A full-context lane that loops overflow → compaction → overflow is a
+     * reliability defect, not a token problem — the probe found 219 overflow
+     * markers in ONE `build` lane. `SessionCompaction.overflowVerdict` derives
+     * the answer from the stored projection, so a restart mid-loop reaches the
+     * same verdict and no counter table is needed.
+     *
+     * Returns true when the caller must NOT compact this span again. It never
+     * truncates: the caller either falls through to the model call on the
+     * unchanged context (trigger-based overflow) or takes the typed
+     * ContextOverflowError path (provider-rejected overflow).
+     */
+    const overflowMadeNoProgress = Effect.fn("SessionPrompt.overflowMadeNoProgress")(function* (input: {
+      msgs: MessageV2.WithParts[]
+      sessionID: SessionID
+      agentID?: string
+      model: Pick<Provider.Model, "providerID" | "id" | "limit">
+      tokens?: MessageV2.Assistant["tokens"]
+    }) {
+      const cfg = yield* config.get()
+      const trigger = usable({ cfg, model: input.model })
+      const verdict = SessionCompaction.overflowVerdict({
+        messages: input.msgs,
+        model: `${input.model.providerID}/${input.model.id}`,
+        usable: trigger,
+        tokens: input.tokens,
+      })
+      if (verdict.state === "progress") return false
+      Telemetry.record("compaction.no_progress", {
+        session_id: input.sessionID,
+        agent_id: input.agentID ?? "main",
+        provider_id: input.model.providerID,
+        model_id: input.model.id,
+        usable_tokens: trigger,
+        summary_message_id: verdict.projection.summary_message_id,
+        tail_start_id: verdict.projection.tail_start_id,
+        tail_end_id: verdict.projection.tail_end_id,
+        post_compaction_tokens: verdict.postCompactionTokens,
+        current_tokens: verdict.currentTokens,
+      })
+      return true
+    })
+
+    /**
+     * Terminal half of the no-progress guard for a provider-*rejected* request:
+     * nothing was freed, so the typed error the actor/host registry already
+     * understands is the honest outcome. Callers stop the loop after this.
+     */
+    const stopOnNoProgressOverflow = Effect.fn("SessionPrompt.stopOnNoProgressOverflow")(function* (input: {
+      msgs: MessageV2.WithParts[]
+      sessionID: SessionID
+      agentID?: string
+      model: Pick<Provider.Model, "providerID" | "id" | "limit">
+      tokens?: MessageV2.Assistant["tokens"]
+    }) {
+      if (!(yield* overflowMadeNoProgress(input))) return false
+      const error = new MessageV2.ContextOverflowError({
+        message:
+          "Context overflow is not recoverable by compaction: the previous compaction left no headroom, so " +
+          "compacting the same span again would rebuild the same context. Narrow the task, start a new session, " +
+          "or raise the model's context window.",
+      })
+      yield* bus.publish(Session.Event.Error, { sessionID: input.sessionID, error: error.toObject() })
+      return true
     })
 
     const resolvePromptParts = Effect.fn("SessionPrompt.resolvePromptParts")(function* (template: string) {
@@ -5755,14 +5824,31 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               .pipe(Effect.ignore)
           }
 
-          if (
+          const overflowed =
             !skipOverflowCheck &&
             !usageRecovered &&
             !isBoundedComputation &&
-            lastFinished &&
+            !!lastFinished &&
             lastFinished.summary !== true &&
             overflowCheck({ cfg: yield* config.get(), tokens: lastFinished.tokens, model })
-          ) {
+
+          // Plan §1a: when the previous compaction already left the lane at or
+          // above the trigger, compacting this span again is a fixed point — the
+          // 219-marker loop the probe measured. Do not compact, and do NOT
+          // `continue` into an identical overflow check: fall through and let the
+          // model call proceed on the unchanged context, exactly like the
+          // "insert-failed" branch below. Nothing is truncated.
+          const noProgress =
+            overflowed &&
+            (yield* overflowMadeNoProgress({
+              msgs,
+              sessionID,
+              agentID: lastUser.agentID,
+              model,
+              tokens: lastFinished?.tokens,
+            }))
+
+          if (overflowed && !noProgress) {
             // Subagent overflow → per-actor compaction (lossy LLM summarization
             // scoped to the actor's (sessionID, agent_id) slice). Subagents
             // don't have checkpoints, so checkpoint+discard does not apply.
@@ -6271,6 +6357,20 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                   // Fork agents are always subagents (lastUser.agentID is set); use
                   // per-actor compaction on overflow (same as non-fork subagent path).
                   if (!isBoundedComputation && result === "overflow") {
+                    // Plan §1a: a provider-rejected request that the previous
+                    // compaction already failed to shrink cannot be fixed by
+                    // compacting the same span again. Surface the typed error and
+                    // stop instead of re-entering the overflow loop.
+                    if (
+                      yield* stopOnNoProgressOverflow({
+                        msgs,
+                        sessionID,
+                        agentID: lastUser.agentID,
+                        model,
+                        tokens: handle.message.tokens,
+                      })
+                    )
+                      return "break" as const
                     yield* compaction
                       .create({
                         sessionID,
@@ -6586,6 +6686,19 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                   // Gate must exclude "main" — see comment at the matching gate
                   // earlier in this file (~line 1716) and at checkpoint.ts:715.
                   if (lastUser.agentID && lastUser.agentID !== "main") {
+                    // Plan §1a: the previous compaction already left this lane
+                    // at or above the trigger, so re-compacting the same span is
+                    // a fixed point. Stop with the typed error instead.
+                    if (
+                      yield* stopOnNoProgressOverflow({
+                        msgs,
+                        sessionID,
+                        agentID: lastUser.agentID,
+                        model,
+                        tokens: handle.message.tokens,
+                      })
+                    )
+                      return "break" as const
                     yield* compaction
                       .create({
                         sessionID,
@@ -6629,6 +6742,19 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                     attempt2 === "memory-write-off" ||
                     attempt2 === "checkpoint-off"
                   ) {
+                    // Plan §1a: no checkpoint could be written AND the previous
+                    // compaction already left no headroom — compacting again
+                    // would rebuild the same context. Terminal, not a loop.
+                    if (
+                      yield* stopOnNoProgressOverflow({
+                        msgs,
+                        sessionID,
+                        agentID: lastUser.agentID,
+                        model,
+                        tokens: handle.message.tokens,
+                      })
+                    )
+                      return "break" as const
                     // THE single compaction fallback (see the token-threshold site).
                     yield* compaction
                       .create({

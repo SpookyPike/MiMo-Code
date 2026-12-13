@@ -29,6 +29,9 @@ const svc = {
   updatePart<T extends MessageV2.Part>(part: T) {
     return run(SessionNs.Service.use((s) => s.updatePart(part)))
   },
+  messages(input: { sessionID: SessionID; agentID?: string }) {
+    return run(SessionNs.Service.use((s) => s.messages(input)))
+  },
 }
 
 async function addUser(sessionID: SessionID, text: string, agentID?: string) {
@@ -201,6 +204,116 @@ describe("compaction scope is (session_id, agent_id)", () => {
         expect(w1Msgs).toHaveLength(1)
         expect(w1Msgs[0].parts.some((p) => p.type === "compaction")).toBe(true)
         expect(w1Msgs[0].info.agentID).toBe("writer-1")
+
+        await svc.remove(session.id)
+      },
+    })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Plan §1a — the no-progress verdict is per (sessionID, agentID) and survives a
+// restart because it is derived from the stored compaction part.
+// ---------------------------------------------------------------------------
+
+const MODEL_REF = "test/test"
+
+async function addAssistant(
+  sessionID: SessionID,
+  parentID: MessageID,
+  agentID: string | undefined,
+  input: number,
+  summary = false,
+) {
+  const id = MessageID.ascending()
+  await svc.updateMessage({
+    id,
+    sessionID,
+    role: "assistant",
+    parentID,
+    time: { created: Date.now() },
+    agent: "build",
+    agentID,
+    mode: "build",
+    summary: summary ? true : undefined,
+    modelID: ModelID.make("test"),
+    providerID: ProviderID.make("test"),
+    path: { cwd: "/tmp/example", root: "/tmp/example" },
+    cost: 0,
+    tokens: { input, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+  } as unknown as MessageV2.Info)
+  return id
+}
+
+/** Write the projection `compaction.process` would have written on a boundary. */
+async function project(sessionID: SessionID, boundaryID: MessageID, summaryID: MessageID) {
+  const messages = await svc.messages({ sessionID, agentID: "*" as never })
+  const boundary = messages.find((m) => m.info.id === boundaryID)
+  const part = boundary?.parts.find((p): p is MessageV2.CompactionPart => p.type === "compaction")
+  if (!part) throw new Error("boundary part missing")
+  await svc.updatePart({
+    ...part,
+    projection: {
+      version: 1,
+      summary_message_id: summaryID,
+      summary: "<conversation-summary>earlier turns</conversation-summary>",
+      trigger: "provider-overflow",
+    },
+  })
+}
+
+describe("no-progress overflow guard is per lane and restart-safe", () => {
+  test("an isolated lane that left no headroom is terminal while the main lane keeps compacting", async () => {
+    await Instance.provide({
+      directory: root,
+      fn: async () => {
+        const session = await svc.create({})
+
+        // Isolated lane "sub-1": compacted once, and the first request after the
+        // compaction was already over the trigger — the loop shape.
+        const subUser = await addUser(session.id, "sub-1 work", "sub-1")
+        const subBoundary = await Compaction.create({
+          sessionID: session.id,
+          agent: "compaction",
+          model: { providerID: ProviderID.make("test"), modelID: ModelID.make("test") },
+          auto: true,
+          overflow: true,
+          agentID: "sub-1",
+        })
+        const subSummary = await addAssistant(session.id, subBoundary, "sub-1", 0, true)
+        await project(session.id, subBoundary, subSummary)
+        await addAssistant(session.id, subBoundary, "sub-1", 480_000)
+
+        // Main lane: compacted once and the first request after it fit.
+        const mainUser = await addUser(session.id, "main work")
+        const mainBoundary = await Compaction.create({
+          sessionID: session.id,
+          agent: "compaction",
+          model: { providerID: ProviderID.make("test"), modelID: ModelID.make("test") },
+          auto: true,
+          agentID: "main",
+        })
+        const mainSummary = await addAssistant(session.id, mainBoundary, "main", 0, true)
+        await project(session.id, mainBoundary, mainSummary)
+        await addAssistant(session.id, mainBoundary, "main", 40_000)
+        expect(mainUser).toBeDefined()
+        expect(subUser).toBeDefined()
+
+        const subMsgs = await svc.messages({ sessionID: session.id, agentID: "sub-1" })
+        const mainMsgs = await svc.messages({ sessionID: session.id, agentID: "main" })
+
+        const sub = Compaction.overflowVerdict({ messages: subMsgs, model: MODEL_REF, usable: 100_000 })
+        expect(sub.state).toBe("no-progress")
+
+        const main = Compaction.overflowVerdict({ messages: mainMsgs, model: MODEL_REF, usable: 100_000 })
+        expect(main).toEqual({ state: "progress", reason: "headroom" })
+
+        // "Restart": a fresh read of the same rows reaches the same verdict, so
+        // no counter table is needed to remember the loop.
+        const reloaded = await svc.messages({ sessionID: session.id, agentID: "sub-1" })
+        expect(Compaction.overflowVerdict({ messages: reloaded, model: MODEL_REF, usable: 100_000 }).state).toBe(
+          "no-progress",
+        )
 
         await svc.remove(session.id)
       },

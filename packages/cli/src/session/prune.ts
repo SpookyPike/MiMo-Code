@@ -10,6 +10,7 @@ import { usable } from "./overflow"
 import { SessionCheckpoint } from "./checkpoint"
 import { ActorRegistry } from "@/actor/registry"
 import type { ActorPromptOps } from "@/tool/actor"
+import * as Telemetry from "./telemetry"
 
 const log = Log.create({ service: "session.prune" })
 
@@ -252,6 +253,17 @@ export const layer: Layer.Layer<
           })
           .pipe(Effect.catch(() => Effect.succeed<"started" | "queued" | "skipped">("skipped")))
 
+        // Plan §0: which rung fired, and whether it started, coalesced into the
+        // one-slot queue, or was skipped outright. No prompt text, no paths.
+        Telemetry.record("checkpoint.fire", {
+          session_id: input.sessionID,
+          agent_id: input.agentID ?? "main",
+          threshold: t,
+          max_threshold: maxThreshold,
+          current_tokens: currentTokens,
+          outcome,
+        })
+
         if (outcome === "started") {
           // No accounting, no in-place retry on an arbitrary threshold. A failed
           // write is self-healing, so there is nothing to book:
@@ -304,7 +316,16 @@ export const layer: Layer.Layer<
           const isFinal = t === maxThreshold
           const firedAt = currentTokens
           yield* Effect.gen(function* () {
+            const waitStartedAt = Date.now()
             const settled = yield* checkpoint.waitForWriterSettlement(input.sessionID)
+            // Plan §0: how long a caller was blocked on the writer, and how the
+            // writer actually settled. "timeout" means still in flight.
+            Telemetry.record("checkpoint.wait", {
+              session_id: input.sessionID,
+              threshold: t,
+              outcome: settled.outcome,
+              wait_ms: Date.now() - waitStartedAt,
+            })
             if (!isFinal) return
             // "timeout" means STILL IN FLIGHT — the writer may yet succeed and
             // advance the watermark, so it must not arm anything.

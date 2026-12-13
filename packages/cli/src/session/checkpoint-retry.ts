@@ -18,6 +18,7 @@ import {
   type Violation,
 } from "./checkpoint-validator"
 import { CHECKPOINT_SECTION_BUDGETS, MEMORY_SECTION_BUDGETS } from "./checkpoint-templates"
+import * as Telemetry from "./telemetry"
 
 /**
  * Returns the set of every Discovered-section title currently present in
@@ -89,6 +90,20 @@ export async function runValidatorsForCkpt(
   if (memoryContent) {
     violations.push(...validateBudgetSections(memoryContent, MEMORY_SECTION_BUDGETS, "MEMORY.md"))
   }
+
+  // Plan §0: validation outcome, recorded where it is produced. The writer's
+  // actor status is a DIFFERENT fact — actor/spawn.ts delivers status:success
+  // even when the preStop hook gave up after MAX_PRE_REACT, so a green actor
+  // outcome does not imply a valid file. Counts only: no file text, no paths.
+  Telemetry.record("checkpoint.validate", {
+    session_id: sessionID,
+    checkpoint_present: checkpointContent.length > 0,
+    memory_present: memoryContent.length > 0,
+    violations: violations.length,
+    errors: violations.filter((v) => v.severity === "error").length,
+    extract_required: violations.filter((v) => v.severity === "extract-required").length,
+    warnings: violations.filter((v) => v.severity === "warn").length,
+  })
 
   return violations
 }

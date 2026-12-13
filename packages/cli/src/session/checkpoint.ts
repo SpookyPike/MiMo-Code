@@ -23,6 +23,7 @@ import { SessionStatus } from "./status"
 import { MessageV2 } from "./message-v2"
 import { SessionID, MessageID, PartID } from "./schema"
 import { Log, Token } from "../util"
+import * as Telemetry from "./telemetry"
 import { Effect, Layer, Deferred, Context, Scope } from "effect"
 import { makeRuntime } from "@/effect/run-service"
 import type { ActorPromptOps } from "@/tool/actor"
@@ -523,7 +524,7 @@ function composeWriterPrompt(input: {
   ].join("\n")
 }
 
-function aggregateWriterCacheMetrics(
+export function aggregateWriterCacheMetrics(
   sessions: Session.Interface,
   sessionID: SessionID,
   actorID: string,
@@ -534,29 +535,40 @@ function aggregateWriterCacheMetrics(
     let cacheRead = 0
     let cacheWrite = 0
     let assistantCount = 0
+    let usageCallCount = 0
     for (const m of msgs) {
       if (m.info.role !== "assistant") continue
       if (m.info.agentID !== actorID) continue
       // Count every assistant LLM call in the slice, even ones without
       // billing-token data (errors / mid-stream interrupts). Token sums
-      // skip the no-data rows; the call count includes them so downstream
-      // consumers can distinguish "low cache hit" from "few calls".
+      // skip the no-data rows; the call counts keep the two apart so
+      // downstream consumers can distinguish "low cache hit" from "few calls"
+      // and can tell a silent adapter from a genuinely uncached run.
       assistantCount += 1
       const t = m.info.tokens
       if (!t) continue
-      totalInput += (t.input ?? 0) + (t.cache?.read ?? 0) + (t.cache?.write ?? 0)
+      const admitted = (t.input ?? 0) + (t.cache?.read ?? 0) + (t.cache?.write ?? 0)
+      if (admitted > 0 || (t.output ?? 0) > 0 || (t.reasoning ?? 0) > 0) usageCallCount += 1
+      totalInput += admitted
       cacheRead += t.cache?.read ?? 0
       cacheWrite += t.cache?.write ?? 0
     }
-    const billable = totalInput - cacheRead - cacheWrite
-    const denom = cacheRead + Math.max(billable, 0)
-    const hitRate = denom > 0 ? cacheRead / denom : 0
+    // Denominator: every input token the provider processed — ordinary input,
+    // cache reads AND cache writes. This matches `Session.getUsage`
+    // (session.ts:457-460), which folds cache tokens into the provider's input
+    // count, and the plan's baseline definition of cache hit rate. Write tokens
+    // are not hits: putting them in the numerator would overstate reuse, and
+    // leaving them out of the denominator would hide the cost of a cold prefix,
+    // which is the exact thing this metric exists to expose.
+    const hitRate = totalInput > 0 ? cacheRead / totalInput : 0
     return {
       total_input_tokens: totalInput,
       cache_read_tokens: cacheRead,
       cache_write_tokens: cacheWrite,
       cache_hit_rate: hitRate,
       num_llm_calls: assistantCount,
+      num_usage_calls: usageCallCount,
+      num_no_usage_calls: assistantCount - usageCallCount,
     }
   })
 }
@@ -1208,6 +1220,21 @@ export const layer: Layer.Layer<
           }
         }
 
+        // Plan §0: candidate vs committed watermark. The candidate is the range
+        // this writer was asked to cover; it becomes the committed watermark
+        // only on actor success. Recorded on both paths so a stale watermark
+        // under a newer file is observable rather than inferred.
+        Telemetry.record("checkpoint.watermark", {
+          session_id: input.sessionID,
+          writer_actor_id: result.actorID,
+          candidate_message_id: endMessageID,
+          actor_status: outcome.status,
+          committed: outcome.status === "success",
+          ...(outcome.status === "failure"
+            ? { failure_kind: outcome.failure?.kind, failure_name: outcome.failure?.name }
+            : {}),
+        })
+
         // F40: capture pending before deleting the slot so a queued writer
         // (held while writer1 was running) can fire as a fresh writer.
         const pending = writers.get(input.sessionID)?.pending
@@ -1224,6 +1251,8 @@ export const layer: Layer.Layer<
               cache_write_tokens: 0,
               cache_hit_rate: 0,
               num_llm_calls: 0,
+              num_usage_calls: 0,
+              num_no_usage_calls: 0,
             }),
           ),
         )
