@@ -319,6 +319,66 @@ describe("applyBatchDecision", () => {
     expect(assemblePatch(patch).content).toContain("fixed body")
   })
 
+  test("A3: a resend of an already-recorded section REPLACES it, so the ceiling is not consumed", () => {
+    const patch = newPatch(PATCH_BASE)
+    applyBatchDecision({
+      patch,
+      baseHash: patch.baseHash,
+      batches: [{ section: "§5", body: "first body", source_message_ids: [] }],
+      onDisk: PATCH_BASE,
+      limits: LIMITS,
+    })
+    // A writer that resends the whole set must not burn its batch budget on
+    // sections it already delivered.
+    for (let i = 0; i < 4; i++) {
+      const out = applyBatchDecision({
+        patch,
+        baseHash: patch.baseHash,
+        batches: [{ section: "§5", body: `body ${i}`, source_message_ids: [] }],
+        onDisk: PATCH_BASE,
+        limits: LIMITS,
+      })
+      expect(out.ok).toBe(true)
+    }
+    expect(patch.batches.length).toBe(1)
+    expect(patch.batches[0].body).toBe("body 3")
+  })
+
+  test("A3: a mixed batch says the other batches were recorded, and only the drop needs resending", () => {
+    const patch = newPatch(PATCH_BASE)
+    const out = applyBatchDecision({
+      patch,
+      baseHash: patch.baseHash,
+      batches: [
+        { section: "§5", body: "real work", source_message_ids: [] },
+        { section: "§6", body: "more real work", source_message_ids: [] },
+        { section: "§99 Nowhere", body: "x", source_message_ids: [] },
+      ],
+      onDisk: PATCH_BASE,
+      limits: LIMITS,
+    })
+    expect(out.ok).toBe(false)
+    if (out.ok) throw new Error("unreachable")
+    expect(out.kind).toBe("unknown-section")
+    expect(out.message).toContain("The other 2 batch(es) were recorded")
+    expect(out.message).toContain("resend ONLY the dropped one(s)")
+    expect(patch.batches.map((b) => b.section)).toEqual(["§5", "§6"])
+
+    // Resending only the dropped section (with a valid name) now succeeds
+    // without touching the ceiling.
+    const retry = applyBatchDecision({
+      patch,
+      baseHash: patch.baseHash,
+      batches: [{ section: "§7", body: "third section", source_message_ids: [] }],
+      onDisk: PATCH_BASE,
+      limits: LIMITS,
+    })
+    expect(retry.ok).toBe(true)
+    expect(patch.batches.length).toBe(3)
+    expect(assemblePatch(patch).content).toContain("real work")
+    expect(assemblePatch(patch).content).toContain("third section")
+  })
+
   test("a mixed batch keeps the resolvable sections and drops only the bad one", () => {
     const patch = newPatch(PATCH_BASE)
     const out = applyBatchDecision({

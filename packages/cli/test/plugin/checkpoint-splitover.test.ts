@@ -7,7 +7,7 @@ import { matchesActor } from "../../src/plugin/matcher"
 import * as CheckpointContext from "../../src/session/checkpoint-context"
 import { checkpointPath, memoryPath, metaDir, notesPath } from "../../src/session/checkpoint-paths"
 import { CHECKPOINT_TEMPLATE, NOTES_TEMPLATE } from "../../src/session/checkpoint-templates"
-import { applySectionBatches, hashContent } from "../../src/session/checkpoint-merge"
+import { applySectionBatches, assemblePatch, hashContent, indexSections } from "../../src/session/checkpoint-merge"
 import type { PatchState } from "../../src/session/checkpoint-context"
 import type { SessionID } from "../../src/session/schema"
 import type { ProjectID } from "../../src/project/schema"
@@ -637,8 +637,9 @@ describe("CheckpointSplitoverPlugin — patch mode", () => {
     expect(published).toContain("legacy direct edit")
     expect(published).not.toContain("stale batch body")
     expect(CheckpointContext.getPublish(sessionID, actorID)).toBeDefined()
-    // The fallback path is legacy, so the model-driven notes reset never ran.
-    expect(await Bun.file(notesPath(sessionID)).text()).toContain("keep me")
+    // A2: the fire began in patch mode, where the prompt forbids the model from
+    // touching notes.md, so the harness must still reset it after the fallback.
+    expect(await Bun.file(notesPath(sessionID)).text()).toBe(NOTES_TEMPLATE)
   })
 })
 
@@ -698,5 +699,103 @@ describe("CheckpointSplitoverPlugin — publication provenance (D16)", () => {
 
     expect(output.continue).toBeUndefined()
     expect(CheckpointContext.getPublish(sessionID, actorID)).toBeUndefined()
+  })
+})
+
+describe("CheckpointSplitoverPlugin — round 2 regressions", () => {
+  test("A1: a no-op batch does not publish and does not advance the watermark", async () => {
+    const sessionID = tmpSessionID()
+    const projectID = tmpProjectID()
+    const actorID = "act_patch_noop"
+    await setupSession(sessionID, projectID)
+    await fs.writeFile(memoryPath(projectID), CLEAN_MEMORY)
+    await fs.writeFile(checkpointPath(sessionID), PATCH_BASE)
+
+    // The exact body that round-trips to the one the base already has: the
+    // merge wraps the body in one leading and two trailing newlines, so
+    // dropping one leading newline from the raw slice reproduces it exactly.
+    const sections = indexSections(PATCH_BASE)
+    const s5 = sections.find((section) => section.title === "§5 Current work")!
+    const raw = PATCH_BASE.slice(s5.headEnd, s5.end)
+    const noopBody = raw.replace(/^\n/, "").replace(/\s+$/, "")
+
+    const state = patchState(PATCH_BASE, [{ section: "§5", body: noopBody, source_message_ids: [] }])
+    // Prove the identity rather than assuming it: this is the whole premise.
+    expect(assemblePatch(state).content).toBe(PATCH_BASE)
+
+    CheckpointContext.set(sessionID, actorID, {
+      priorTitles: new Set(),
+      expectedRevisions: [],
+      checkpointHashAtStart: hashContent(PATCH_BASE),
+      patch: state,
+    })
+
+    const hooks = await CheckpointSplitoverPlugin(fakeInput(projectID))
+    const reg = hooks["actor.preStop"]
+    if (!reg || typeof reg === "function") throw new Error("expected registration object")
+
+    const output: ActorStopOutput = {}
+    await reg.run({ ...fakeStopInput(sessionID), actorID }, output)
+
+    expect(CheckpointContext.getPublish(sessionID, actorID)).toBeUndefined()
+    expect(await Bun.file(checkpointPath(sessionID)).text()).toBe(PATCH_BASE)
+  })
+
+  test("A2: a fallback fire still resets notes.md (the model was forbidden from doing it)", async () => {
+    const sessionID = tmpSessionID()
+    const projectID = tmpProjectID()
+    const actorID = "act_patch_fallback_notes"
+    await setupSession(sessionID, projectID)
+    await fs.writeFile(memoryPath(projectID), CLEAN_MEMORY)
+    await fs.writeFile(notesPath(sessionID), "# Session notes\n\n## [turn 1] keep me\n")
+
+    const directEdit = PATCH_BASE.replace("§5 Current work\n", "§5 Current work\nlegacy direct edit\n")
+    await fs.writeFile(checkpointPath(sessionID), directEdit)
+
+    const state = patchState(PATCH_BASE, [{ section: "§5", body: "stale", source_message_ids: [] }])
+    state.fallback = true
+    CheckpointContext.set(sessionID, actorID, {
+      priorTitles: new Set(),
+      expectedRevisions: [],
+      checkpointHashAtStart: hashContent(PATCH_BASE),
+      patch: state,
+    })
+
+    const hooks = await CheckpointSplitoverPlugin(fakeInput(projectID))
+    const reg = hooks["actor.preStop"]
+    if (!reg || typeof reg === "function") throw new Error("expected registration object")
+
+    const output: ActorStopOutput = {}
+    await reg.run({ ...fakeStopInput(sessionID), actorID }, output)
+
+    expect(CheckpointContext.getPublish(sessionID, actorID)).toBeDefined()
+    expect(await Bun.file(notesPath(sessionID)).text()).toBe(NOTES_TEMPLATE)
+  })
+
+  test("A2: a pure legacy fire keeps the model-driven reset (no harness reset)", async () => {
+    const sessionID = tmpSessionID()
+    const projectID = tmpProjectID()
+    const actorID = "act_legacy_notes"
+    await setupSession(sessionID, projectID)
+    await fs.writeFile(memoryPath(projectID), CLEAN_MEMORY)
+    await fs.writeFile(notesPath(sessionID), "# Session notes\n\n## [turn 1] keep me\n")
+    const written = CLEAN_CHECKPOINT.replace("(none)", "(none)\nwritten")
+    await fs.writeFile(checkpointPath(sessionID), written)
+
+    CheckpointContext.set(sessionID, actorID, {
+      priorTitles: new Set(),
+      expectedRevisions: [],
+      checkpointHashAtStart: hashContent(CLEAN_CHECKPOINT),
+    })
+
+    const hooks = await CheckpointSplitoverPlugin(fakeInput(projectID))
+    const reg = hooks["actor.preStop"]
+    if (!reg || typeof reg === "function") throw new Error("expected registration object")
+
+    const output: ActorStopOutput = {}
+    await reg.run({ ...fakeStopInput(sessionID), actorID }, output)
+
+    expect(CheckpointContext.getPublish(sessionID, actorID)).toBeDefined()
+    expect(await Bun.file(notesPath(sessionID)).text()).toContain("keep me")
   })
 })

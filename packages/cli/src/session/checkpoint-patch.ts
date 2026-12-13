@@ -118,10 +118,27 @@ export function applyBatchDecision(input: {
   // entry is still in the list, and preStop reports the same unknown section
   // until the corrective ceiling abandons the attempt.
   const sections = indexSections(patch.base)
-  const resolved = input.batches.filter((batch) => resolveSection(sections, batch.section) >= 0)
-  const dropped = input.batches.filter((batch) => resolveSection(sections, batch.section) < 0)
+  const titleOf = (batch: PatchBatch): string | undefined => {
+    const idx = resolveSection(sections, batch.section)
+    return idx < 0 ? undefined : sections[idx].title
+  }
+  const resolved = input.batches.filter((batch) => titleOf(batch) !== undefined)
+  const dropped = input.batches.filter((batch) => titleOf(batch) === undefined)
 
-  if (patch.batches.length + resolved.length > limits.maxBatches) {
+  // A batch for a section this attempt already has REPLACES it. Without that, a
+  // writer that resends the whole set (the natural response to a rejection)
+  // would grow the attempt past the batch ceiling and be forced onto the legacy
+  // path for work it had already done.
+  const next = patch.batches.slice()
+  for (const batch of resolved) {
+    const title = titleOf(batch)!
+    const entry = { section: batch.section, body: batch.body, source_message_ids: batch.source_message_ids ?? [] }
+    const at = next.findIndex((existing) => titleOf(existing) === title)
+    if (at >= 0) next[at] = entry
+    else next.push(entry)
+  }
+
+  if (next.length > limits.maxBatches) {
     patch.fallback = true
     return {
       ok: false,
@@ -140,13 +157,7 @@ export function applyBatchDecision(input: {
     }
   }
 
-  patch.batches.push(
-    ...resolved.map((batch) => ({
-      section: batch.section,
-      body: batch.body,
-      source_message_ids: batch.source_message_ids ?? [],
-    })),
-  )
+  patch.batches = next
   patch.patchTokens += addedTokens
 
   if (dropped.length > 0) {
@@ -157,9 +168,15 @@ export function applyBatchDecision(input: {
     return {
       ok: false,
       kind: "unknown-section",
-      message: `Dropped batch(es) naming a section this checkpoint does not have: ${dropped
-        .map((batch) => batch.section)
-        .join(", ")}. Valid headings: ${sections.map((section) => section.title).join(", ")}`,
+      message: [
+        `Dropped batch(es) naming a section this checkpoint does not have: ${dropped
+          .map((batch) => batch.section)
+          .join(", ")}.`,
+        resolved.length > 0
+          ? `The other ${resolved.length} batch(es) were recorded — resend ONLY the dropped one(s), not the whole set.`
+          : "Nothing was recorded.",
+        `Valid headings: ${sections.map((section) => section.title).join(", ")}`,
+      ].join(" "),
     }
   }
 
