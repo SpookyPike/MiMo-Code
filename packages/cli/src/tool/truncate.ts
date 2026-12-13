@@ -38,18 +38,28 @@ export type Options = PreviewOptions
 const log = Log.create({ service: "truncation" })
 const RETENTION = Duration.days(7)
 /**
- * A pinned original is cited evidence, so it outlives the spool. It is not
- * immortal: nothing in this surface is told when the owning session is deleted
- * (`unpin` has no automatic caller yet), so an unbounded pin would turn the
- * spool into a permanent store. Pinned entries therefore get a longer, still
- * finite window, and `usage()` warns once their bytes pass the cap.
+ * A pinned original is cited evidence, so it outlives the spool — but it is not
+ * immortal, because that would turn the spool into a permanent store. What
+ * actually bounds it:
  *
- * ponytail: replace this time bound with a real release hook (session.deleted
- * subscriber, or a prune command calling `unpin`) when one exists in a surface
- * that can own it; until then a bound beats silent monotonic growth.
+ * 1. `releaseSession` unpins everything a deleted session owned. It is wired to
+ *    `Session.Event.Deleted` from `tool/registry.ts`.
+ *    LIMITATION: that event only publishes when an instance exists
+ *    (`session/session.ts` guards it with `hasInstance`), so a session removed
+ *    while no instance is loaded (a bare DB edit, an external prune) releases
+ *    nothing and falls through to bound 2.
+ * 2. This retention window, applied to pinned entries too.
+ *
+ * `PINNED_WARN_BYTES` is a *disk-usage warning threshold*, not a cap: it evicts
+ * nothing. Pinned evidence is never deleted early — reproducibility requires the
+ * original to survive until its session is deleted or the evidence is exported.
+ *
+ * ponytail: the upgrade path is oldest-first eviction of pinned originals, and it
+ * needs an export/archive step first so eviction cannot drop the only copy.
+ * Until that exists, warn loudly instead of deleting silently.
  */
 const PINNED_RETENTION = Duration.days(84)
-const PINNED_CAP_BYTES = 2 * 1024 * 1024 * 1024
+const PINNED_WARN_BYTES = 2 * 1024 * 1024 * 1024
 
 export const DIR = TRUNCATION_DIR
 export const GLOB = path.join(TRUNCATION_DIR, "*")
@@ -328,7 +338,8 @@ export const layer = Layer.effect(
       }
       const used = yield* usage()
       if (used.pinned > 0) log.info("truncation spool", used)
-      if (used.pinnedBytes > PINNED_CAP_BYTES) log.warn("truncation spool above pinned cap", used)
+      // Warning only — see PINNED_WARN_BYTES. Nothing here evicts pinned evidence.
+      if (used.pinnedBytes > PINNED_WARN_BYTES) log.warn("truncation spool above pinned warning threshold", used)
     })
 
     const write = Effect.fn("Truncate.write")(function* (content: string | Uint8Array, meta: OriginalMeta = {}) {

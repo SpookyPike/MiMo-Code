@@ -187,13 +187,18 @@ export const layer = Layer.effect(
         // session exists. This init runs once per instance inside the instance
         // context (the layer body cannot reach the Bus, which is instance-scoped
         // itself), so it is the nearest surface that can hear the delete without
-        // reaching into session/*. Fire-and-forget: the subscription dies with
-        // the instance's Bus, and a failure never blocks the delete.
-        Bus.subscribe(Session.Event.Deleted, (event) => {
+        // reaching into session/*.
+        //
+        // The handle is released with the state scope: `reload()` invalidates the
+        // state and re-runs this init, so a discarded handle would accumulate one
+        // permanent subscriber per reload — and every delete would then run that
+        // many full spool scans. A failure never blocks the delete.
+        const unsubscribe = Bus.subscribe(Session.Event.Deleted, (event) => {
           Effect.runPromise(truncate.releaseSession(event.properties.sessionID)).catch((error: unknown) =>
             log.warn("pinned original release failed", { error: String(error) }),
           )
         })
+        yield* Effect.addFinalizer(() => Effect.sync(unsubscribe))
 
         function fromPlugin(id: string, def: ToolDefinition): Tool.Def {
           return {
