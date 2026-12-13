@@ -757,6 +757,12 @@ const live: Layer.Layer<
           // Same value as x-session-affinity; no new identifier. Other providers
           // must not gain this header. Detect via model + provider.options.baseURL.
           ...openCodeGoSessionHeaders(input.model, input.sessionID, item.options),
+          // codex-proxy forwards this header upstream and uses it to pin the
+          // conversation to an account even if the request prefix changes.
+          ...(input.model.api.npm === "@ai-sdk/openai" &&
+          ProviderTransform.isCodexProxySol(input.model.providerID, input.model.api.id)
+            ? { "session-id": input.sessionID }
+            : {}),
           ...(!input.ephemeral ? { "x-session-affinity": input.sessionID } : {}),
           ...(!input.ephemeral && input.parentSessionID ? { "x-parent-session-id": input.parentSessionID } : {}),
           ...input.model.headers,

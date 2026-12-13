@@ -1346,6 +1346,10 @@ export function configuredVariants(
   return out
 }
 
+export function isCodexProxySol(providerID: string, apiID: string) {
+  return providerID === "codex-proxy" && apiID === "gpt-6.2-sol"
+}
+
 export function options(input: {
   model: Provider.Model
   sessionID: string

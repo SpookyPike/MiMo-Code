@@ -1420,12 +1420,23 @@ const layer: Layer.Layer<
           for (const [modelID, model] of Object.entries(provider.models ?? {})) {
             const existingModel = parsed.models[model.id ?? modelID]
             const apiID = model.id ?? existingModel?.api.id ?? modelID
-            const apiNpm =
+            const configuredNpm =
               model.provider?.npm ??
               provider.npm ??
               existingModel?.api.npm ??
               modelsDev[providerID]?.npm ??
               OPENAI_COMPATIBLE_NPM
+            const api = {
+              id: apiID,
+              npm: configuredNpm,
+              url: model.provider?.api ?? provider.api ?? existingModel?.api.url ?? modelsDev[providerID]?.api ?? "",
+            }
+            // The proxy hoists Chat system and developer messages into Responses
+            // instructions, which GPT-6.2 excludes from the reusable prefix.
+            const codexProxySol = ProviderTransform.isCodexProxySol(providerID, apiID)
+            if (codexProxySol && configuredNpm === OPENAI_COMPATIBLE_NPM && effectiveBaseURL({ api }, parsed.options)) {
+              api.npm = "@ai-sdk/openai"
+            }
             const name = iife(() => {
               if (model.name) return model.name
               if (model.id && model.id !== modelID) return modelID
@@ -1433,17 +1444,15 @@ const layer: Layer.Layer<
             })
             const parsedModel: Model = {
               id: ModelID.make(modelID),
-              api: {
-                id: apiID,
-                npm: apiNpm,
-                url: model.provider?.api ?? provider?.api ?? existingModel?.api.url ?? modelsDev[providerID]?.api ?? "",
-              },
+              api,
               status: model.status ?? existingModel?.status ?? "active",
               name,
               providerID: ProviderID.make(providerID),
               capabilities: {
                 temperature: model.temperature ?? existingModel?.capabilities.temperature ?? false,
-                reasoning: model.reasoning ?? existingModel?.capabilities.reasoning ?? false,
+                reasoning:
+                  model.reasoning ??
+                  ((codexProxySol && api.npm === "@ai-sdk/openai") || (existingModel?.capabilities.reasoning ?? false)),
                 attachment: model.attachment ?? existingModel?.capabilities.attachment ?? false,
                 toolcall: model.tool_call ?? existingModel?.capabilities.toolcall ?? true,
                 input: {
@@ -1466,7 +1475,7 @@ const layer: Layer.Layer<
                 interleaved:
                   model.interleaved ??
                   existingModel?.capabilities.interleaved ??
-                  (!existingModel && apiNpm === OPENAI_COMPATIBLE_NPM && apiID.includes("deepseek")
+                    (!existingModel && api.npm === OPENAI_COMPATIBLE_NPM && apiID.includes("deepseek")
                     ? { field: "reasoning_content" }
                     : false),
                 ...(existingModel?.capabilities.efforts
