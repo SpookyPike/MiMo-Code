@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect } from "bun:test"
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { Effect, Layer } from "effect"
 import * as fs from "fs/promises"
 import path from "path"
@@ -7,7 +7,10 @@ import { Config } from "../../src/config"
 import { Memory } from "../../src/memory"
 import { Session } from "../../src/session"
 import { SessionCheckpoint } from "../../src/session/checkpoint"
-import { MessageID, PartID } from "../../src/session/schema"
+import { MessageID, PartID, SessionID } from "../../src/session/schema"
+import { checkpointPath } from "../../src/session/checkpoint-paths"
+import { budgetProse, splitProseSections } from "../../src/session/rebuild-files"
+import type { Interface as SessionInterface } from "../../src/session/session"
 import { ModelID, ProviderID } from "../../src/provider/schema"
 import { TaskRegistry } from "../../src/task/registry"
 import { ActorRegistry } from "../../src/actor/registry"
@@ -298,4 +301,311 @@ describe("renderRebuildContext v3", () => {
       }),
     ),
   )
+})
+
+describe("rebuild_optional_total (optional aggregate budget)", () => {
+  const ref = { providerID: ProviderID.make("test"), modelID: ModelID.make("test") }
+  const filler = (label: string, count: number) =>
+    Array.from({ length: count }, (_, i) => "- " + label + " entry " + i + " with a little padding text").join("\n")
+
+  const seedUser = (session: SessionInterface, sessionID: SessionID, text: string) =>
+    Effect.gen(function* () {
+      const msg = yield* session.updateMessage({
+        id: MessageID.ascending(),
+        role: "user" as const,
+        sessionID,
+        agent: "build",
+        model: ref,
+        time: { created: Date.now() },
+      })
+      yield* session.updatePart({ id: PartID.ascending(), messageID: msg.id, sessionID, type: "text", text })
+      return msg
+    })
+
+  const seedAssistant = (
+    session: SessionInterface,
+    sessionID: SessionID,
+    parentID: MessageID,
+    parts: { text?: string; tool?: { tool: string; input: Record<string, unknown> } }[],
+  ) =>
+    Effect.gen(function* () {
+      const msg = yield* session.updateMessage({
+        id: MessageID.ascending(),
+        role: "assistant" as const,
+        sessionID,
+        agent: "build",
+        parentID,
+        providerID: ref.providerID,
+        modelID: ref.modelID,
+        mode: "build" as const,
+        path: { cwd: "/tmp/example", root: "/tmp/example" },
+        cost: 0,
+        finish: parts.some((part) => part.tool) ? "tool-calls" : "stop",
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created: Date.now(), completed: Date.now() + 1 },
+      })
+      for (const part of parts) {
+        if (part.text !== undefined) {
+          yield* session.updatePart({ id: PartID.ascending(), messageID: msg.id, sessionID, type: "text", text: part.text })
+        }
+        if (part.tool) {
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: msg.id,
+            sessionID,
+            type: "tool",
+            callID: "call-" + PartID.ascending(),
+            tool: part.tool.tool,
+            state: {
+              status: "completed" as const,
+              input: part.tool.input,
+              output: "BODY",
+              title: part.tool.tool,
+              metadata: {},
+              time: { start: 0, end: 1 },
+            },
+          })
+        }
+      }
+      return msg
+    })
+
+  const writeMemory = (root: string, projectID: string, body: string) =>
+    Effect.promise(async () => {
+      const dir = path.join(root, "projects", projectID)
+      await fs.mkdir(dir, { recursive: true })
+      await fs.writeFile(path.join(dir, "MEMORY.md"), body)
+    })
+
+  it.live("absent cap renders every optional block; a cap above the whole optional total is byte-identical", () =>
+    provideTmpdirInstance(
+      (dir) =>
+        Effect.gen(function* () {
+          const cp = yield* SessionCheckpoint.Service
+          const session = yield* Session.Service
+          const memory = yield* Memory.Service
+          const config = yield* Config.Service
+          const sess = yield* session.create({ title: "Test" })
+          const root = yield* memory.root()
+          yield* writeMemory(
+            root,
+            Instance.project.id,
+            "# Project memory\n\n## Deployment notes\n" +
+              filler("deploy", 4) +
+              "\n\n## Background\n" +
+              filler("background", 4) +
+              "\n",
+          )
+
+          const absent = yield* cp.renderRebuildContext(sess.id)
+          expect(absent.text).toContain("deploy entry 3")
+          expect(absent.text).toContain("background entry 3")
+          expect(absent.text).not.toContain("rebuild_optional_total")
+
+          yield* Effect.promise(() =>
+            fs.writeFile(
+              path.join(dir, "mimocode.json"),
+              JSON.stringify({
+                $schema: "https://opencode.ai/config.json",
+                checkpoint: { push_caps: { rebuild_optional_total: 1_000_000 } },
+              }),
+            ),
+          )
+          yield* config.invalidate()
+          const ample = yield* cp.renderRebuildContext(sess.id)
+          expect(ample.text).toBe(absent.text)
+        }),
+      { outsideGit: true },
+    ),
+  )
+
+  it.live("spends the pool in priority order and names every omitted section by path + heading", () =>
+    provideTmpdirInstance(
+      () =>
+        Effect.gen(function* () {
+          const cp = yield* SessionCheckpoint.Service
+          const session = yield* Session.Service
+          const memory = yield* Memory.Service
+          const sess = yield* session.create({ title: "Test" })
+          const root = yield* memory.root()
+          // The memory root is shared by every test in this file (project id is
+          // the non-git `global`), so drop leftover memory files: this test
+          // spends the whole pool on activity.
+          yield* Effect.promise(() =>
+            Promise.all([
+              fs.rm(path.join(root, "global"), { recursive: true, force: true }).catch(() => undefined),
+              fs.rm(path.join(root, "projects"), { recursive: true, force: true }).catch(() => undefined),
+            ]),
+          )
+          yield* writeMemory(
+            root,
+            Instance.project.id,
+            "# Project memory\n\n## Project context\n- tiny context line\n\n## Architecture decisions\n- tiny decision line\n",
+          )
+          const notes = path.join(root, "sessions", sess.id, "notes.md")
+          const notesBody = Array.from(
+            { length: 6 },
+            (_, i) => "## [turn " + i + " · 2026-01-0" + (i + 1) + "T00:00:00Z]\n" + filler("note" + i, 12),
+          ).join("\n\n")
+          yield* Effect.promise(async () => {
+            await fs.mkdir(path.dirname(notes), { recursive: true })
+            await fs.writeFile(notes, "# Session notes\n\n" + notesBody + "\n")
+          })
+
+          const { text } = yield* cp.renderRebuildContext(sess.id)
+          // Project prose is allocated before notes, so both of its sections
+          // survive a pool that cannot hold the whole notes file.
+          expect(text).toContain("tiny context line")
+          expect(text).toContain("tiny decision line")
+          expect(text).not.toContain("note5 entry 11")
+          // Each omitted block keeps a fetchable handle: path + heading.
+          expect(text).toContain("- " + notes + " ## [turn 5")
+          expect(text).toContain("rebuild_optional_total=200")
+        }),
+      { outsideGit: true, config: { checkpoint: { push_caps: { recent_user: 0, rebuild_optional_total: 200 } } } },
+    ),
+  )
+
+  it.live("never trims protected Rules sections to satisfy the cap", () =>
+    provideTmpdirInstance(
+      () =>
+        Effect.gen(function* () {
+          const cp = yield* SessionCheckpoint.Service
+          const session = yield* Session.Service
+          const memory = yield* Memory.Service
+          const sess = yield* session.create({ title: "Test" })
+          const root = yield* memory.root()
+          const projectPath = path.join(root, "projects", Instance.project.id, "MEMORY.md")
+          yield* writeMemory(
+            root,
+            Instance.project.id,
+            "# Project memory\n\n## Rules\n- never rewrite a shipped migration\n\n## Deployment notes\n" +
+              filler("deploy", 20) +
+              "\n",
+          )
+
+          const { text } = yield* cp.renderRebuildContext(sess.id)
+          expect(text).toContain("never rewrite a shipped migration")
+          expect(text).not.toContain("deploy entry 0")
+          expect(text).toContain("- " + projectPath + " ## Deployment notes")
+        }),
+      { outsideGit: true, config: { checkpoint: { push_caps: { recent_user: 0, rebuild_optional_total: 1 } } } },
+    ),
+  )
+
+  it.live("mandatory state is never trimmed and an oversize reservation says so", () =>
+    provideTmpdirInstance(
+      () =>
+        Effect.gen(function* () {
+          const cp = yield* SessionCheckpoint.Service
+          const session = yield* Session.Service
+          const memory = yield* Memory.Service
+          const reg = yield* TaskRegistry.Service
+          const sess = yield* session.create({ title: "Test" })
+          yield* reg.create({ session_id: sess.id, summary: "Refactor auth" })
+          const root = yield* memory.root()
+          yield* writeMemory(
+            root,
+            Instance.project.id,
+            "# Project memory\n\n## Deployment notes\n" + filler("deploy", 20) + "\n",
+          )
+          const checkpointFile = checkpointPath(sess.id)
+          yield* Effect.promise(async () => {
+            await fs.mkdir(path.dirname(checkpointFile), { recursive: true })
+            await fs.writeFile(
+              checkpointFile,
+              "Topic: verifying /rebuild\n\n## §1 Active intent\nThe user is verifying /rebuild.\n",
+            )
+          })
+
+          const { text } = yield* cp.renderRebuildContext(sess.id)
+          // Mandatory blocks survive the one-token pool intact …
+          expect(text).toContain("Refactor auth")
+          expect(text).toContain("The user is verifying /rebuild.")
+          // … the render stays usable, so the caller's existing compaction
+          // fallback is never triggered by an optional cap …
+          expect(text).not.toBe("")
+          // … and the oversize diagnostic names the cap and the reservation.
+          expect(text).toContain("rebuild_optional_total=1")
+          expect(text).toContain("Mandatory state (~")
+          expect(text).toContain("protected state was never trimmed")
+        }),
+      { outsideGit: true, config: { checkpoint: { push_caps: { recent_user: 0, rebuild_optional_total: 1 } } } },
+    ),
+  )
+
+  it.live("recent activity keeps the newest lines and names the dropped message range", () =>
+    provideTmpdirInstance(
+      () =>
+        Effect.gen(function* () {
+          const cp = yield* SessionCheckpoint.Service
+          const session = yield* Session.Service
+          const reg = yield* TaskRegistry.Service
+          const memory = yield* Memory.Service
+          const sess = yield* session.create({ title: "Test" })
+          yield* reg.create({ session_id: sess.id, summary: "Keep the ledger" })
+          const root = yield* memory.root()
+          // Memory files leak across tests in this file (shared memory root), and
+          // an optional memory block would eat the small pool this test spends on
+          // activity.
+          yield* Effect.promise(() =>
+            Promise.all([
+              fs.rm(path.join(root, "global"), { recursive: true, force: true }).catch(() => undefined),
+              fs.rm(path.join(root, "projects"), { recursive: true, force: true }).catch(() => undefined),
+            ]),
+          )
+
+          const covered = yield* seedUser(session, sess.id, "start the run")
+          yield* seedAssistant(session, sess.id, covered.id, [{ text: filler("oldest", 40) }])
+          yield* seedAssistant(session, sess.id, covered.id, [{ text: filler("second", 40) }])
+          const newest = yield* seedAssistant(session, sess.id, covered.id, [
+            { tool: { tool: "bash", input: { command: "bun test" } } },
+          ])
+
+          const { text } = yield* cp.renderRebuildContext(sess.id, {
+            digestUpTo: newest.id,
+            boundary: covered.id,
+          })
+          expect(text).toContain("# Recent activity")
+          expect(text).toContain('bash(command="bun test")')
+          expect(text).not.toContain("oldest")
+          expect(text).toContain("earlier activity line")
+          expect(text).toContain("history tool")
+        }),
+      { outsideGit: true, config: { checkpoint: { push_caps: { recent_user: 0, rebuild_optional_total: 100 } } } },
+    ),
+  )
+})
+
+describe("budgetProse", () => {
+  const bulk = (label: string) =>
+    Array.from({ length: 30 }, (_, i) => "- " + label + " " + i).join("\n")
+
+  test("a heading inside a code fence is not a section", () => {
+    const { sections } = splitProseSections("# M\n\n## Notes\n```sh\n## not a heading\n```\n")
+    expect(sections.map((section) => section.heading)).toEqual(["## Notes"])
+    expect(sections[0]!.body).toContain("## not a heading")
+  })
+
+  test("keeps the file verbatim when the optional sections fit, and names dropped headings otherwise", () => {
+    const text = "# M\n\n## Rules\n- keep it\n\n## A\n" + bulk("a") + "\n\n## B\n" + bulk("b") + "\n"
+    const ample = budgetProse({ text, path: "/tmp/example/MEMORY.md", pool: 10_000 })
+    expect(ample.text).toBe(text)
+    expect(ample.omitted).toEqual([])
+
+    const tight = budgetProse({ text, path: "/tmp/example/MEMORY.md", pool: 1 })
+    expect(tight.text).toContain("- keep it")
+    expect(tight.text).not.toContain("- a 0")
+    expect(tight.text).toContain("- /tmp/example/MEMORY.md ## A")
+    expect(tight.text).toContain("- /tmp/example/MEMORY.md ## B")
+    expect(tight.omitted).toEqual(["## A", "## B"])
+  })
+
+  test("a headingless file is one block: kept whole or replaced by its path handle", () => {
+    const text = "- one preference with no heading"
+    expect(budgetProse({ text, path: "/tmp/example/notes.md", pool: 100 }).text).toBe(text)
+    const dropped = budgetProse({ text, path: "/tmp/example/notes.md", pool: 1 })
+    expect(dropped.text).toContain("- /tmp/example/notes.md (whole file)")
+    expect(dropped.omitted).toEqual(["(whole file)"])
+  })
 })

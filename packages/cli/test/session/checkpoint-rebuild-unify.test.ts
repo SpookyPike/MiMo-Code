@@ -83,6 +83,29 @@ async function seedUserMessage(sessionID: SessionID, text: string) {
   return ssn
 }
 
+async function seedAssistantMessage(sessionID: SessionID, parentID: MessageID) {
+  const created = Date.now()
+  return Effect.runPromise(
+    SessionNs.Service.use((s) =>
+      s.updateMessage({
+        id: MessageID.ascending(),
+        role: "assistant",
+        sessionID,
+        agent: "build",
+        parentID,
+        providerID: ref.providerID,
+        modelID: ref.modelID,
+        mode: "build",
+        path: { cwd: "/tmp/example", root: "/tmp/example" },
+        cost: 0,
+        finish: "stop",
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created, completed: created + 1 },
+      }),
+    ).pipe(Effect.provide(SessionNs.defaultLayer)),
+  )
+}
+
 describe("SessionCheckpoint.insertRebuildBoundary", () => {
   it.live(
     "insertRebuildBoundary returns false and inserts nothing when rebuild context is empty",
@@ -168,6 +191,52 @@ describe("SessionCheckpoint.insertRebuildBoundary", () => {
           expect(boundary.parts.some((p) => p.type === "checkpoint")).toBe(true)
         }),
       { outsideGit: true },
+    ),
+  )
+
+  it.live(
+    "rebuild_optional_total: boundary keeps covered/digest IDs and copies the unanswered user turn verbatim",
+    provideTmpdirInstance(
+      () =>
+        Effect.gen(function* () {
+          const ssn = yield* SessionNs.Service
+          const cp = yield* SessionCheckpoint.Service
+          const info = yield* ssn.create({})
+
+          const covered = yield* Effect.promise(() => seedUserMessage(info.id, "turn one"))
+          const answered = yield* Effect.promise(() => seedAssistantMessage(info.id, covered.id))
+          const pending = yield* Effect.promise(() => seedUserMessage(info.id, "keep this pending instruction"))
+
+          const cpPath = checkpointPath(info.id)
+          yield* Effect.promise(() => fs.mkdir(path.dirname(cpPath), { recursive: true }))
+          yield* Effect.promise(() =>
+            fs.writeFile(cpPath, "# Session checkpoint\n\n## §1 Active intent\nThe user is verifying /rebuild.\n"),
+          )
+
+          const inserted = yield* cp.insertRebuildBoundary({
+            sessionID: info.id,
+            boundary: covered.id,
+            agent: "build",
+            model: { providerID: "anthropic", modelID: "claude" },
+          })
+          // A one-token optional pool trims the optional blocks but never the
+          // mandatory checkpoint body, so the boundary is still inserted.
+          expect(inserted).toBe(true)
+
+          const after = yield* ssn.messages({ sessionID: info.id })
+          const boundary = after.at(-1)!
+          const part = boundary.parts.find((p) => p.type === "checkpoint")
+          if (part?.type !== "checkpoint") throw new Error("boundary carries no checkpoint part")
+          expect(String(part.coveredUpTo)).toBe(String(covered.id))
+          expect(String(part.digestUpTo)).toBe(String(answered.id))
+
+          // The unanswered user turn stays out of the digest and is copied onto
+          // the boundary verbatim, cap or no cap.
+          const texts = boundary.parts.map((p) => (p.type === "text" ? p.text : ""))
+          expect(texts.join("\n")).toContain("keep this pending instruction")
+          expect(after.some((m) => m.info.id === pending.id)).toBe(true)
+        }),
+      { outsideGit: true, config: { checkpoint: { push_caps: { rebuild_optional_total: 1 } } } },
     ),
   )
 })

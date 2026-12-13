@@ -1,4 +1,5 @@
 import type { CheckpointPart, ToolPart, WithParts } from "./message-v2"
+import { Token } from "../util"
 
 /**
  * Post-rebuild tail → compact activity list.
@@ -13,6 +14,9 @@ import type { CheckpointPart, ToolPart, WithParts } from "./message-v2"
 const MAX_LINE_CHARS = 240
 const MAX_ARG_CHARS = 80
 const MAX_LINES = 200
+
+const HEADER = "# Recent activity"
+const INTERRUPTED_BANNER = "(tool loop interrupted by rebuild — re-run any tools you still need)"
 
 function truncate(text: string, max: number): string {
   const cleaned = text.replace(/\s+/g, " ").trim()
@@ -52,8 +56,11 @@ export function isRebuildBoundary(msg: WithParts): boolean {
   return msg.info.role === "user" && msg.parts.some((p) => p.type === "checkpoint")
 }
 
-function digestLines(tail: readonly WithParts[]): { lines: string[]; interrupted: boolean } {
-  const lines: string[] = []
+/** One rendered activity line and the message it came from (for the omission range). */
+type DigestEntry = { line: string; messageID: string }
+
+function digestEntries(tail: readonly WithParts[]): DigestEntry[] {
+  const entries: DigestEntry[] = []
   for (const msg of tail) {
     // Never re-digest a prior rebuild/compaction boundary — that folds the
     // previous dump into itself on a second rebuild.
@@ -61,38 +68,101 @@ function digestLines(tail: readonly WithParts[]): { lines: string[]; interrupted
     // Tail user messages are quoted in the boundary's Recent user input
     // section (and stay live after a legacy boundary); do not also log them.
     if (msg.info.role === "user") continue
+    const messageID = msg.info.id
     for (const part of msg.parts) {
       if (part.type === "text" && !part.ignored && !part.synthetic) {
         const text = part.text.trim()
         if (!text) continue
-        lines.push(`- ${msg.info.role}: ${truncate(text, MAX_LINE_CHARS)}`)
+        entries.push({ line: `- ${msg.info.role}: ${truncate(text, MAX_LINE_CHARS)}`, messageID })
         continue
       }
       if (part.type === "subtask") {
-        lines.push(`- subtask: ${truncate(part.command ?? part.agent, MAX_LINE_CHARS)}`)
+        entries.push({ line: `- subtask: ${truncate(part.command ?? part.agent, MAX_LINE_CHARS)}`, messageID })
         continue
       }
       if (part.type === "tool") {
-        lines.push(toolLine(part))
+        entries.push({ line: toolLine(part), messageID })
       }
     }
   }
-  const kept = lines.slice(0, MAX_LINES)
-  // Only flag interruption for lines that actually appear — otherwise the
-  // banner can fire for a tool that was dropped by the MAX_LINES cap.
-  return { lines: kept, interrupted: kept.some((line) => line.includes("→ interrupted")) }
+  return entries
 }
 
 /** Section body only (header + lines). Empty string when there is nothing to list. */
 export function renderTailDigest(tail: readonly WithParts[]): string {
-  const { lines, interrupted } = digestLines(tail)
+  const lines = digestEntries(tail)
+    .slice(0, MAX_LINES)
+    .map((entry) => entry.line)
   if (lines.length === 0) return ""
   return [
-    "# Recent activity",
+    HEADER,
     "",
-    ...(interrupted ? ["(tool loop interrupted by rebuild — re-run any tools you still need)", ""] : []),
+    ...(lines.some((line) => line.includes("→ interrupted")) ? [INTERRUPTED_BANNER, ""] : []),
     ...lines,
   ].join("\n")
+}
+
+export type DigestFit = {
+  text: string
+  /** Activity lines kept. */
+  kept: number
+  /** Activity lines dropped from the front (oldest) to fit the pool. */
+  omitted: number
+  /** Message range covering the dropped lines, when any were dropped. */
+  range?: { from: string; to: string }
+}
+
+/**
+ * `renderTailDigest` bounded by an optional token pool
+ * (`checkpoint.push_caps.rebuild_optional_total`). The oldest lines go first —
+ * the seam framing resumes "the last task" — and the dropped messages are named
+ * as an exact range so the sole command or result behind them stays fetchable.
+ */
+export function renderTailDigestWithin(tail: readonly WithParts[], pool: number): DigestFit {
+  const capped = digestEntries(tail).slice(0, MAX_LINES)
+  if (capped.length === 0) return { text: "", kept: 0, omitted: 0 }
+
+  const render = (keep: number) => {
+    const dropped = capped.slice(0, capped.length - keep)
+    const lines = capped.slice(capped.length - keep).map((entry) => entry.line)
+    const handle =
+      dropped.length > 0
+        ? `[Omitted ${dropped.length} earlier activity line${dropped.length === 1 ? "" : "s"} for messages ${dropped[0]!.messageID}..${dropped.at(-1)!.messageID} — use the history tool (operation=around) to read that range.]`
+        : ""
+    const text = [
+      HEADER,
+      "",
+      ...(lines.some((line) => line.includes("→ interrupted")) ? [INTERRUPTED_BANNER, ""] : []),
+      ...(handle ? [handle, ""] : []),
+      ...lines,
+    ].join("\n")
+    return { text, dropped }
+  }
+
+  // Walk from the newest line backwards until the pool is spent, then hand the
+  // handle its own room back out of the kept lines (it is a few lines' worth).
+  let keep = 0
+  let cost = 0
+  for (let i = capped.length - 1; i >= 0; i--) {
+    const next = cost + Token.estimate(capped[i]!.line) + 1
+    if (next > pool) break
+    cost = next
+    keep++
+  }
+  let out = render(keep)
+  while (keep > 0 && Token.estimate(out.text) > pool) {
+    keep--
+    out = render(keep)
+  }
+
+  return {
+    text: out.text,
+    kept: keep,
+    omitted: out.dropped.length,
+    ...(out.dropped.length > 0
+      ? { range: { from: out.dropped[0]!.messageID, to: out.dropped.at(-1)!.messageID } }
+      : {}),
+  }
 }
 
 function checkpointPart(msg: WithParts): CheckpointPart | undefined {

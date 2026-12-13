@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { MessageV2 } from "../../src/session/message-v2"
-import { collapseCheckpointTail, renderTailDigest } from "../../src/session/tail-digest"
+import { collapseCheckpointTail, renderTailDigest, renderTailDigestWithin } from "../../src/session/tail-digest"
 import type { Provider } from "../../src/provider"
 import { ModelID, ProviderID } from "../../src/provider/schema"
 import { SessionID, MessageID, PartID } from "../../src/session/schema"
@@ -188,6 +188,55 @@ describe("renderTailDigest", () => {
     expect(text).toContain('read(path="new.ts")')
     expect(text).not.toContain("prior summary")
     expect(text).not.toContain("read(path=\"old.ts\")")
+  })
+})
+
+describe("renderTailDigestWithin (checkpoint.push_caps.rebuild_optional_total)", () => {
+  const longLine = (label: string) => Array.from({ length: 40 }, () => label).join(" ")
+
+  test("keeps the unbounded render when the pool is ample", () => {
+    const tail: MessageV2.WithParts[] = [
+      {
+        info: assistantInfo("a1", "u1"),
+        parts: [
+          completedTool("a1", "p1", "bash", { command: "bun test" }),
+          textPart("a1", "p2", "all green"),
+        ],
+      },
+    ]
+    const fit = renderTailDigestWithin(tail, 10_000)
+    expect(fit.text).toBe(renderTailDigest(tail))
+    expect(fit.kept).toBe(2)
+    expect(fit.omitted).toBe(0)
+    expect(fit.range).toBeUndefined()
+  })
+
+  test("drops the oldest lines first and names the dropped message range", () => {
+    const tail: MessageV2.WithParts[] = [
+      { info: assistantInfo("a1", "u1"), parts: [textPart("a1", "p1", longLine("oldest"))] },
+      { info: assistantInfo("a2", "u1"), parts: [textPart("a2", "p2", longLine("second"))] },
+      { info: assistantInfo("a3", "u1"), parts: [completedTool("a3", "p3", "bash", { command: "bun test" })] },
+    ]
+    const fit = renderTailDigestWithin(tail, 60)
+    expect(fit.kept).toBe(1)
+    expect(fit.omitted).toBe(2)
+    // The exact range is the handle that keeps the dropped commands fetchable.
+    expect(fit.range).toEqual({ from: "a1", to: "a2" })
+    expect(fit.text).toContain("messages a1..a2")
+    expect(fit.text).toContain("history tool")
+    expect(fit.text).toContain('bash(command="bun test")')
+    expect(fit.text).not.toContain("oldest")
+  })
+
+  test("a zero pool keeps the header and names the whole range", () => {
+    const tail: MessageV2.WithParts[] = [
+      { info: assistantInfo("a1", "u1"), parts: [completedTool("a1", "p1", "bash", { command: "npm run seed" })] },
+    ]
+    const fit = renderTailDigestWithin(tail, 0)
+    expect(fit.kept).toBe(0)
+    expect(fit.text).toContain("# Recent activity")
+    expect(fit.text).toContain("messages a1..a1")
+    expect(fit.text).not.toContain("npm run seed")
   })
 })
 

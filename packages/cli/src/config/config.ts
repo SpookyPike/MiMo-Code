@@ -327,6 +327,10 @@ const InfoSchema = Schema.Struct({
           recent_user_per_msg: Schema.optional(PositiveInt).annotate({
             description: "Per-message cap for verbatim input. If the elision marker cannot fit, a recovery pointer can stand in for the message. Default: 2000.",
           }),
+          rebuild_optional_total: Schema.optional(PositiveInt).annotate({
+            description:
+              "Aggregate token cap for the OPTIONAL portions of rebuild context: project/global memory prose, session notes, selective historical evidence and recent activity. Mandatory state — checkpoint body, tasks ledger, active actors, verbatim recent user input and protected memory Rules/constraints sections — is reserved first and never trimmed. Optional blocks are kept in priority order (project prose, global prose, notes, historical evidence, activity) and every omitted block is named by a fetch handle (path + heading, or a message range). Unset: no aggregate cap; each section keeps only its own cap. Canary: 8000.",
+          }),
         }),
       ).annotate({
         description:
