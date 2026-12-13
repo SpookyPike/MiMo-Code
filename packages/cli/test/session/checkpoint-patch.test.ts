@@ -8,7 +8,7 @@ import {
   resolveSection,
 } from "../../src/session/checkpoint-merge"
 import { CheckpointPatchTool, applyBatchDecision } from "../../src/session/checkpoint-patch"
-import type { PatchBatch, PatchState } from "../../src/session/checkpoint-context"
+import type { PatchState } from "../../src/session/checkpoint-context"
 
 /**
  * A checkpoint.md that actually passes the content validator. The raw template

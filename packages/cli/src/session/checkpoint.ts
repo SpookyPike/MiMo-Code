@@ -47,7 +47,6 @@ import { alignToNonToolResultUser } from "./checkpoint-align"
 import { loadPriorDiscoveredTitles } from "./checkpoint-retry"
 import * as CheckpointContext from "./checkpoint-context"
 import {
-  buildProgressDiff,
   buildProgressDiffItems,
   hasUnreconciledNotes,
   renderProgressDiffBlock,
