@@ -27,7 +27,7 @@ import { classifyAssistantStep } from "./classify"
 import { Log, Token } from "../util"
 import { SessionRevert } from "./revert"
 import * as Session from "./session"
-import { Agent, resolveStoredAgent } from "../agent/agent"
+import { Agent, MCP_TOOL_ALLOWLIST_SENTINEL, resolveStoredAgent } from "../agent/agent"
 import { decideAskRouting, SYSTEM_SPAWNED_AGENT_TYPES } from "@/agent/config"
 import { makeTerminalNotifier } from "@/actor/notification"
 import { claimRunKey, inboxControllerRef, liveClaimRuns, nextClaimRunId, schedulerRef, type Lane } from "@/inbox"
@@ -2152,6 +2152,13 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         ? yield* mcp.readiness()
         : { configured: false, servers: [] }
       const agentToolAllowlist = input.agent.toolAllowlist ? new Set(input.agent.toolAllowlist) : undefined
+      // `mcp:*` in the agent allowlist — or in the actor whitelist it becomes —
+      // opens the whole MCP surface. MCP tool names are only known per turn, so
+      // no explicit allowlist entry can name them; without this sentinel an
+      // allowlisted agent (general/explore) would lose every MCP tool.
+      const mcpAllowlistOpen =
+        (agentToolAllowlist?.has(MCP_TOOL_ALLOWLIST_SENTINEL) ?? false) ||
+        (whitelist?.has(MCP_TOOL_ALLOWLIST_SENTINEL) ?? false)
       const disabledMcpTools = Permission.disabled(
         mcpTools.map(([key]) => key),
         Agent.runtimePermission(input.agent, input.session.permission),
@@ -2175,8 +2182,8 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         const available =
           input.tools?.[key] !== false &&
           !disabledMcpTools.has(key) &&
-          (!agentToolAllowlist || agentToolAllowlist.has(key))
-        const searchable = available && (!whitelist || whitelist.has(key))
+          (!agentToolAllowlist || agentToolAllowlist.has(key) || mcpAllowlistOpen)
+        const searchable = available && (!whitelist || whitelist.has(key) || mcpAllowlistOpen)
         // Config-declared always-direct tools skip the deferred catalog; they
         // join activeTools below instead of mcp_tool_use.
         const alwaysDirect = alwaysDirectKeys.has(key)
@@ -2208,7 +2215,10 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                   new RecoverableError(`The MCP tool "${key}" is unavailable for this request.`),
                 )
               }
-              if (whitelist && !whitelist.has(key)) {
+              // The actor whitelist is the agent allowlist copied verbatim, so the
+              // sentinel has to open execution too — otherwise an allowlisted
+              // actor keeps its MCP tools advertised but every call is rejected.
+              if (whitelist && !whitelist.has(key) && !mcpAllowlistOpen) {
                 const rejection = rejectionFor(key)
                 if (batch) gate.fail(batch)
                 const output = {

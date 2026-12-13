@@ -1,9 +1,10 @@
 import { NodePath } from "@effect/platform-node"
-import { Cause, Duration, Effect, Layer, Schedule, Context } from "effect"
+import { createHash } from "node:crypto"
+import { createReadStream } from "node:fs"
+import { Cause, Duration, Effect, Layer, Option, Schedule, Context } from "effect"
 import path from "path"
 import type { Agent } from "../agent/agent"
 import { AppFileSystem } from "@mimo-ai/shared/filesystem"
-import { evaluate } from "@/permission/evaluate"
 import { Identifier } from "../id/id"
 import { Log } from "../util"
 import { ToolID } from "./schema"
@@ -40,32 +41,112 @@ const RETENTION = Duration.days(7)
 export const DIR = TRUNCATION_DIR
 export const GLOB = path.join(TRUNCATION_DIR, "*")
 
-export type Result = { content: string; truncated: false } | { content: string; truncated: true; outputPath: string }
+/** Sidecar suffix: `<spool file>.json` carries the immutable-original record. */
+const RECORD_SUFFIX = ".json"
 
-function hasActorTool(agent?: Agent.Info) {
-  if (!agent?.permission) return false
-  return evaluate("actor", "*", agent.permission).action !== "deny"
+export type Result = { content: string; truncated: false } | { content: string; truncated: true; outputPath?: string }
+
+/**
+ * Provenance for one retained original. Deliberately no command text or output
+ * bytes: the record is metadata for retention and verification, not a second
+ * copy of evidence that may hold credentials.
+ */
+export interface OriginalMeta {
+  tool?: string
+  agent?: string
+  sessionID?: string
+  messageID?: string
+  callID?: string
+  exit?: number | null
 }
 
-export function formatToolTruncationHint(file: string, outcome: "success" | "error", agent?: Agent.Info): string {
-  const result = outcome === "error" ? "failed" : "succeeded"
-  return hasActorTool(agent)
-    ? `The tool call ${result} but the output was truncated. Full output saved to: ${file}\nUse the actor tool to have explore agent process this file with \`grep\` and \`read\` (with offset/limit). Do NOT read the full file yourself - delegate to save context.`
-    : `The tool call ${result} but the output was truncated. Full output saved to: ${file}\nUse \`grep\` to search the full content or \`read\` with offset/limit to view specific sections.`
+export interface Original extends OriginalMeta {
+  /** Absolute path of the immutable original. The stable retrieval handle. */
+  path: string
+  bytes: number
+  /** SHA-256 of the raw bytes as written; re-checked by `verify`. */
+  sha256: string
+  created: number
+  /**
+   * Referenced by a retained result. A pinned original outlives the 7-day
+   * spool: it is evidence a later session can cite, so only an explicit
+   * `unpin` (session deleted or evidence exported) may release it.
+   */
+  pinned: boolean
+  /** Free-form owner of the pin, e.g. `session:ses_x message:msg_y`. */
+  ref?: string
+}
+
+export interface Range {
+  /** Byte offset into the original. Defaults to 0. */
+  offset?: number
+  /** Maximum bytes to return. Defaults to the rest of the file. */
+  limit?: number
+}
+
+const NOT_RETAINED =
+  "(the full output could not be retained on disk, so this preview is all that survives; narrow the command if you need the rest)"
+
+function recordPath(file: string) {
+  return `${file}${RECORD_SUFFIX}`
+}
+
+function causeError(cause: unknown) {
+  return cause instanceof Error ? cause : new Error(String(cause))
+}
+
+/** Timestamp of a spool entry, tolerating the sidecar suffix. */
+function stamp(entry: string) {
+  const name = entry.endsWith(RECORD_SUFFIX) ? entry.slice(0, -RECORD_SUFFIX.length) : entry
+  return Identifier.timestamp(name)
+}
+
+/** SHA-256 of raw bytes, streaming so a large spill is never held in memory. */
+function hashFile(file: string) {
+  return Effect.tryPromise({
+    try: () =>
+      new Promise<string>((resolve, reject) => {
+        const hash = createHash("sha256")
+        const stream = createReadStream(file)
+        stream.on("data", (chunk) => hash.update(chunk))
+        stream.on("error", reject)
+        stream.on("end", () => resolve(hash.digest("hex")))
+      }),
+    catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+  })
 }
 
 export interface Interface {
   readonly cleanup: () => Effect.Effect<void>
   /**
    * Writes the full text — or the raw bytes, when the caller has them — to a
-   * fresh file under the truncation directory and returns its path.
+   * fresh file under the truncation directory and returns its path. The
+   * immutable-original record (size, hash, provenance) is written alongside it.
    */
-  readonly write: (content: string | Uint8Array) => Effect.Effect<string>
+  readonly write: (content: string | Uint8Array, meta?: OriginalMeta) => Effect.Effect<string, Error>
   /**
    * Same preview as `previewToolOutput`; when truncated, writes the full text
    * to the truncation directory and appends the tool-result file-path hint.
    */
   readonly output: (text: string, options?: Options, agent?: Agent.Info) => Effect.Effect<Result>
+  /**
+   * Seals a file the caller wrote itself (the streaming shell spill) with the
+   * same record: size, hash and provenance. Failures are logged, never fatal —
+   * an unsealed original is still readable, just unverified and unpinned.
+   */
+  readonly seal: (file: string, meta?: OriginalMeta) => Effect.Effect<Original | undefined>
+  /** Reads the record of an original, if it has one. */
+  readonly original: (file: string) => Effect.Effect<Original | undefined>
+  /** Pins an original so cleanup keeps it past the spool retention window. */
+  readonly pin: (file: string, ref?: string) => Effect.Effect<void>
+  /** Releases a pin — call when the retaining session is deleted or exported. */
+  readonly unpin: (file: string) => Effect.Effect<void>
+  /** Recomputes the hash and compares it with the recorded one. */
+  readonly verify: (file: string) => Effect.Effect<boolean>
+  /** Exact byte range of an original, with the recorded hash to check it against. */
+  readonly read: (file: string, range?: Range) => Effect.Effect<Original & { text: string } | undefined>
+  /** Disk usage of the spool, split into pinned and evictable bytes. */
+  readonly usage: () => Effect.Effect<{ files: number; bytes: number; pinned: number; pinnedBytes: number }>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Truncate") {}
@@ -75,26 +156,156 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const fs = yield* AppFileSystem.Service
 
+    const writeRecord = Effect.fn("Truncate.writeRecord")(function* (record: Original) {
+      const file = recordPath(record.path)
+      const tmp = `${file}.tmp`
+      // Write-then-rename: a torn record must never be read as "unpinned" and
+      // let cleanup delete evidence that a result still points at.
+      yield* fs.writeFileString(tmp, JSON.stringify(record)).pipe(Effect.mapError(causeError))
+      yield* fs.rename(tmp, file).pipe(Effect.mapError(causeError))
+    })
+
+    const original = Effect.fn("Truncate.original")(function* (file: string) {
+      const raw = yield* fs.readFileString(recordPath(file)).pipe(Effect.option)
+      if (Option.isNone(raw)) return undefined
+      return yield* Effect.try({
+        try: () => JSON.parse(raw.value) as Original,
+        catch: () => new Error("invalid original record"),
+      }).pipe(Effect.catch(() => Effect.succeed(undefined)))
+    })
+
+    const seal = Effect.fn("Truncate.seal")(function* (file: string, meta: OriginalMeta = {}) {
+      const sealed = yield* Effect.gen(function* () {
+        const info = yield* fs.stat(file)
+        const sha256 = yield* hashFile(file)
+        const previous = yield* original(file)
+        const record: Original = {
+          ...meta,
+          path: file,
+          bytes: Number(info.size),
+          sha256,
+          created: previous?.created ?? Date.now(),
+          pinned: previous?.pinned ?? false,
+          ...(previous?.ref ? { ref: previous.ref } : {}),
+        }
+        yield* writeRecord(record)
+        return record
+      }).pipe(
+        Effect.catch((error) =>
+          Effect.sync(() => {
+            log.warn("original record not written", { file, error: error.message })
+            return undefined
+          }),
+        ),
+      )
+      return sealed
+    })
+
+    const pin = Effect.fn("Truncate.pin")(function* (file: string, ref?: string) {
+      const record = (yield* original(file)) ?? (yield* seal(file))
+      if (!record) return
+      yield* writeRecord({ ...record, pinned: true, ...(ref ? { ref } : {}) }).pipe(Effect.catch(() => Effect.void))
+    })
+
+    const unpin = Effect.fn("Truncate.unpin")(function* (file: string) {
+      const record = yield* original(file)
+      if (!record?.pinned) return
+      const { ref: _ref, ...rest } = record
+      yield* writeRecord({ ...rest, pinned: false }).pipe(Effect.catch(() => Effect.void))
+    })
+
+    const verify = Effect.fn("Truncate.verify")(function* (file: string) {
+      const record = yield* original(file)
+      if (!record) return false
+      const actual = yield* hashFile(file).pipe(Effect.catch(() => Effect.succeed("")))
+      return actual === record.sha256
+    })
+
+    const read = Effect.fn("Truncate.read")(function* (file: string, range: Range = {}) {
+      const record = yield* original(file)
+      const bytes = yield* fs.readFile(file).pipe(Effect.option)
+      if (Option.isNone(bytes)) return undefined
+      const buffer = Buffer.from(bytes.value)
+      const offset = Math.max(0, Math.min(range.offset ?? 0, buffer.length))
+      const limit = range.limit ?? buffer.length - offset
+      const text = buffer.subarray(offset, offset + Math.max(0, limit)).toString("utf-8")
+      if (!record) return { path: file, bytes: buffer.length, sha256: "", created: 0, pinned: false, text }
+      return { ...record, text }
+    })
+
+    const usage = Effect.fn("Truncate.usage")(function* () {
+      const entries = yield* fs
+        .readDirectory(TRUNCATION_DIR)
+        .pipe(Effect.catch(() => Effect.succeed([] as string[])))
+      let files = 0
+      let bytes = 0
+      let pinned = 0
+      let pinnedBytes = 0
+      for (const entry of entries) {
+        if (!entry.startsWith("tool_") || entry.endsWith(RECORD_SUFFIX)) continue
+        const file = path.join(TRUNCATION_DIR, entry)
+        const info = yield* fs.stat(file).pipe(Effect.option)
+        const size = Option.isSome(info) ? Number(info.value.size) : 0
+        files += 1
+        bytes += size
+        const record = yield* original(file)
+        if (!record?.pinned) continue
+        pinned += 1
+        pinnedBytes += size
+      }
+      return { files, bytes, pinned, pinnedBytes }
+    })
+
     const cleanup = Effect.fn("Truncate.cleanup")(function* () {
       const cutoff = Identifier.timestamp(
         Identifier.create("tool", "ascending", Date.now() - Duration.toMillis(RETENTION)),
       )
       const entries = yield* fs.readDirectory(TRUNCATION_DIR).pipe(
         Effect.map((all) => all.filter((name) => name.startsWith("tool_"))),
-        Effect.catch(() => Effect.succeed([])),
+        Effect.catch(() => Effect.succeed([] as string[])),
       )
+      const present = new Set(entries)
       for (const entry of entries) {
-        if (Identifier.timestamp(entry) >= cutoff) continue
-        yield* fs.remove(path.join(TRUNCATION_DIR, entry)).pipe(Effect.catch(() => Effect.void))
+        const file = path.join(TRUNCATION_DIR, entry)
+        // A sidecar whose original is gone is debris; age it out on its own.
+        if (entry.endsWith(RECORD_SUFFIX)) {
+          const owner = entry.slice(0, -RECORD_SUFFIX.length)
+          if (present.has(owner) || stamp(entry) >= cutoff) continue
+          yield* fs.remove(file).pipe(Effect.catch(() => Effect.void))
+          continue
+        }
+        if (stamp(entry) >= cutoff) continue
+        const record = yield* original(file)
+        // Reference-aware retention: a pinned original is cited evidence, not a
+        // temporary spool file. Only an explicit unpin (session deleted or
+        // evidence exported) releases it.
+        if (record?.pinned) continue
+        yield* fs.remove(file).pipe(Effect.catch(() => Effect.void))
+        yield* fs.remove(recordPath(file)).pipe(Effect.catch(() => Effect.void))
       }
+      const used = yield* usage()
+      // ponytail: no byte quota on pinned originals — an eviction policy would
+      // silently drop evidence. Add a cap + oldest-unpinned eviction only if
+      // measured spool growth becomes a real problem.
+      if (used.pinned > 0) log.info("truncation spool", used)
     })
 
-    const write = Effect.fn("Truncate.write")(function* (content: string | Uint8Array) {
+    const write = Effect.fn("Truncate.write")(function* (content: string | Uint8Array, meta: OriginalMeta = {}) {
       const file = path.join(TRUNCATION_DIR, ToolID.ascending())
-      yield* fs.ensureDir(TRUNCATION_DIR).pipe(Effect.orDie)
+      const bytes = typeof content === "string" ? Buffer.from(content, "utf-8") : Buffer.from(content)
+      const fail = (cause: unknown) => new Error(`truncation spool write failed: ${String(cause)}`)
+      yield* fs.ensureDir(TRUNCATION_DIR).pipe(Effect.mapError(fail))
       yield* (typeof content === "string" ? fs.writeFileString(file, content) : fs.writeFile(file, content)).pipe(
-        Effect.orDie,
+        Effect.mapError(fail),
       )
+      yield* writeRecord({
+        ...meta,
+        path: file,
+        bytes: bytes.length,
+        sha256: createHash("sha256").update(bytes).digest("hex"),
+        created: Date.now(),
+        pinned: false,
+      }).pipe(Effect.mapError(fail))
       return file
     })
 
@@ -103,8 +314,19 @@ export const layer = Layer.effect(
       if (!preview.truncated) {
         return { content: preview.content, truncated: false } as const
       }
-      const file = yield* write(text)
-      const hint = formatToolTruncationHint(file, options.outcome ?? "success", agent)
+      const outcome = options.outcome ?? "success"
+      const written = yield* write(text, { tool: options.tool, agent: agent?.name }).pipe(Effect.option)
+      if (Option.isNone(written)) {
+        // Durable storage is unavailable: the preview is the only copy left, so
+        // keep the one we already built rather than failing the tool call.
+        log.warn("truncation spool unavailable; returning preview only")
+        return { content: `${preview.content}\n\n${NOT_RETAINED}`, truncated: true } as const
+      }
+      const file = written.value
+      // Successful output is evidence a later turn may cite; a failure preview
+      // keeps the ordinary spool lifetime (its diagnostic tail is already inline).
+      if (outcome !== "error") yield* pin(file).pipe(Effect.catch(() => Effect.void))
+      const hint = formatToolTruncationHint(file, outcome)
       return {
         content: `${preview.content}\n\n${hint}`,
         truncated: true,
@@ -122,8 +344,18 @@ export const layer = Layer.effect(
       Effect.forkScoped,
     )
 
-    return Service.of({ cleanup, write, output })
+    return Service.of({ cleanup, write, output, seal, original, pin, unpin, verify, read, usage })
   }),
 )
+
+/**
+ * Model-facing recovery hint. Points at the retained original first — a bounded
+ * `read` or a `history` lookup — because that costs one call, while spawning an
+ * actor to re-derive the same evidence costs a whole context.
+ */
+export function formatToolTruncationHint(file: string, outcome: "success" | "error"): string {
+  const result = outcome === "error" ? "failed" : "succeeded"
+  return `The tool call ${result} but the output was truncated. Full output saved to: ${file}\nRead that file directly with \`read\` and offset/limit for the exact range, or find it with \`history\`. Do not re-run the command to recover it.`
+}
 
 export const defaultLayer = layer.pipe(Layer.provide(AppFileSystem.defaultLayer), Layer.provide(NodePath.layer))

@@ -64,6 +64,15 @@ export const Info = z
   })
 export type Info = z.infer<typeof Info>
 
+/**
+ * `toolAllowlist` sentinel meaning "every request-authorized MCP tool". MCP
+ * tool names are only known per turn (server config + the turn's catalog), so
+ * an explicit allowlist cannot name them; without this entry an allowlisted
+ * agent would silently lose all MCP tools. Read by the MCP gate in
+ * session/prompt.ts and carried verbatim into an actor's runtime whitelist.
+ */
+export const MCP_TOOL_ALLOWLIST_SENTINEL = "mcp:*"
+
 export interface Interface {
   readonly get: (agent: string) => Effect.Effect<Info>
   readonly list: () => Effect.Effect<Info[]>
@@ -229,12 +238,51 @@ export const layer = Layer.effect(
             name: "general",
             color: "#aac4e1",
             description:
-              "Full-capability general-purpose subagent for autonomous read/write work, including investigation, implementation, debugging, testing, and multi-step delivery. It inherits the parent's available tool surface and can complete a delegated task end to end.",
+              "General-purpose subagent for autonomous read/write work, including investigation, implementation, debugging, testing, and multi-step delivery. It has its own tool surface (file, search, shell, web, skill, memory/history and task tools) and can complete a delegated task end to end.",
             permission: Permission.merge(defaults, user),
             options: {},
             mode: "subagent",
             prompt: PROMPT_GENERAL,
             completionGate: true,
+            // Explicit surface, not the parent's: `general` is spawned as an
+            // isolated actor whose prefix is its own, and every advertised tool
+            // schema is paid on the first call of every actor. The list is the
+            // real read/write/investigate surface the prompt describes.
+            // Deliberately absent: `question` (a subagent never asks the end
+            // user), `cron`/`workflow` (scheduling and phase orchestration are
+            // the parent's), `plan_exit` (mode is a primary-agent concept).
+            // `actor` stays: it collapses to the send/list variant, the worker's
+            // one channel back to its parent. `mcp:*` keeps every request-
+            // authorized MCP tool available: MCP names are only known per turn,
+            // so an explicit allowlist would otherwise hide all of them
+            // (session/prompt.ts MCP gate).
+            toolAllowlist: [
+              MCP_TOOL_ALLOWLIST_SENTINEL,
+              "bash",
+              "read",
+              "read_image",
+              "read_audio",
+              "read_video",
+              "view_image",
+              "glob",
+              "grep",
+              "edit",
+              "write",
+              "notebook_edit",
+              "apply_patch",
+              "actor",
+              "webfetch",
+              "websearch",
+              "codesearch",
+              "mcp_tool_search",
+              "skill_search",
+              "skill",
+              "memory",
+              "history",
+              "task",
+              "exec",
+              "lsp",
+            ],
             native: true,
           },
           explore: {
@@ -264,6 +312,28 @@ export const layer = Layer.effect(
             prompt: PROMPT_EXPLORE,
             options: {},
             mode: "subagent",
+            // Mirrors the read-only permission set above. The permission rules
+            // already gate execution; this makes the *advertised* schema match,
+            // so an isolated explorer does not pay for write/edit/task schemas it
+            // can never call. Keep the two lists in step when adding a tool.
+            // `mcp:*` keeps request-authorized MCP tools visible (their names
+            // are only known per turn, so an explicit list would hide them).
+            toolAllowlist: [
+              MCP_TOOL_ALLOWLIST_SENTINEL,
+              "bash",
+              "exec",
+              "read",
+              "read_image",
+              "read_audio",
+              "read_video",
+              "view_image",
+              "glob",
+              "grep",
+              "webfetch",
+              "websearch",
+              "codesearch",
+              "actor",
+            ],
             native: true,
           },
           title: {

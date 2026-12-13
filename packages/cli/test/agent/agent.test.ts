@@ -3,7 +3,7 @@ import { Effect, Layer } from "effect"
 import path from "path"
 import { provideInstance, tmpdir, provideTmpdirInstance } from "../fixture/fixture"
 import { Instance } from "../../src/project/instance"
-import { Agent } from "../../src/agent/agent"
+import { Agent, MCP_TOOL_ALLOWLIST_SENTINEL } from "../../src/agent/agent"
 import { Permission } from "../../src/permission"
 import { ToolRegistry } from "../../src/tool"
 import { ModelID, ProviderID } from "../../src/provider/schema"
@@ -293,14 +293,27 @@ test("general and explore agents use dedicated prompts", async () => {
     fn: async () => {
       const general = await load(tmp.path, (svc) => svc.get("general"))
       const explore = await load(tmp.path, (svc) => svc.get("explore"))
-      expect(general?.description).toContain("Full-capability general-purpose subagent")
-      expect(general?.description).toContain("inherits the parent's available tool surface")
+      expect(general?.description).toContain("General-purpose subagent")
+      expect(general?.description).toContain("its own tool surface")
       expect(general?.prompt).toContain("full-capability general-purpose subagent")
       expect(general?.prompt).toContain("including reading and searching, editing or creating files")
       expect(general?.prompt).toContain("complete it end to end")
       expect(general?.prompt).toContain("The parent agent, not you, communicates with the end user")
       expect(general?.completionGate).toBe(true)
-      expect(general?.toolAllowlist).toBeUndefined()
+      // Explicit surface, not the parent's inherited one: an isolated actor pays
+      // every advertised schema on its first call.
+      expect(general?.toolAllowlist).toBeArray()
+      expect(general?.toolAllowlist).toContain("read")
+      expect(general?.toolAllowlist).toContain("edit")
+      expect(general?.toolAllowlist).toContain("actor")
+      // MCP tool names are only known per turn, so the sentinel is the only way
+      // an allowlisted agent keeps them (session/prompt.ts MCP gate).
+      expect(general?.toolAllowlist).toContain(MCP_TOOL_ALLOWLIST_SENTINEL)
+      expect(general?.toolAllowlist).not.toContain("cron")
+      expect(general?.toolAllowlist).not.toContain("question")
+      expect(explore?.toolAllowlist).toBeArray()
+      expect(explore?.toolAllowlist).toContain("read")
+      expect(explore?.toolAllowlist).not.toContain("edit")
       expect(Permission.evaluate("read", "src/index.ts", general!.permission).action).toBe("allow")
       expect(Permission.evaluate("edit", "src/index.ts", general!.permission).action).toBe("allow")
       expect(Permission.evaluate("write", "src/index.ts", general!.permission).action).toBe("allow")
