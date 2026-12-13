@@ -114,6 +114,15 @@ ROLLBACK: all feature knobs default-OFF (checkpoint.writer_patch off; rebuild_op
 
 DIRECT-EDIT LEDGER (orchestrator): none — all code by workers; main only merged + record files.
 
+## Build + install (T11)
+
+- Built detached via script/build-embedding-experiment.sh --ref feat/ctx-opt-integration (281bf495) --reference-checkout MiMo-Code-main (models-snapshot.js lives there, not exp worktree). Preflight passed (overlay b3a93f68 ancestor, Bun 1.3.14). Smoke --version passed.
+- Artifact: ~/.local/share/mimo-embedding-experimental/build-281bf495-ctxopt/{mimo-embedding,mimo-embedding-experiment}. Version 0.0.0-embedding-experiment.281bf495f7c7.20261213T214707Z.3161148.
+- Artifact markers confirmed: checkpoint_patch 6, rebuild_optional_total 4, MCP_TOOL_ALLOWLIST_SENTINEL 1, overflowVerdict 2, releaseSession 3; string literals checkpoint.publish/no_change/refusing-to-publish-empty/could-not-be-retained/distinct-sections/resend-ONLY-dropped/Full-output-saved-to all present (identifiers minified).
+- CONFIG ENABLED for live validation (user chose config approach): mimocode.jsonc checkpoint.writer_patch:true + push_caps.rebuild_optional_total:12000. useResponsesApi NOT set (OFF; transport A/B pending). Code defaults remain off (reversible). tool preview 2K default-on.
+- INSTALLED: ln -sfn build-281bf495-ctxopt/mimo-embedding-experiment ~/.local/bin/mimo-exp (atomic; running agent keeps old inode). ROLLBACK: ln -sfn /home/spooky/.local/share/mimo-embedding-experimental/build-ecc2510a-20261209T201643Z-133891/mimo-embedding-experiment ~/.local/bin/mimo-exp ; and/or set checkpoint.writer_patch:false + remove rebuild_optional_total in mimocode.jsonc.
+- User restarts to validate live. GPT A/B cron 553d1476 @23:37 UTC is session-only — dies on restart; re-arm post-restart (protocol in this record + gpt62-cache-ab.md).
+
 ## Direct-edit ledger (orchestrator glue only; no behaviour change)
 
 - (none yet)
