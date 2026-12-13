@@ -8,7 +8,7 @@ import { Config } from "@/config"
 import { checkpointPath } from "./checkpoint-paths"
 import * as CheckpointContext from "./checkpoint-context"
 import type { PatchBatch, PatchState } from "./checkpoint-context"
-import { assemblePatch, hashContent, indexSections } from "./checkpoint-merge"
+import { assemblePatch, hashContent, indexSections, resolveSection } from "./checkpoint-merge"
 import type { SessionID } from "./schema"
 
 /**
@@ -111,7 +111,17 @@ export function applyBatchDecision(input: {
     patch.baseHash = hashContent(input.onDisk)
   }
 
-  if (patch.batches.length + input.batches.length > limits.maxBatches) {
+  // Resolve every incoming batch against the CURRENT base before touching the
+  // attempt state. A batch naming a heading this document does not have is
+  // DROPPED, not retained: keeping it would make the corrective round
+  // impossible to pass — the writer resends with the right heading, the stale
+  // entry is still in the list, and preStop reports the same unknown section
+  // until the corrective ceiling abandons the attempt.
+  const sections = indexSections(patch.base)
+  const resolved = input.batches.filter((batch) => resolveSection(sections, batch.section) >= 0)
+  const dropped = input.batches.filter((batch) => resolveSection(sections, batch.section) < 0)
+
+  if (patch.batches.length + resolved.length > limits.maxBatches) {
     patch.fallback = true
     return {
       ok: false,
@@ -120,7 +130,7 @@ export function applyBatchDecision(input: {
     }
   }
 
-  const addedTokens = input.batches.reduce((sum, batch) => sum + Token.estimate(batch.body), 0)
+  const addedTokens = resolved.reduce((sum, batch) => sum + Token.estimate(batch.body), 0)
   if (patch.patchTokens + addedTokens > limits.tokenCeiling) {
     patch.fallback = true
     return {
@@ -131,7 +141,7 @@ export function applyBatchDecision(input: {
   }
 
   patch.batches.push(
-    ...input.batches.map((batch) => ({
+    ...resolved.map((batch) => ({
       section: batch.section,
       body: batch.body,
       source_message_ids: batch.source_message_ids ?? [],
@@ -139,20 +149,21 @@ export function applyBatchDecision(input: {
   )
   patch.patchTokens += addedTokens
 
-  const assembled = assemblePatch(patch)
-  if (assembled.unknown.length > 0) {
-    // Not a bad document — a stale heading. Keep the batches (the sections that
-    // did resolve are real) but tell the writer which names are wrong, and let
-    // the preStop corrective round carry the fix.
+  if (dropped.length > 0) {
+    // The sections that DID resolve are kept — they are real work — and the
+    // writer gets one corrective round to resend the rest under a valid
+    // heading. The dropped names are gone from the attempt, so the resend can
+    // succeed.
     return {
       ok: false,
       kind: "unknown-section",
-      message: `Ignored unknown section(s): ${assembled.unknown.join(", ")}. Valid headings: ${indexSections(patch.base)
-        .map((section) => section.title)
-        .join(", ")}`,
+      message: `Dropped batch(es) naming a section this checkpoint does not have: ${dropped
+        .map((batch) => batch.section)
+        .join(", ")}. Valid headings: ${sections.map((section) => section.title).join(", ")}`,
     }
   }
 
+  const assembled = assemblePatch(patch)
   return { ok: true, applied: assembled.applied, unknown: assembled.unknown, total: patch.batches.length }
 }
 

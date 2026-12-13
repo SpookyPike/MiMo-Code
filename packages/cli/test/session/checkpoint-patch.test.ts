@@ -286,7 +286,7 @@ describe("applyBatchDecision", () => {
     expect(patch.patchTokens).toBe(0)
   })
 
-  test("an unknown section keeps the batches but reports the heading", () => {
+  test("an unknown section is DROPPED, so a corrected resend can succeed", () => {
     const patch = newPatch(PATCH_BASE)
     const out = applyBatchDecision({
       patch,
@@ -300,7 +300,40 @@ describe("applyBatchDecision", () => {
     expect(out.kind).toBe("unknown-section")
     expect(out.message).toContain("§99 Nowhere")
     expect(out.message).toContain("§5 Current work")
+    expect(out.message).toContain("Dropped")
     expect(patch.fallback).toBe(false)
+
+    // Retaining the bad entry would make the corrective round unpassable: the
+    // resend is correct, but the stale name would still be reported at preStop.
+    expect(patch.batches).toEqual([])
+
+    const retry = applyBatchDecision({
+      patch,
+      baseHash: patch.baseHash,
+      batches: [{ section: "§5", body: "fixed body", source_message_ids: [] }],
+      onDisk: PATCH_BASE,
+      limits: LIMITS,
+    })
+    expect(retry.ok).toBe(true)
+    expect(assemblePatch(patch).unknown).toEqual([])
+    expect(assemblePatch(patch).content).toContain("fixed body")
+  })
+
+  test("a mixed batch keeps the resolvable sections and drops only the bad one", () => {
+    const patch = newPatch(PATCH_BASE)
+    const out = applyBatchDecision({
+      patch,
+      baseHash: patch.baseHash,
+      batches: [
+        { section: "§5", body: "real work", source_message_ids: [] },
+        { section: "§99 Nowhere", body: "x", source_message_ids: [] },
+      ],
+      onDisk: PATCH_BASE,
+      limits: LIMITS,
+    })
+    expect(out.ok).toBe(false)
+    expect(patch.batches.map((b) => b.section)).toEqual(["§5"])
+    expect(assemblePatch(patch).content).toContain("real work")
   })
 })
 

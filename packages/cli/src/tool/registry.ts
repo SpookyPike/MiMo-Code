@@ -373,6 +373,11 @@ export const layer = Layer.effect(
         .getModel(input.providerID, input.modelID)
         .pipe(Effect.catchDefect(() => Effect.succeed(undefined)))
       const builtin = new Set((yield* InstanceState.get(state)).builtin)
+      // Patch mode is a config-gated capability, so the schema gate has to read
+      // the same switch the whitelist does. Keying it on the agent name alone
+      // would advertise checkpoint_patch to every writer fire while
+      // writer_patch is off — a schema it can never execute.
+      const writerPatch = (yield* config.get()).checkpoint?.writer_patch === true
       let filtered = (yield* all()).filter((tool) => {
         const mediaKind = builtin.has(tool) ? mediaToolKind(tool.id) : undefined
         if (mediaKind) return !useGPTTools && supportsMedia(model, mediaKind)
@@ -384,7 +389,7 @@ export const layer = Layer.effect(
         // either: every other agent — main included — would otherwise carry a
         // tool it can never use. Scoped by agent name like the other
         // system-spawned surfaces, not by an allowlist sentinel.
-        if (tool.id === CheckpointPatchTool.id) return input.agent.name === "checkpoint-writer"
+        if (tool.id === CheckpointPatchTool.id) return writerPatch && input.agent.name === "checkpoint-writer"
 
         if (tool.id === ApplyPatchTool.id || tool.id === ViewImageTool.id) return useGPTTools
         if (

@@ -114,7 +114,7 @@ const itWithAgent = testEffect(
 )
 
 describe("checkpoint_patch is writer-scoped", () => {
-  itWithAgent.live("advertised to checkpoint-writer and to nobody else", () =>
+  itWithAgent.live("hidden while checkpoint.writer_patch is off (the default)", () =>
     provideTmpdirInstance(() =>
       Effect.gen(function* () {
         const reg = yield* ToolRegistry.Service
@@ -124,17 +124,41 @@ describe("checkpoint_patch is writer-scoped", () => {
           modelID: ModelID.make("opencode/claude-sonnet-4-6"),
         }
 
+        // Off by default: the writer's whitelist omits the tool, so advertising
+        // it would hand every writer fire a schema it can never execute.
         const writer = yield* agents.get("checkpoint-writer")
         const writerTools = yield* reg.tools({ ...model, agent: writer })
-        expect(writerTools.map((tool) => tool.id)).toContain("checkpoint_patch")
-
-        for (const name of ["build", "plan", "general", "explore"]) {
-          const agent = yield* agents.get(name)
-          if (!agent) continue
-          const tools = yield* reg.tools({ ...model, agent })
-          expect(tools.map((tool) => tool.id)).not.toContain("checkpoint_patch")
-        }
+        expect(writerTools.map((tool) => tool.id)).not.toContain("checkpoint_patch")
       }),
+    ),
+  )
+
+  itWithAgent.live("advertised to checkpoint-writer and to nobody else when patch mode is on", () =>
+    provideTmpdirInstance(
+      () =>
+        Effect.gen(function* () {
+          const reg = yield* ToolRegistry.Service
+          const agents = yield* Agent.Service
+          const model = {
+            providerID: ProviderID.opencode,
+            modelID: ModelID.make("opencode/claude-sonnet-4-6"),
+          }
+
+          // The writer's schema comes from resolveTools in BOTH fork modes
+          // (prompt.ts "fork uses tools from resolveTools, not forkCtx.tools"),
+          // so this one assertion covers fork:true and fork:false.
+          const writer = yield* agents.get("checkpoint-writer")
+          const writerTools = yield* reg.tools({ ...model, agent: writer })
+          expect(writerTools.map((tool) => tool.id)).toContain("checkpoint_patch")
+
+          for (const name of ["build", "plan", "general", "explore"]) {
+            const agent = yield* agents.get(name)
+            if (!agent) continue
+            const tools = yield* reg.tools({ ...model, agent })
+            expect(tools.map((tool) => tool.id)).not.toContain("checkpoint_patch")
+          }
+        }),
+      { config: { checkpoint: { writer_patch: true } } },
     ),
   )
 })

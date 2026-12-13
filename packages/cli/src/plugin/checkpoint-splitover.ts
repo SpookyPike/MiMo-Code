@@ -12,7 +12,7 @@ import {
   buildReflectionMessage,
 } from "../session/checkpoint-retry"
 import { checkpointPath, memoryPath, notesPath } from "../session/checkpoint-paths"
-import { assemblePatch, indexSections } from "../session/checkpoint-merge"
+import { assemblePatch, hashContent, indexSections } from "../session/checkpoint-merge"
 import { NOTES_TEMPLATE } from "../session/checkpoint-templates"
 import * as CheckpointContext from "../session/checkpoint-context"
 import * as Telemetry from "../session/telemetry"
@@ -65,13 +65,18 @@ async function runLegacyMode(
   output: { continue?: boolean; reason?: string },
   projectID: ProjectID,
 ): Promise<void> {
-  const violations = await runValidatorsForCkpt(sessionID, {
+  // Read once: the candidate AND the evidence that this fire produced it.
+  const onDisk = await Bun.file(checkpointPath(sessionID))
+    .text()
+    .catch(() => "")
+  const violations = await runValidatorsForCkptContent(onDisk, {
     priorTitles: ctx.priorTitles,
     expectedRevisions: ctx.expectedRevisions,
     projectID,
+    sessionID,
   })
   if (violations.length === 0) {
-    recordLegacyPublish(sessionID, actorID)
+    recordLegacyPublish(sessionID, actorID, ctx, onDisk)
     return
   }
 
@@ -93,7 +98,7 @@ async function runLegacyMode(
   }
   // warn-only → fall through, leave output untouched. A warn-only fire still
   // published: the content is on disk and nothing blocks the watermark.
-  recordLegacyPublish(sessionID, actorID)
+  recordLegacyPublish(sessionID, actorID, ctx, onDisk)
 }
 
 /**
@@ -115,6 +120,15 @@ async function runPatchMode(
 ): Promise<void> {
   const patch = ctx.patch
   if (!patch) return
+
+  // A fallback attempt is a LEGACY attempt. The tool told the writer to stop
+  // sending batches and edit CHECKPOINT_PATH directly, and the writer did. The
+  // assembled document (base + the batches that predate the fallback) is
+  // therefore NOT the candidate — publishing it would overwrite those direct
+  // edits with a stale base and advance the watermark over a span whose real
+  // content was just discarded. Validate what is actually on disk instead.
+  if (patch.fallback) return runLegacyMode(sessionID, actorID, ctx, output, projectID)
+
   const maxCorrective = patch.maxCorrectiveRounds
 
   const corrective = async (reason: string, kind: string): Promise<void> => {
@@ -210,6 +224,26 @@ async function runPatchMode(
  * record, same meaning: "this actor's content passed validation and is at its
  * final path".
  */
-function recordLegacyPublish(sessionID: SessionID, actorID: string): void {
+function recordLegacyPublish(
+  sessionID: SessionID,
+  actorID: string,
+  ctx: CheckpointContext.CheckpointContext,
+  onDisk: string,
+): void {
+  // A valid file is not proof that THIS fire wrote it. On the legacy path the
+  // writer edits in place and leaves no other trace, so a fire that wrote
+  // nothing still leaves a valid file behind from a previous fire — and
+  // recording a publish for it would advance the watermark over a span nothing
+  // covers. The pre-fire hash is the only evidence of a real write. Unknown
+  // (no captured hash) is treated as "not proven": re-cover, never skip.
+  const changed = ctx.checkpointHashAtStart !== undefined && hashContent(onDisk) !== ctx.checkpointHashAtStart
+  if (!changed) {
+    log.warn("checkpoint writer left checkpoint.md unchanged — not recording a publication", {
+      sessionID,
+      actorID,
+    })
+    Telemetry.record("checkpoint.publish.no_change", { session_id: sessionID, writer_actor_id: actorID })
+    return
+  }
   CheckpointContext.recordPublish(sessionID, actorID)
 }
