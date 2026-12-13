@@ -76,7 +76,7 @@ async function runLegacyMode(
     sessionID,
   })
   if (violations.length === 0) {
-    recordLegacyPublish(sessionID, actorID, ctx, onDisk)
+    await recordLegacyPublish(sessionID, actorID, ctx, onDisk)
     return
   }
 
@@ -98,7 +98,25 @@ async function runLegacyMode(
   }
   // warn-only → fall through, leave output untouched. A warn-only fire still
   // published: the content is on disk and nothing blocks the watermark.
-  recordLegacyPublish(sessionID, actorID, ctx, onDisk)
+  await recordLegacyPublish(sessionID, actorID, ctx, onDisk)
+}
+
+/**
+ * Notes reset, harness-side and strictly after publication.
+ *
+ * The model used to do this as its last tool call; a crash between that reset
+ * and the rename lost every entry it had just cleared. Here the entries are
+ * already in the published checkpoint, so the reset can only ever be redundant.
+ * Also runs after a FALLBACK fire: that attempt started in patch mode, where
+ * the prompt forbids the model from touching notes.md, so skipping the reset
+ * there would leave every entry in place forever — duplicated into rebuilds and
+ * permanently "unreconciled" for the no-work gate.
+ */
+async function resetNotes(sessionID: SessionID, actorID: string): Promise<void> {
+  await fs.writeFile(notesPath(sessionID), NOTES_TEMPLATE, "utf-8").catch((err) => {
+    log.warn("notes reset after publish failed; notes.md left as-is", { err, sessionID })
+  })
+  Telemetry.record("checkpoint.notes_reset", { session_id: sessionID, writer_actor_id: actorID })
 }
 
 /**
@@ -199,6 +217,19 @@ async function runPatchMode(
     )
   }
 
+  // The same "prove THIS fire published" rule the legacy path enforces. A
+  // no-op batch (one that round-trips to the body the base already has) makes
+  // the assembled document byte-identical to the snapshot, so publishing it
+  // would advance the watermark without covering anything.
+  if (hashContent(assembled.content) === patch.baseHash) {
+    log.warn("assembled checkpoint is identical to the pre-fire document — not publishing", {
+      sessionID,
+      actorID,
+    })
+    Telemetry.record("checkpoint.publish.no_change", { session_id: sessionID, writer_actor_id: actorID })
+    return
+  }
+
   try {
     await Effect.runPromise(
       publishCheckpoint({ sessionID, actorID, content: assembled.content }),
@@ -213,10 +244,7 @@ async function runPatchMode(
   // do this as its last tool call; a crash between that reset and the rename
   // lost every entry it had just cleared. Here the entries are already in the
   // published checkpoint, so the reset can only ever be redundant.
-  await fs.writeFile(notesPath(sessionID), NOTES_TEMPLATE, "utf-8").catch((err) => {
-    log.warn("notes reset after publish failed; notes.md left as-is", { err, sessionID })
-  })
-  Telemetry.record("checkpoint.notes_reset", { session_id: sessionID, writer_actor_id: actorID })
+  await resetNotes(sessionID, actorID)
 }
 
 /**
@@ -224,12 +252,12 @@ async function runPatchMode(
  * record, same meaning: "this actor's content passed validation and is at its
  * final path".
  */
-function recordLegacyPublish(
+async function recordLegacyPublish(
   sessionID: SessionID,
   actorID: string,
   ctx: CheckpointContext.CheckpointContext,
   onDisk: string,
-): void {
+): Promise<void> {
   // A valid file is not proof that THIS fire wrote it. On the legacy path the
   // writer edits in place and leaves no other trace, so a fire that wrote
   // nothing still leaves a valid file behind from a previous fire — and
@@ -246,4 +274,7 @@ function recordLegacyPublish(
     return
   }
   CheckpointContext.recordPublish(sessionID, actorID)
+  // A fire that began in patch mode never had the model-driven reset, so the
+  // harness still owns it. A pure legacy fire keeps the model-driven reset.
+  if (ctx.patch) return resetNotes(sessionID, actorID)
 }
