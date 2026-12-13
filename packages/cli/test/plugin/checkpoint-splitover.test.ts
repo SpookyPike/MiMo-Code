@@ -486,6 +486,7 @@ describe("CheckpointSplitoverPlugin — patch mode", () => {
     CheckpointContext.set(sessionID, actorID, {
       priorTitles: new Set(),
       expectedRevisions: [],
+      checkpointHashAtStart: hashContent(base),
       patch: patchState(base, [{ section: "§5", body: "patched body", source_message_ids: ["msg_1"] }]),
     })
 
@@ -601,15 +602,64 @@ describe("CheckpointSplitoverPlugin — patch mode", () => {
     expect(CheckpointContext.getPublish(sessionID, actorID)).toBeUndefined()
   })
 
-  test("legacy mode records a publication so the watermark can advance", async () => {
+  test("a FALLBACK attempt publishes the writer's direct edits, not the stale assembly", async () => {
+    const sessionID = tmpSessionID()
+    const projectID = tmpProjectID()
+    const actorID = "act_patch_fallback"
+    await setupSession(sessionID, projectID)
+    await fs.writeFile(memoryPath(projectID), CLEAN_MEMORY)
+    await fs.writeFile(notesPath(sessionID), "# Session notes\n\n## [turn 1] keep me\n")
+
+    // The attempt fell back (batch ceiling), and the writer followed the tool's
+    // instruction to edit CHECKPOINT_PATH directly.
+    const directEdit = PATCH_BASE.replace("§5 Current work\n", "§5 Current work\nlegacy direct edit\n")
+    await fs.writeFile(checkpointPath(sessionID), directEdit)
+
+    const state = patchState(PATCH_BASE, [{ section: "§5", body: "stale batch body", source_message_ids: [] }])
+    state.fallback = true
+    CheckpointContext.set(sessionID, actorID, {
+      priorTitles: new Set(),
+      expectedRevisions: [],
+      checkpointHashAtStart: hashContent(PATCH_BASE),
+      patch: state,
+    })
+
+    const hooks = await CheckpointSplitoverPlugin(fakeInput(projectID))
+    const reg = hooks["actor.preStop"]
+    if (!reg || typeof reg === "function") throw new Error("expected registration object")
+
+    const output: ActorStopOutput = {}
+    await reg.run({ ...fakeStopInput(sessionID), actorID }, output)
+
+    // Publishing the assembled document would have restored the base and thrown
+    // the direct edit away while still advancing the watermark.
+    const published = await Bun.file(checkpointPath(sessionID)).text()
+    expect(published).toContain("legacy direct edit")
+    expect(published).not.toContain("stale batch body")
+    expect(CheckpointContext.getPublish(sessionID, actorID)).toBeDefined()
+    // The fallback path is legacy, so the model-driven notes reset never ran.
+    expect(await Bun.file(notesPath(sessionID)).text()).toContain("keep me")
+  })
+})
+
+describe("CheckpointSplitoverPlugin — publication provenance (D16)", () => {
+  test("legacy mode records a publication only when THIS fire changed the file", async () => {
     const sessionID = tmpSessionID()
     const projectID = tmpProjectID()
     const actorID = "act_legacy_publish"
     await setupSession(sessionID, projectID)
-    await fs.writeFile(checkpointPath(sessionID), CLEAN_CHECKPOINT)
     await fs.writeFile(memoryPath(projectID), CLEAN_MEMORY)
 
-    CheckpointContext.set(sessionID, actorID, { priorTitles: new Set(), expectedRevisions: [] })
+    // Pre-fire document; the writer then edits it in place.
+    const preFire = CLEAN_CHECKPOINT
+    const written = CLEAN_CHECKPOINT.replace("(none)", "(none)\nwritten by this fire")
+    await fs.writeFile(checkpointPath(sessionID), written)
+
+    CheckpointContext.set(sessionID, actorID, {
+      priorTitles: new Set(),
+      expectedRevisions: [],
+      checkpointHashAtStart: hashContent(preFire),
+    })
 
     const hooks = await CheckpointSplitoverPlugin(fakeInput(projectID))
     const reg = hooks["actor.preStop"]
@@ -620,5 +670,33 @@ describe("CheckpointSplitoverPlugin — patch mode", () => {
 
     expect(output.continue).toBeUndefined()
     expect(CheckpointContext.getPublish(sessionID, actorID)).toBeDefined()
+  })
+
+  test("legacy mode does NOT publish when the fire left a previous fire's file untouched", async () => {
+    // D16: a valid file on disk is not proof that THIS fire wrote it. The
+    // previous fire's checkpoint passes validation, so without the pre-fire
+    // hash the watermark would advance over a span nothing covers.
+    const sessionID = tmpSessionID()
+    const projectID = tmpProjectID()
+    const actorID = "act_legacy_stale"
+    await setupSession(sessionID, projectID)
+    await fs.writeFile(checkpointPath(sessionID), CLEAN_CHECKPOINT)
+    await fs.writeFile(memoryPath(projectID), CLEAN_MEMORY)
+
+    CheckpointContext.set(sessionID, actorID, {
+      priorTitles: new Set(),
+      expectedRevisions: [],
+      checkpointHashAtStart: hashContent(CLEAN_CHECKPOINT),
+    })
+
+    const hooks = await CheckpointSplitoverPlugin(fakeInput(projectID))
+    const reg = hooks["actor.preStop"]
+    if (!reg || typeof reg === "function") throw new Error("expected registration object")
+
+    const output: ActorStopOutput = {}
+    await reg.run({ ...fakeStopInput(sessionID), actorID }, output)
+
+    expect(output.continue).toBeUndefined()
+    expect(CheckpointContext.getPublish(sessionID, actorID)).toBeUndefined()
   })
 })

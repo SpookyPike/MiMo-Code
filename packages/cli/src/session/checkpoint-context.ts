@@ -62,6 +62,18 @@ export type PublishRecord = {
 export type CheckpointContext = {
   priorTitles: Set<string>
   expectedRevisions: { id: string; expectedText: string }[]
+  /**
+   * sha256 of `checkpoint.md` as it stood when this fire started.
+   *
+   * The publish record must prove THIS fire published, not that a valid file
+   * happens to exist. On the legacy path the writer edits in place and leaves
+   * no other trace, so the only evidence that the content is new is that the
+   * file changed. Without it a fire that wrote nothing still records a publish
+   * — a previous fire's valid file passes validation — and the watermark
+   * advances over a span nothing covers. Absent means "unknown", and unknown
+   * is treated as "not proven": an extra re-cover, never a silent gap.
+   */
+  checkpointHashAtStart?: string
   patch?: PatchState
 }
 

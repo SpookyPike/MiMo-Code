@@ -34,7 +34,10 @@ const ref = {
 // captureLog captures the prefix-capture function calls (agentName + msgs[0] info).
 // settle: when true, actor.spawn settles outcome with success immediately so the
 // settle watcher fires deterministically (mirrors checkpoint-child-session.test.ts).
-const spawnLog: { count: number; lastInput?: { sessionID: string; mode: string; forkContext?: unknown } } = { count: 0 }
+const spawnLog: {
+  count: number
+  lastInput?: { sessionID: string; mode: string; forkContext?: unknown; tools?: readonly string[] }
+} = { count: 0 }
 const captureLog: { calls: Array<{ sessionID: string; agentName: string; msgsLen: number; firstMsgRole?: string; firstMsgID?: string }> } = { calls: [] }
 
 // Actor stub: records spawn input (incl. forkContext) and settles outcome with
@@ -49,7 +52,12 @@ const recordingActor = Layer.effect(
         Effect.gen(function* () {
           counter += 1
           spawnLog.count = counter
-          spawnLog.lastInput = { sessionID: input.sessionID, mode: input.mode, forkContext: input.forkContext }
+          spawnLog.lastInput = {
+            sessionID: input.sessionID,
+            mode: input.mode,
+            forkContext: input.forkContext,
+            tools: Array.isArray(input.tools) ? input.tools : undefined,
+          }
           const outcome = yield* Deferred.make<AgentOutcome>()
           yield* Deferred.succeed(outcome, { status: "success", finalText: "ok" })
           return {
@@ -560,6 +568,68 @@ describe("checkpoint writer forkContext shape per mode", () => {
           expect(spawnLog.count).toBe(0)
         }),
       { config: { checkpoint: { fork: false } } },
+    ),
+  )
+
+})
+
+describe("writer tool whitelist vs checkpoint.writer_patch", () => {
+  it.live(
+    "writer_patch OFF → checkpoint_patch is NOT on the writer whitelist",
+    provideTmpdirInstance(
+      () =>
+        Effect.gen(function* () {
+          yield* reset
+          installRecordingCapture()
+          const svc = yield* SessionCheckpoint.Service
+          const { info } = yield* seedFourMessages()
+
+          const started = yield* svc.tryStartCheckpointWriter({
+            sessionID: info.id,
+            model: { providerID: "test", modelID: "test-model" },
+            promptOps: {} as never,
+          })
+          expect(started).toBe("started")
+          // Schema and whitelist must agree: the tool is not advertised while
+          // patch mode is off, so it must not be admissible either.
+          expect(spawnLog.lastInput?.tools).toBeDefined()
+          expect(spawnLog.lastInput!.tools).not.toContain("checkpoint_patch")
+        }),
+      { config: {} },
+    ),
+  )
+
+  it.live(
+    "writer_patch ON forces the no-fork transport even with fork:true (the default)",
+    provideTmpdirInstance(
+      () =>
+        Effect.gen(function* () {
+          yield* reset
+          installRecordingCapture()
+          const svc = yield* SessionCheckpoint.Service
+          const { info } = yield* seedFourMessages()
+
+          const started = yield* svc.tryStartCheckpointWriter({
+            sessionID: info.id,
+            model: { providerID: "test", modelID: "test-model" },
+            promptOps: {} as never,
+          })
+          expect(started).toBe("started")
+          expect(spawnLog.lastInput!.tools).toContain("checkpoint_patch")
+          // Still an exact list, never a sentinel: the writer's other tools are
+          // unchanged, and no wildcard is present.
+          expect(spawnLog.lastInput!.tools).not.toContain("mcp:*")
+          expect(spawnLog.lastInput!.tools).toContain("task")
+          // fork:true is the default and is NOT overridden in the config here.
+          // Patch mode must still select the delta transport: fork:true exists
+          // to keep the writer's tool schema byte-equal to the parent's, which
+          // a writer-only tool makes impossible.
+          // The delta branch captures the WRITER's own prefix; the fork branch
+          // would capture the parent's ("build", the seeded messages' agent).
+          expect(captureLog.calls[0]?.agentName).toBe("checkpoint-writer")
+          expect(captureLog.calls[0]?.agentName).not.toBe("build")
+        }),
+      { config: { checkpoint: { writer_patch: true } } },
     ),
   )
 })

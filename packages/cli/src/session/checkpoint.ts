@@ -1113,22 +1113,22 @@ export const layer: Layer.Layer<
 
       const progressDiff = renderProgressDiffBlock(progressItems)
 
-      // Patch mode captures ONE base snapshot here, before the writer exists,
-      // so every batch in the attempt references the same document and a batch
-      // arriving late cannot be merged onto a half-updated file. The hash is
-      // the CAS token the writer must echo; the tool compares it against the
-      // file on disk to detect an external edit (the only conflict source left
-      // once the writer stops writing the file itself).
-      const baseSnapshot = patchMode
-        ? yield* Effect.promise(() => Bun.file(checkpointFile).text().catch(() => ""))
-        : undefined
+      // ONE pre-fire snapshot, read before the writer exists. Two jobs:
+      //   - patch mode: the merge base every batch applies to, so a batch
+      //     arriving late cannot be merged onto a half-updated file. Its hash is
+      //     the CAS token the writer echoes; the tool compares it against the
+      //     file on disk to detect an external edit (the only conflict source
+      //     left once the writer stops writing the file itself).
+      //   - both modes: the "did THIS fire change anything" reference the
+      //     publication gate needs (see CheckpointContext.checkpointHashAtStart).
+      const baseSnapshot = yield* Effect.promise(() => Bun.file(checkpointFile).text().catch(() => ""))
       const patchPrompt = patchMode
         ? {
-            baseHash: hashContent(baseSnapshot ?? ""),
+            baseHash: hashContent(baseSnapshot),
             maxBatches: cfg.checkpoint?.writer_patch_max_batches ?? 3,
             maxCorrectiveRounds: cfg.checkpoint?.writer_patch_max_corrective_rounds ?? 1,
             tokenCeiling: cfg.checkpoint?.writer_patch_token_ceiling ?? 50_000,
-            headings: indexSections(baseSnapshot ?? "").map((section) => section.title),
+            headings: indexSections(baseSnapshot).map((section) => section.title),
             taskLedger: yield* renderTaskLedger(taskRegistry, input.sessionID),
             activeIntent: yield* renderActiveIntent(input.sessionID, msgs, watermarkIdx),
           }
@@ -1188,7 +1188,23 @@ export const layer: Layer.Layer<
         (pinnedModel.providerID !== input.model.providerID ||
           pinnedModel.modelID !== input.model.modelID)
       const writerModel = pinnedModel ?? input.model
-      const forkMode = (cfg.checkpoint?.fork ?? true) && !distinctPin
+      // Patch mode forces the delta (no-fork) transport, and logs when it
+      // overrides an explicit `checkpoint.fork: true`.
+      //
+      // fork:true exists so the writer's system + tool schema are byte-equal to
+      // the parent's, which is what makes the parent's prefix cache reusable.
+      // `checkpoint_patch` is writer-only, so patch mode cannot honour that
+      // parity: either the writer is advertised a tool its prefix never had
+      // (the cache is a miss anyway) or the prompt demands a tool the model
+      // cannot see. Neither is worth keeping, and the plan's initial
+      // configuration is fork:false regardless.
+      const forkRequested = cfg.checkpoint?.fork ?? true
+      const forkMode = forkRequested && !distinctPin && !patchMode
+      if (patchMode && forkRequested && !distinctPin) {
+        log.info("checkpoint.writer_patch forces the no-fork (delta) writer transport", {
+          sessionID: input.sessionID,
+        })
+      }
 
       // Hoisted watermark + delta computation: must run BEFORE session.create
       // so an empty-delta fork:false call short-circuits to "skipped" without
@@ -1391,9 +1407,9 @@ export const layer: Layer.Layer<
         // token derived from it, and the per-attempt budget counters. Absent
         // in legacy mode, which is what makes the splitover hook validate the
         // file on disk instead of an assembled document.
-        patch:
-          patchMode && baseSnapshot !== undefined
-            ? {
+        checkpointHashAtStart: hashContent(baseSnapshot),
+        patch: patchMode
+          ? {
                 base: baseSnapshot,
                 baseHash: hashContent(baseSnapshot),
                 batches: [],
@@ -1403,7 +1419,7 @@ export const layer: Layer.Layer<
                 maxCorrectiveRounds: cfg.checkpoint?.writer_patch_max_corrective_rounds ?? 1,
                 patchTokens: 0,
               }
-            : undefined,
+          : undefined,
       })
 
       writers.set(input.sessionID, { writing: result.outcome })

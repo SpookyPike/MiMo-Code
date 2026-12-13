@@ -231,6 +231,21 @@ export function publishCheckpoint(input: {
           await fh.close()
         }
         await fs.rename(tmp, target)
+        // The rename is durable only once the DIRECTORY entry is synced. Without
+        // this the watermark's SQLite commit can outlive a lost rename on power
+        // loss, leaving a complete OLD checkpoint.md under an ADVANCED watermark
+        // — the one ordering "file and watermark move together" does not cover.
+        // Best-effort: some filesystems reject fsync on a directory handle.
+        const dh = await fs.open(dir, "r").catch(() => undefined)
+        if (dh) {
+          try {
+            await dh.sync()
+          } catch {
+            // EINVAL/ENOTSUP on directory fsync — the rename still happened.
+          } finally {
+            await dh.close()
+          }
+        }
       },
       catch: (cause) =>
         new CheckpointPublishError({
