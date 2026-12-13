@@ -285,6 +285,11 @@ function useLanguageModel(sdk: any) {
   return sdk.responses === undefined && sdk.chat === undefined
 }
 
+/** The SDK's Responses factory, when it has one; a chat-only SDK yields `undefined`. */
+function responsesModel(sdk: any, modelId: string): LanguageModelV3 | undefined {
+  return typeof sdk.responses === "function" ? sdk.responses(modelId) : undefined
+}
+
 function custom(dep: CustomDep): Record<string, CustomLoader> {
   return {
     anthropic: () =>
@@ -1899,12 +1904,15 @@ const layer: Layer.Layer<
         const sdk = await resolveSDK(model, s, envs)
 
         try {
+          const options = { ...provider.options, ...model.options }
+          // A provider that exists only in config has no loader, so it lands on the
+          // SDK's chat factory unless `useResponsesApi` asks for Responses. The chat
+          // route rewrites a system prompt into the top-level `instructions` field,
+          // which gpt-6.2 never caches, while the Responses route carries it in `input`.
+          const responses = options["useResponsesApi"] ? responsesModel(sdk, model.api.id) : undefined
           const language = s.modelLoaders[model.providerID]
-            ? await s.modelLoaders[model.providerID](sdk, model.api.id, {
-                ...provider.options,
-                ...model.options,
-              })
-            : sdk.languageModel(model.api.id)
+            ? await s.modelLoaders[model.providerID](sdk, model.api.id, options)
+            : (responses ?? sdk.languageModel(model.api.id))
           s.models.set(key, language)
           return language
         } catch (e) {
