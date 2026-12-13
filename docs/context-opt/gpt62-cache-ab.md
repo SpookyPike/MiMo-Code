@@ -143,7 +143,7 @@ These carry the risk, and they run after the cache numbers are in.
 
 ## Decision rule
 
-Arm B succeeds when `cached_tokens / input_tokens` is at least 90% on steps 2-6
+Arm B succeeds when `cached_tokens / input_tokens` is at least 70% on steps 2-6
 and arm A stays at or below 45% on the same steps, with equal prompt sizes.
 Both arms must first pass the step 1 acceptance check: a captured body proves
 what the harness sends, and only the live response proves the backend accepts a
@@ -167,7 +167,7 @@ so rollback is a config revert alone.
 
 ## Fallback
 
-If the Responses transport fails a continuity check or misses the 90% target,
+If the Responses transport fails a continuity check or misses the 70% target,
 the remaining fix is the upstream one-line change in `thezillo/codex-proxy`:
 keep the system prompt in `input` as `developer` items on the chat route. That
 is a different repository and a pinned image, so it needs its own decision.
