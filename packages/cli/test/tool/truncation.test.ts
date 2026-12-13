@@ -332,6 +332,66 @@ describe("Truncate", () => {
   })
 
   describe("originals", () => {
+    it.live("reports pinned bytes and never evicts them early", () =>
+      Effect.gen(function* () {
+        const svc = yield* Truncate.Service
+        const fs = yield* FileSystem.FileSystem
+        yield* fs.makeDirectory(Truncate.DIR, { recursive: true })
+        const file = path.join(Truncate.DIR, Identifier.create("tool", "ascending", Date.now() - 30 * 86400_000))
+        yield* writeFileStringScoped(file, "pinned evidence")
+        yield* svc.seal(file, { tool: "bash", sessionID: "ses_warn" })
+        yield* svc.pin(file, "session:ses_warn")
+
+        // The threshold's input is reported so growth is visible...
+        const used = yield* svc.usage()
+        expect(used.pinned).toBeGreaterThanOrEqual(1)
+        expect(used.pinnedBytes).toBeGreaterThan(0)
+
+        // ...and nothing evicts pinned evidence: reproducibility needs the
+        // original to survive until its session is deleted or exported.
+        yield* svc.cleanup()
+        expect(yield* fs.exists(file)).toBe(true)
+        expect((yield* svc.original(file))?.pinned).toBe(true)
+      }),
+    )
+
+    it.live("records the owner so a session delete can release the pin", () =>
+      Effect.gen(function* () {
+        const svc = yield* Truncate.Service
+        const text = Array.from({ length: 5000 }, (_, i) => `line-${i}`).join("\n")
+        const result = yield* svc.output(text, {
+          maxLines: 100,
+          sessionID: "ses_owned",
+          messageID: "msg_owned",
+        })
+        if (!result.truncated) throw new Error("expected truncated")
+
+        const record = yield* svc.original(result.outputPath!)
+        expect(record?.sessionID).toBe("ses_owned")
+        expect(record?.messageID).toBe("msg_owned")
+        expect(record?.ref).toBe("session:ses_owned message:msg_owned")
+        expect(yield* svc.releaseSession("ses_owned")).toBe(1)
+        expect((yield* svc.original(result.outputPath!))?.pinned).toBe(false)
+      }),
+    )
+
+    it.live("every Truncate.output call site passes the owning session", () =>
+      Effect.gen(function* () {
+        // A pin without an owner can never be released by a session delete, and
+        // the omission is invisible at runtime — it just silently outlives its
+        // session. Guard the call sites, not just the service.
+        const fs = yield* FileSystem.FileSystem
+        const root = path.resolve(import.meta.dir, "..", "..", "src")
+        for (const relative of ["session/prompt.ts", "tool/tool.ts", "tool/registry.ts"]) {
+          const source = yield* fs.readFileString(path.join(root, relative))
+          for (const call of source.split("truncate.output(").slice(1)) {
+            const args = call.slice(0, 400)
+            expect(`${relative}: ${args.includes("sessionID")}`).toBe(`${relative}: true`)
+          }
+        }
+      }),
+    )
+
     it.live("keeps one immutable original per truncated result with an exact hash", () =>
       Effect.gen(function* () {
         const svc = yield* Truncate.Service

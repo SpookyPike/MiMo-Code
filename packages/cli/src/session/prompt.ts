@@ -2215,7 +2215,13 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                 const normalized = normalizeToolResult(result)
                 const truncated = yield* truncate.output(
                   normalized.output,
-                  { outcome: normalized.isError ? "error" : "success" },
+                  {
+                    outcome: normalized.isError ? "error" : "success",
+                    // Owner ids: an MCP pin without them can never be released
+                    // by a session delete (Truncate.releaseSession).
+                    sessionID: ctx.sessionID,
+                    messageID: input.processor.message.id,
+                  },
                   input.agent,
                 )
                 const metadata = {
@@ -2266,7 +2272,11 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                 // Catch SDK execution failures here, before direct/exec paths persist
                 // or forward them. Successful results (including diffs) never enter.
                 if (opts.abortSignal?.aborted) return yield* Effect.fail(error)
-                const truncated = yield* truncate.output(errorMessage(error), { outcome: "error" }, input.agent)
+                const truncated = yield* truncate.output(
+                  errorMessage(error),
+                  { outcome: "error", sessionID: ctx.sessionID, messageID: input.processor.message.id },
+                  input.agent,
+                )
                 if (!truncated.truncated) return yield* Effect.fail(error)
                 return yield* Effect.fail(new ToolResultError(truncated.content, {
                   truncated: true,

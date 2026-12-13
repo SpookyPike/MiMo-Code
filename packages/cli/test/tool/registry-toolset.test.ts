@@ -375,6 +375,53 @@ describe("ToolRegistry.tools: isolated-actor surface", () => {
     ),
   )
 
+  it.live("reload releases the session-deleted subscriber it installed", () =>
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const reg = yield* ToolRegistry.Service
+        const truncate = yield* Truncate.Service
+        const fs = yield* FileSystem.FileSystem
+        const settle = (file: string) =>
+          Effect.gen(function* () {
+            let pinned = true
+            for (let i = 0; i < 20 && pinned; i++) {
+              yield* Effect.sleep("50 millis")
+              pinned = (yield* truncate.original(file))?.pinned ?? false
+            }
+            return pinned
+          })
+        const pin = (sessionID: string, name: string) =>
+          Effect.gen(function* () {
+            yield* fs.makeDirectory(Truncate.DIR, { recursive: true })
+            const file = path.join(Truncate.DIR, Identifier.create("tool", "ascending", Date.now() - 10 * 86400_000))
+            yield* fs.writeFileString(file, `evidence for ${name}`)
+            yield* truncate.seal(file, { tool: "bash", sessionID })
+            yield* truncate.pin(file, `session:${sessionID}`)
+            return file
+          })
+
+        // init installs the hook
+        yield* reg.ids()
+        // reload invalidates the state; its scope finalizer must release the
+        // subscription, so a delete published while nothing re-initialised is
+        // heard by nobody.
+        yield* reg.reload()
+        const orphan = yield* pin("ses_reload_orphan", "orphan")
+        yield* Effect.promise(() =>
+          Bus.publish(Session.Event.Deleted, { sessionID: "ses_reload_orphan", info: {} } as never),
+        )
+        expect(yield* settle(orphan)).toBe(true)
+
+        // Re-initialising installs exactly one hook again, and it works.
+        yield* reg.ids()
+        yield* Effect.promise(() =>
+          Bus.publish(Session.Event.Deleted, { sessionID: "ses_reload_orphan", info: {} } as never),
+        )
+        expect(yield* settle(orphan)).toBe(false)
+      }),
+    ),
+  )
+
   it.live("changes the advertised surface without touching permissions", () =>
     provideTmpdirInstance(() =>
       Effect.gen(function* () {
