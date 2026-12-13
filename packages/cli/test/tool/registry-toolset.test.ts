@@ -1,7 +1,10 @@
 import { describe, expect } from "bun:test"
 import { Effect, Layer } from "effect"
+import { z } from "zod"
+import { createHash } from "node:crypto"
 import { ToolRegistry } from "../../src/tool"
 import { Agent } from "../../src/agent/agent"
+import { Permission } from "../../src/permission"
 import { ProviderID, ModelID } from "../../src/provider/schema"
 import * as CrossSpawnSpawner from "../../src/effect/cross-spawn-spawner"
 import { testEffect } from "../lib/effect"
@@ -259,5 +262,91 @@ describe("ToolRegistry.tools: toolset selection", () => {
       { config },
     )
   })
+})
 
+describe("ToolRegistry.tools: isolated-actor surface", () => {
+  // The wire schema an isolated actor pays on its first call: description plus
+  // parameter JSON schema, in the order the registry emits them.
+  const serialized = (tools: Array<{ id: string; description?: string; parameters: unknown }>) =>
+    tools.map((tool) => ({
+      name: tool.id,
+      description: tool.description,
+      parameters: z.toJSONSchema(tool.parameters as z.ZodType),
+    }))
+  const bytes = (tools: Array<{ id: string; description?: string; parameters: unknown }>) =>
+    Buffer.byteLength(JSON.stringify(serialized(tools)), "utf-8")
+  const hash = (tools: Array<{ id: string; description?: string; parameters: unknown }>) =>
+    createHash("sha256").update(JSON.stringify(serialized(tools))).digest("hex")
+
+  it.live("general and explore advertise less than the inherited surface", () =>
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const reg = yield* ToolRegistry.Service
+        const agents = yield* Agent.Service
+        const model = {
+          providerID: ProviderID.opencode,
+          modelID: ModelID.make("opencode/claude-sonnet-4-6"),
+        }
+        for (const name of ["general", "explore"]) {
+          const agent = yield* agents.get(name)
+          if (!agent.toolAllowlist) throw new Error(`${name} has no toolAllowlist`)
+          const own = yield* reg.tools({ ...model, agent })
+          const inherited = yield* reg.tools({ ...model, agent: { ...agent, toolAllowlist: undefined } })
+
+          // The allowlist shrinks the SERIALIZED schema, not just execution.
+          expect(bytes(own)).toBeLessThan(bytes(inherited))
+          expect(own.length).toBeLessThan(inherited.length)
+          // Deterministic order and bytes: an actor's prefix stays byte-stable
+          // across its calls, so its own cache is reusable.
+          expect(hash(own)).toBe(hash(yield* reg.tools({ ...model, agent })))
+        }
+      }),
+    ),
+  )
+
+  it.live("keeps the tools each role actually needs", () =>
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const reg = yield* ToolRegistry.Service
+        const agents = yield* Agent.Service
+        const ids = (name: string) =>
+          Effect.gen(function* () {
+            const agent = yield* agents.get(name)
+            const tools = yield* reg.tools({
+              providerID: ProviderID.opencode,
+              modelID: ModelID.make("opencode/claude-sonnet-4-6"),
+              agent,
+            })
+            return tools.map((tool) => tool.id)
+          })
+        const general = yield* ids("general")
+        for (const id of ["bash", "read", "glob", "grep", "edit", "write", "task", "exec", "actor", "skill"])
+          expect(general).toContain(id)
+        const explore = yield* ids("explore")
+        for (const id of ["bash", "read", "glob", "grep", "exec", "actor"]) expect(explore).toContain(id)
+        for (const id of ["edit", "write", "notebook_edit", "task"]) expect(explore).not.toContain(id)
+      }),
+    ),
+  )
+
+  it.live("changes the advertised surface without touching permissions", () =>
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const agents = yield* Agent.Service
+        for (const name of ["general", "explore"]) {
+          const agent = yield* agents.get(name)
+          // A schema filter is not a permission rule: the allowlist must not
+          // widen or narrow what the agent is allowed to do.
+          expect(Agent.runtimePermission({ ...agent, toolAllowlist: undefined })).toEqual(
+            Agent.runtimePermission(agent),
+          )
+        }
+        const general = yield* agents.get("general")
+        const runtime = Agent.runtimePermission(general)
+        for (const tool of ["read", "edit", "write", "bash"]) {
+          expect(Permission.evaluate(tool, "*", runtime).action).toBe("allow")
+        }
+      }),
+    ),
+  )
 })

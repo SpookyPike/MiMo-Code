@@ -229,12 +229,47 @@ export const layer = Layer.effect(
             name: "general",
             color: "#aac4e1",
             description:
-              "Full-capability general-purpose subagent for autonomous read/write work, including investigation, implementation, debugging, testing, and multi-step delivery. It inherits the parent's available tool surface and can complete a delegated task end to end.",
+              "General-purpose subagent for autonomous read/write work, including investigation, implementation, debugging, testing, and multi-step delivery. It has its own tool surface (file, search, shell, web, skill, memory/history and task tools) and can complete a delegated task end to end.",
             permission: Permission.merge(defaults, user),
             options: {},
             mode: "subagent",
             prompt: PROMPT_GENERAL,
             completionGate: true,
+            // Explicit surface, not the parent's: `general` is spawned as an
+            // isolated actor whose prefix is its own, and every advertised tool
+            // schema is paid on the first call of every actor. The list is the
+            // real read/write/investigate surface the prompt describes.
+            // Deliberately absent: `question` (a subagent never asks the end
+            // user), `cron`/`workflow` (scheduling and phase orchestration are
+            // the parent's), `plan_exit` (mode is a primary-agent concept).
+            // `actor` stays: it collapses to the send/list variant, the worker's
+            // one channel back to its parent.
+            toolAllowlist: [
+              "bash",
+              "read",
+              "read_image",
+              "read_audio",
+              "read_video",
+              "view_image",
+              "glob",
+              "grep",
+              "edit",
+              "write",
+              "notebook_edit",
+              "apply_patch",
+              "actor",
+              "webfetch",
+              "websearch",
+              "codesearch",
+              "mcp_tool_search",
+              "skill_search",
+              "skill",
+              "memory",
+              "history",
+              "task",
+              "exec",
+              "lsp",
+            ],
             native: true,
           },
           explore: {
@@ -264,6 +299,25 @@ export const layer = Layer.effect(
             prompt: PROMPT_EXPLORE,
             options: {},
             mode: "subagent",
+            // Mirrors the read-only permission set above. The permission rules
+            // already gate execution; this makes the *advertised* schema match,
+            // so an isolated explorer does not pay for write/edit/task schemas it
+            // can never call. Keep the two lists in step when adding a tool.
+            toolAllowlist: [
+              "bash",
+              "exec",
+              "read",
+              "read_image",
+              "read_audio",
+              "read_video",
+              "view_image",
+              "glob",
+              "grep",
+              "webfetch",
+              "websearch",
+              "codesearch",
+              "actor",
+            ],
             native: true,
           },
           title: {
