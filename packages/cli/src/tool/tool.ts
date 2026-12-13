@@ -135,7 +135,13 @@ function wrap<Parameters extends z.ZodType, Result extends Metadata>(
             return result
           }
           const agent = yield* agents.get(ctx.agent)
-          const truncated = yield* truncate.output(result.output, {}, agent)
+          // Owner ids ride along so a session delete can release the pin on the
+          // retained original (Truncate.releaseSession).
+          const truncated = yield* truncate.output(
+            result.output,
+            { sessionID: ctx.sessionID, messageID: ctx.messageID },
+            agent,
+          )
           return {
             ...result,
             output: truncated.content,

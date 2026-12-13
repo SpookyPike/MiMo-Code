@@ -149,6 +149,10 @@ describe("Truncate", () => {
 
         expect(result.truncated).toBe(true)
         expect(result.content).toContain("`read`")
+        // `read` pages by line, so a single-line original needs a pattern search.
+        expect(result.content).toContain("`grep`")
+        expect(result.content).toContain("`history`")
+        expect(result.content).toContain("Full output saved to: ")
         expect(result.content).not.toContain("actor tool")
         expect(result.content).not.toContain("delegate")
       }),
@@ -284,6 +288,19 @@ describe("Truncate", () => {
         // is evicted, the referenced original is kept.
         expect(yield* fs.exists(old)).toBe(true)
         expect(yield* fs.exists(expired)).toBe(false)
+
+        // A session delete releases the pin, so the ordinary spool window takes
+        // over again instead of the original living forever.
+        expect(yield* svc.releaseSession("ses_example")).toBe(1)
+        expect((yield* svc.original(old))?.pinned).toBe(false)
+        expect(yield* svc.releaseSession("ses_other")).toBe(0)
+        yield* svc.cleanup()
+        expect(yield* fs.exists(old)).toBe(false)
+        // Re-create and re-pin for the restart half of this test.
+        yield* writeFileStringScoped(old, "retained evidence")
+        yield* svc.seal(old, { tool: "bash", sessionID: "ses_example" })
+        yield* svc.pin(old, "session:ses_example message:msg_example")
+        expect((yield* svc.original(old))?.pinned).toBe(true)
 
         // A fresh service instance reads the pin back from disk (restart), so
         // cleanup cannot resurrect an eviction the process never remembered.

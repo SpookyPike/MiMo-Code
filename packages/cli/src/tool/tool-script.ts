@@ -605,14 +605,20 @@ export const ToolScriptTool = Tool.define(
               const file = yield* truncate.write(text, { tool: "exec", sessionID: ctx.sessionID, messageID: ctx.messageID }).pipe(
                 Effect.catch(() => Effect.succeed(undefined)),
               )
-              // No retained copy: the whole script result is all that survives, so
-              // return it rather than a head/tail pair whose locator points nowhere.
-              if (!file) return text
               const suffix = Truncate.tailBytes(text, EXEC_RESULT_MAX_TOKENS * 2).text
               const head = Truncate.headBytes(
                 text,
                 Math.max(0, Buffer.byteLength(text, "utf-8") - Buffer.byteLength(suffix, "utf-8")),
               )
+              // No retained copy: the captured text is the only survivor, so say so
+              // — but still fit the ceiling. Returning it whole would put an
+              // unbounded script result inline, which is what the budget exists to
+              // prevent.
+              if (!file) {
+                return Truncate.fitTokenBudget(EXEC_RESULT_MAX_TOKENS, head, suffix, (h, t) =>
+                  `${h}\n\n…output truncated (the full output could not be retained on disk)…\n\n${t}`,
+                ).output
+              }
               return Truncate.fitTokenBudget(EXEC_RESULT_MAX_TOKENS, head, suffix, (h, t) =>
                 `${h}\n\n…output truncated (original token count: ${Token.estimate(text)})…\n\n${t}\n\nFull output saved to: ${file}`,
               ).output

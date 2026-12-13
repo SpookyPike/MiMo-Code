@@ -37,6 +37,19 @@ export type Options = PreviewOptions
 
 const log = Log.create({ service: "truncation" })
 const RETENTION = Duration.days(7)
+/**
+ * A pinned original is cited evidence, so it outlives the spool. It is not
+ * immortal: nothing in this surface is told when the owning session is deleted
+ * (`unpin` has no automatic caller yet), so an unbounded pin would turn the
+ * spool into a permanent store. Pinned entries therefore get a longer, still
+ * finite window, and `usage()` warns once their bytes pass the cap.
+ *
+ * ponytail: replace this time bound with a real release hook (session.deleted
+ * subscriber, or a prune command calling `unpin`) when one exists in a surface
+ * that can own it; until then a bound beats silent monotonic growth.
+ */
+const PINNED_RETENTION = Duration.days(84)
+const PINNED_CAP_BYTES = 2 * 1024 * 1024 * 1024
 
 export const DIR = TRUNCATION_DIR
 export const GLOB = path.join(TRUNCATION_DIR, "*")
@@ -141,6 +154,12 @@ export interface Interface {
   readonly pin: (file: string, ref?: string) => Effect.Effect<void>
   /** Releases a pin — call when the retaining session is deleted or exported. */
   readonly unpin: (file: string) => Effect.Effect<void>
+  /**
+   * Releases every pin owned by a session. Wired to `session.deleted`: once the
+   * retaining session is gone, its evidence reverts to the ordinary spool
+   * window instead of living forever.
+   */
+  readonly releaseSession: (sessionID: string) => Effect.Effect<number>
   /** Recomputes the hash and compares it with the recorded one. */
   readonly verify: (file: string) => Effect.Effect<boolean>
   /** Exact byte range of an original, with the recorded hash to check it against. */
@@ -214,6 +233,27 @@ export const layer = Layer.effect(
       yield* writeRecord({ ...rest, pinned: false }).pipe(Effect.catch(() => Effect.void))
     })
 
+    const releaseSession = Effect.fn("Truncate.releaseSession")(function* (sessionID: string) {
+      const entries = yield* fs.readDirectory(TRUNCATION_DIR).pipe(
+        Effect.catch(() => Effect.succeed([] as string[])),
+      )
+      let released = 0
+      for (const entry of entries) {
+        if (!entry.startsWith("tool_") || entry.endsWith(RECORD_SUFFIX)) continue
+        const file = path.join(TRUNCATION_DIR, entry)
+        const record = yield* original(file)
+        if (!record?.pinned) continue
+        // `ref` is `session:<id> message:<id>`; the recorded owner is the same
+        // session either way. Match both so an owner recorded without a ref (an
+        // older or ref-less pin) is still released.
+        if (record.sessionID !== sessionID && !record.ref?.includes(`session:${sessionID}`)) continue
+        yield* unpin(file)
+        released += 1
+      }
+      if (released > 0) log.info("released pinned originals", { sessionID, released })
+      return released
+    })
+
     const verify = Effect.fn("Truncate.verify")(function* (file: string) {
       const record = yield* original(file)
       if (!record) return false
@@ -260,6 +300,9 @@ export const layer = Layer.effect(
       const cutoff = Identifier.timestamp(
         Identifier.create("tool", "ascending", Date.now() - Duration.toMillis(RETENTION)),
       )
+      const pinnedCutoff = Identifier.timestamp(
+        Identifier.create("tool", "ascending", Date.now() - Duration.toMillis(PINNED_RETENTION)),
+      )
       const entries = yield* fs.readDirectory(TRUNCATION_DIR).pipe(
         Effect.map((all) => all.filter((name) => name.startsWith("tool_"))),
         Effect.catch(() => Effect.succeed([] as string[])),
@@ -277,17 +320,15 @@ export const layer = Layer.effect(
         if (stamp(entry) >= cutoff) continue
         const record = yield* original(file)
         // Reference-aware retention: a pinned original is cited evidence, not a
-        // temporary spool file. Only an explicit unpin (session deleted or
-        // evidence exported) releases it.
-        if (record?.pinned) continue
+        // temporary spool file, so it survives the ordinary window. Past the
+        // pinned window it is released like anything else (see PINNED_RETENTION).
+        if (record?.pinned && stamp(entry) >= pinnedCutoff) continue
         yield* fs.remove(file).pipe(Effect.catch(() => Effect.void))
         yield* fs.remove(recordPath(file)).pipe(Effect.catch(() => Effect.void))
       }
       const used = yield* usage()
-      // ponytail: no byte quota on pinned originals — an eviction policy would
-      // silently drop evidence. Add a cap + oldest-unpinned eviction only if
-      // measured spool growth becomes a real problem.
       if (used.pinned > 0) log.info("truncation spool", used)
+      if (used.pinnedBytes > PINNED_CAP_BYTES) log.warn("truncation spool above pinned cap", used)
     })
 
     const write = Effect.fn("Truncate.write")(function* (content: string | Uint8Array, meta: OriginalMeta = {}) {
@@ -315,7 +356,8 @@ export const layer = Layer.effect(
         return { content: preview.content, truncated: false } as const
       }
       const outcome = options.outcome ?? "success"
-      const written = yield* write(text, { tool: options.tool, agent: agent?.name }).pipe(Effect.option)
+      const owner = { sessionID: options.sessionID, messageID: options.messageID }
+      const written = yield* write(text, { ...owner, tool: options.tool, agent: agent?.name }).pipe(Effect.option)
       if (Option.isNone(written)) {
         // Durable storage is unavailable: the preview is the only copy left, so
         // keep the one we already built rather than failing the tool call.
@@ -325,7 +367,13 @@ export const layer = Layer.effect(
       const file = written.value
       // Successful output is evidence a later turn may cite; a failure preview
       // keeps the ordinary spool lifetime (its diagnostic tail is already inline).
-      if (outcome !== "error") yield* pin(file).pipe(Effect.catch(() => Effect.void))
+      // The ref names the owner so a session delete or export can release it.
+      if (outcome !== "error") {
+        const ref = options.sessionID
+          ? `session:${options.sessionID}${options.messageID ? ` message:${options.messageID}` : ""}`
+          : undefined
+        yield* pin(file, ref).pipe(Effect.catch(() => Effect.void))
+      }
       const hint = formatToolTruncationHint(file, outcome)
       return {
         content: `${preview.content}\n\n${hint}`,
@@ -344,7 +392,7 @@ export const layer = Layer.effect(
       Effect.forkScoped,
     )
 
-    return Service.of({ cleanup, write, output, seal, original, pin, unpin, verify, read, usage })
+    return Service.of({ cleanup, write, output, seal, original, pin, unpin, releaseSession, verify, read, usage })
   }),
 )
 
@@ -352,10 +400,14 @@ export const layer = Layer.effect(
  * Model-facing recovery hint. Points at the retained original first — a bounded
  * `read` or a `history` lookup — because that costs one call, while spawning an
  * actor to re-derive the same evidence costs a whole context.
+ *
+ * `grep` is named too on purpose: `read` pages by line, so a single giant line
+ * (minified JSON, base64, a one-line stack trace — exactly what spills) has no
+ * second line to page to, and a pattern search is the only way in.
  */
 export function formatToolTruncationHint(file: string, outcome: "success" | "error"): string {
   const result = outcome === "error" ? "failed" : "succeeded"
-  return `The tool call ${result} but the output was truncated. Full output saved to: ${file}\nRead that file directly with \`read\` and offset/limit for the exact range, or find it with \`history\`. Do not re-run the command to recover it.`
+  return `The tool call ${result} but the output was truncated. Full output saved to: ${file}\nRead that file directly with \`read\` and offset/limit for the exact range, \`grep\` it for a pattern when the content is one long line, or find it with \`history\`. Do not re-run the command to recover it.`
 }
 
 export const defaultLayer = layer.pipe(Layer.provide(AppFileSystem.defaultLayer), Layer.provide(NodePath.layer))
