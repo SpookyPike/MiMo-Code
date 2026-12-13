@@ -51,8 +51,10 @@ const RETENTION = Duration.days(7)
  * 2. This retention window, applied to pinned entries too.
  *
  * `PINNED_WARN_BYTES` is a *disk-usage warning threshold*, not a cap: it evicts
- * nothing. Pinned evidence is never deleted early — reproducibility requires the
- * original to survive until its session is deleted or the evidence is exported.
+ * nothing. Pinned evidence is never deleted *before* the retention window above
+ * (that 84-day bound does apply to pinned entries) — within it, reproducibility
+ * requires the original to survive until its session is deleted or the evidence
+ * is exported.
  *
  * ponytail: the upgrade path is oldest-first eviction of pinned originals, and it
  * needs an export/archive step first so eviction cannot drop the only copy.
