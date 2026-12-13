@@ -3,8 +3,15 @@ import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { createOpenaiCompatible } from "../../src/provider/sdk/copilot/copilot-provider"
 
 // GPT-6.2 never caches the top-level Responses `instructions` field
-// (openai/codex#62312), so a reusable system prompt must lead `input` as a
-// `developer` message instead. These fixtures pin the outgoing payload shape.
+// (openai/codex#62312), so a reusable system prompt sent there must lead `input`
+// as a `developer` message instead. These fixtures pin this adapter's outgoing
+// payload shape. The field arrives as the `instructions` provider option, which
+// is what `session/llm.ts` sets for the openai-oauth flow; a system message in
+// the prompt already reaches `input` through systemMessageMode "developer".
+// Note: the openai-oauth provider resolves to the upstream @ai-sdk/openai
+// Responses model, not this adapter, so this guard covers providers routed
+// through the bundled copilot SDK (npm @ai-sdk/github-copilot, or a config
+// provider with `useResponsesApi`) plus any plugin that sets the option.
 
 const SYSTEM = "# System\n\nYou are a coding agent. Work only inside the repository."
 const prompt: LanguageModelV3Prompt = [{ role: "user", content: [{ type: "text", text: "run it" }] }]
@@ -41,7 +48,7 @@ async function capture(modelId: string, providerOptions: Record<string, string> 
 }
 
 describe("Responses instructions cache shape", () => {
-  test("gpt-6.2 leads input with the system prompt and drops top-level instructions", async () => {
+  test("provider-option instructions lead input as a developer item", async () => {
     const body = await capture("gpt-6.2-sol", { instructions: SYSTEM })
 
     expect(body.instructions).toBeUndefined()
