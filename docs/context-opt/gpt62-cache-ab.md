@@ -69,7 +69,10 @@ One conversation per arm, six steps, with compaction, retry and model switching
 disabled:
 
 1. Step 1 is a cold start: the same system prompt and the same first user
-   message in both arms. Expect `cached_tokens = 0`.
+   message in both arms. Expect `cached_tokens = 0`, status 200, and the
+   requested reasoning effort honoured. Step 1 doubles as the acceptance probe
+   for moving the system prompt out of `instructions`: a 400, or a dropped
+   effort, ends the run before the cache numbers mean anything.
 2. Steps 2-6 each append one short user turn that asks for a fixed, small
    answer. Keep the appended text identical across arms and identical across
    steps.
@@ -142,6 +145,9 @@ These carry the risk, and they run after the cache numbers are in.
 
 Arm B succeeds when `cached_tokens / input_tokens` is at least 90% on steps 2-6
 and arm A stays at or below 45% on the same steps, with equal prompt sizes.
+Both arms must first pass the step 1 acceptance check: a captured body proves
+what the harness sends, and only the live response proves the backend accepts a
+`developer` item in place of `instructions`.
 
 Report separately: ordinary input tokens, cached input tokens, output tokens,
 time to first token, total latency, and weighted consumption. Weighted
