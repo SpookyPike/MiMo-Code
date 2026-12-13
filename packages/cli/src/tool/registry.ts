@@ -40,6 +40,7 @@ import { Log } from "@/util"
 import { LspTool } from "./lsp"
 import * as Truncate from "./truncate"
 import { ApplyPatchTool } from "./apply_patch"
+import { CheckpointPatchTool } from "@/session/checkpoint-patch"
 import { Effect, Exit, Layer, Context } from "effect"
 import { FetchHttpClient, HttpClient } from "effect/unstable/http"
 import { ChildProcessSpawner } from "effect/unstable/process/ChildProcessSpawner"
@@ -172,6 +173,7 @@ export const layer = Layer.effect(
     const historytool = yield* HistoryTool
     const memorytool = yield* MemoryTool
     const tasktool = yield* TaskTool
+    const checkpointpatchtool = yield* CheckpointPatchTool
     const crontool = yield* CronTool
     const workflowtool = yield* WorkflowTool
     const toolscript = yield* ToolScriptTool
@@ -260,6 +262,7 @@ export const layer = Layer.effect(
           memory: Tool.init(memorytool),
           history: Tool.init(historytool),
           task: Tool.init(tasktool),
+          checkpointpatch: Tool.init(checkpointpatchtool),
           cron: Tool.init(crontool),
           workflow: Tool.init(workflowtool),
           toolscript: Tool.init(toolscript),
@@ -294,6 +297,11 @@ export const layer = Layer.effect(
             tool.memory,
             tool.history,
             tool.task,
+            // Writer-only authority. Admission is the checkpoint-writer's exact
+            // actor.tools list (checkpoint.ts tryStartCheckpointWriter), never a
+            // sentinel or an allowlist wildcard: the tool must not leak into
+            // general/explore surfaces or into the mcp:* allowlist.
+            tool.checkpointpatch,
             tool.toolscript,
             ...(Flag.MIMOCODE_EXPERIMENTAL_CRON ? [tool.cron] : []),
             ...(Flag.MIMOCODE_EXPERIMENTAL_WORKFLOW_TOOL ? [tool.workflow] : []),
@@ -370,6 +378,13 @@ export const layer = Layer.effect(
         if (mediaKind) return !useGPTTools && supportsMedia(model, mediaKind)
         if (tool.id === ToolScriptTool.id) return useGPTTools || Flag.MIMOCODE_ENABLE_EXEC_TOOL
         if (tool.id === CodeSearchTool.id || tool.id === WebSearchTool.id) return Flag.MIMOCODE_ENABLE_EXA
+
+        // Writer-only authority. The runtime gate (actor.tools whitelist) would
+        // reject the call anywhere else, but the SCHEMA must not be advertised
+        // either: every other agent — main included — would otherwise carry a
+        // tool it can never use. Scoped by agent name like the other
+        // system-spawned surfaces, not by an allowlist sentinel.
+        if (tool.id === CheckpointPatchTool.id) return input.agent.name === "checkpoint-writer"
 
         if (tool.id === ApplyPatchTool.id || tool.id === ViewImageTool.id) return useGPTTools
         if (

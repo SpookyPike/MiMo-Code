@@ -7,6 +7,8 @@ import { Effect, Layer } from "effect"
 import { Instance } from "../../src/project/instance"
 import * as CrossSpawnSpawner from "../../src/effect/cross-spawn-spawner"
 import { ToolRegistry } from "../../src/tool"
+import { Agent } from "../../src/agent/agent"
+import { ModelID, ProviderID } from "../../src/provider/schema"
 import { provideTmpdirInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 
@@ -100,6 +102,38 @@ describe("tool.registry", () => {
         expect(matches).toHaveLength(1)
         expect(matches[0].description).toContain("Fetches full schema definitions for deferred MCP tools")
         expect(matches[0].description).not.toContain("replacement")
+      }),
+    ),
+  )
+})
+
+// A separate harness: this file's default layer set has no Agent service, and
+// adding one globally would change what every other case here resolves.
+const itWithAgent = testEffect(
+  Layer.mergeAll(ToolRegistry.defaultLayer, Agent.defaultLayer, CrossSpawnSpawner.defaultLayer),
+)
+
+describe("checkpoint_patch is writer-scoped", () => {
+  itWithAgent.live("advertised to checkpoint-writer and to nobody else", () =>
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const reg = yield* ToolRegistry.Service
+        const agents = yield* Agent.Service
+        const model = {
+          providerID: ProviderID.opencode,
+          modelID: ModelID.make("opencode/claude-sonnet-4-6"),
+        }
+
+        const writer = yield* agents.get("checkpoint-writer")
+        const writerTools = yield* reg.tools({ ...model, agent: writer })
+        expect(writerTools.map((tool) => tool.id)).toContain("checkpoint_patch")
+
+        for (const name of ["build", "plan", "general", "explore"]) {
+          const agent = yield* agents.get(name)
+          if (!agent) continue
+          const tools = yield* reg.tools({ ...model, agent })
+          expect(tools.map((tool) => tool.id)).not.toContain("checkpoint_patch")
+        }
       }),
     ),
   )
