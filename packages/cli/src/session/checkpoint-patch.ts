@@ -109,6 +109,13 @@ export function applyBatchDecision(input: {
     patch.resnapshots += 1
     patch.base = input.onDisk
     patch.baseHash = hashContent(input.onDisk)
+    // An external edit can also DELETE a heading. A batch accumulated before
+    // the re-snapshot then names a section the new base no longer has, and
+    // re-applying it would surface as an unknown section at preStop — a
+    // corrective round the writer cannot fix, ending in an abandoned attempt.
+    // Drop those here, where the new base is known.
+    const rebased = indexSections(patch.base)
+    patch.batches = patch.batches.filter((batch) => resolveSection(rebased, batch.section) >= 0)
   }
 
   // Resolve every incoming batch against the CURRENT base before touching the

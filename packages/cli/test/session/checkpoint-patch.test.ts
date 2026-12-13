@@ -206,6 +206,35 @@ describe("applyBatchDecision", () => {
     expect(assembled.content).toContain("(edited by the main agent)")
   })
 
+  test("A4: a re-snapshot drops batches whose heading the external edit removed", () => {
+    const patch = newPatch(PATCH_BASE)
+    applyBatchDecision({
+      patch,
+      baseHash: patch.baseHash,
+      batches: [{ section: "§5", body: "written before the external edit", source_message_ids: [] }],
+      onDisk: PATCH_BASE,
+      limits: LIMITS,
+    })
+    expect(patch.batches.map((b) => b.section)).toEqual(["§5"])
+
+    // A main-agent rewrite that removes the §5 heading entirely.
+    const external = PATCH_BASE.replace("## §5 Current work", "## Current work (renamed)")
+    const out = applyBatchDecision({
+      patch,
+      baseHash: patch.baseHash,
+      batches: [{ section: "§1", body: "still valid", source_message_ids: [] }],
+      onDisk: external,
+      limits: LIMITS,
+    })
+
+    // The stale §5 batch is gone, so preStop cannot corrective-loop on a section
+    // the document no longer has; the valid §1 batch lands.
+    expect(patch.resnapshots).toBe(1)
+    expect(patch.batches.map((b) => b.section)).toEqual(["§1"])
+    expect(out.ok).toBe(true)
+    expect(assemblePatch(patch).unknown).toEqual([])
+  })
+
   test("a second external edit falls back to the legacy writer and is counted", () => {
     const patch = newPatch(PATCH_BASE)
     const first = PATCH_BASE.replace(/\n\(none\)\n/, "\none\n")
