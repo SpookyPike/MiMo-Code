@@ -225,6 +225,10 @@ export class OpenAIResponsesLanguageModel implements LanguageModelV3 {
     // `developer` message caches from the second step on, and is the same shape the
     // converter emits for `systemMessageMode: "developer"`. A model that takes no
     // system role at all (`"remove"`) keeps the field.
+    // Reached only when the provider routes through this adapter (npm
+    // @ai-sdk/github-copilot, or a config provider with `useResponsesApi`); the
+    // built-in openai-oauth flow resolves to the upstream @ai-sdk/openai model,
+    // which leaves `instructions` at the top level.
     const instructions = modelConfig.systemMessageMode === "remove" ? openaiOptions?.instructions : undefined
     if (openaiOptions?.instructions && modelConfig.systemMessageMode !== "remove") {
       input.unshift({ role: "developer", content: openaiOptions.instructions })
