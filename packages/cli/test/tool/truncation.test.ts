@@ -15,6 +15,47 @@ const ROOT = path.resolve(import.meta.dir, "..", "..")
 
 const it = testEffect(Layer.mergeAll(Truncate.defaultLayer, NodeFileSystem.layer))
 
+/**
+ * Top-level argument texts of every call of `needle` in `source`. Tracks string
+ * literals and bracket depth so a comma inside an object or a template cannot
+ * split an argument.
+ */
+function callArguments(source: string, needle: string): string[][] {
+  const calls: string[][] = []
+  for (let at = source.indexOf(needle); at >= 0; at = source.indexOf(needle, at + needle.length)) {
+    let depth = 0
+    let quote: string | undefined
+    let start = at + needle.length
+    const args: string[] = []
+    for (let i = start; i < source.length; i++) {
+      const ch = source[i]!
+      if (quote) {
+        if (ch === "\\") i++
+        else if (ch === quote) quote = undefined
+        continue
+      }
+      if (ch === '"' || ch === "'" || ch === "`") {
+        quote = ch
+        continue
+      }
+      if (ch === "(" || ch === "[" || ch === "{") depth++
+      else if (ch === ")" || ch === "]" || ch === "}") {
+        if (depth === 0) {
+          args.push(source.slice(start, i))
+          break
+        }
+        depth--
+      } else if (ch === "," && depth === 0) {
+        args.push(source.slice(start, i))
+        start = i + 1
+      }
+    }
+    if (args.length > 0) calls.push(args)
+  }
+  return calls
+}
+
+
 describe("Truncate", () => {
   describe("output", () => {
     it.live("truncates large json file by bytes", () =>
@@ -379,16 +420,29 @@ describe("Truncate", () => {
       Effect.gen(function* () {
         // A pin without an owner can never be released by a session delete, and
         // the omission is invisible at runtime — it just silently outlives its
-        // session. Guard the call sites, not just the service.
+        // session. This checks the call itself: the SECOND ARGUMENT must be an
+        // object literal carrying `sessionID`, so a comment mentioning the word,
+        // a variable argument, or a new file cannot pass by accident.
         const fs = yield* FileSystem.FileSystem
         const root = path.resolve(import.meta.dir, "..", "..", "src")
-        for (const relative of ["session/prompt.ts", "tool/tool.ts", "tool/registry.ts"]) {
-          const source = yield* fs.readFileString(path.join(root, relative))
-          for (const call of source.split("truncate.output(").slice(1)) {
-            const args = call.slice(0, 400)
-            expect(`${relative}: ${args.includes("sessionID")}`).toBe(`${relative}: true`)
+        const files = (yield* fs.readDirectory(root, { recursive: true })).filter((name) => name.endsWith(".ts"))
+        expect(files.length).toBeGreaterThan(50)
+
+        const failures: string[] = []
+        let sites = 0
+        for (const name of files) {
+          const source = yield* fs.readFileString(path.join(root, name))
+          for (const args of callArguments(source, "truncate.output(")) {
+            sites += 1
+            const second = args[1]
+            if (!second || !/^\s*\{/.test(second) || !/\bsessionID\s*:/.test(second)) {
+              failures.push(`${name}: ${second?.trim().slice(0, 80) ?? "(no second argument)"}`)
+            }
           }
         }
+        // Zero sites would make this guard vacuous.
+        expect(sites).toBeGreaterThanOrEqual(3)
+        expect(failures).toEqual([])
       }),
     )
 
