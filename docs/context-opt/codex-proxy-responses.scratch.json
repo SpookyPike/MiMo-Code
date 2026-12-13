@@ -1,0 +1,22 @@
+{
+  "provider": {
+    "codex-proxy-rsp": {
+      "name": "Codex Responses (A/B scratch)",
+      "npm": "@ai-sdk/openai",
+      "env": [],
+      "options": {
+        "baseURL": "http://127.0.0.1:8787/v1",
+        "apiKey": "{env:CODEX_PROXY_API_KEY}"
+      },
+      "models": {
+        "gpt-6.2-sol": {
+          "name": "GPT-6.2-Sol (Responses scratch)",
+          "tool_call": true,
+          "reasoning": true,
+          "limit": { "context": 400000, "output": 128000 },
+          "variants": { "low": {}, "medium": {}, "high": {}, "xhigh": {}, "max": {} }
+        }
+      }
+    }
+  }
+}
