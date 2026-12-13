@@ -1346,8 +1346,20 @@ export function configuredVariants(
   return out
 }
 
-export function isCodexProxySol(providerID: string, apiID: string) {
-  return providerID === "codex-proxy" && apiID === "gpt-6.2-sol"
+/**
+ * True for the Codex-proxy models whose Chat transport is cache-hostile: GPT-6.2
+ * and later exclude top-level `instructions` from the reusable prefix, so they
+ * need the Responses transport (system as a leading `developer` input item) plus
+ * a stable `session-id` affinity header. GPT-6.1 and earlier cache `instructions`
+ * fine on Chat, so they stay on the Chat route.
+ */
+export function isCodexProxyCacheable(providerID: string, apiID: string) {
+  if (providerID !== "codex-proxy") return false
+  const match = /^gpt-(\d+)(?:\.(\d+))?/.exec(apiID)
+  if (!match) return false
+  const major = Number(match[1])
+  const minor = match[2] === undefined ? 0 : Number(match[2])
+  return major > 6 || (major === 6 && minor >= 2)
 }
 
 export function options(input: {

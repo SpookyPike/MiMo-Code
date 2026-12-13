@@ -760,7 +760,7 @@ const live: Layer.Layer<
           // codex-proxy forwards this header upstream and uses it to pin the
           // conversation to an account even if the request prefix changes.
           ...(input.model.api.npm === "@ai-sdk/openai" &&
-          ProviderTransform.isCodexProxySol(input.model.providerID, input.model.api.id)
+          ProviderTransform.isCodexProxyCacheable(input.model.providerID, input.model.api.id)
             ? { "session-id": input.sessionID }
             : {}),
           ...(!input.ephemeral ? { "x-session-affinity": input.sessionID } : {}),

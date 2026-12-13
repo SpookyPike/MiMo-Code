@@ -1433,8 +1433,8 @@ const layer: Layer.Layer<
             }
             // The proxy hoists Chat system and developer messages into Responses
             // instructions, which GPT-6.2 excludes from the reusable prefix.
-            const codexProxySol = ProviderTransform.isCodexProxySol(providerID, apiID)
-            if (codexProxySol && configuredNpm === OPENAI_COMPATIBLE_NPM && effectiveBaseURL({ api }, parsed.options)) {
+            const codexProxyCacheable = ProviderTransform.isCodexProxyCacheable(providerID, apiID)
+            if (codexProxyCacheable && configuredNpm === OPENAI_COMPATIBLE_NPM && effectiveBaseURL({ api }, parsed.options)) {
               api.npm = "@ai-sdk/openai"
             }
             const name = iife(() => {
@@ -1452,7 +1452,7 @@ const layer: Layer.Layer<
                 temperature: model.temperature ?? existingModel?.capabilities.temperature ?? false,
                 reasoning:
                   model.reasoning ??
-                  ((codexProxySol && api.npm === "@ai-sdk/openai") || (existingModel?.capabilities.reasoning ?? false)),
+                  ((codexProxyCacheable && api.npm === "@ai-sdk/openai") || (existingModel?.capabilities.reasoning ?? false)),
                 attachment: model.attachment ?? existingModel?.capabilities.attachment ?? false,
                 toolcall: model.tool_call ?? existingModel?.capabilities.toolcall ?? true,
                 input: {
