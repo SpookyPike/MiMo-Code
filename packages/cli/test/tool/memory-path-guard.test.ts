@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test"
 import * as path from "path"
-import { assertMemoryWriteAllowed, assertAgentWriteSandbox } from "../../src/tool/memory-path-guard"
+import {
+  assertCheckpointPatchWriteAllowed,
+  assertMemoryWriteAllowed,
+  assertAgentWriteSandbox,
+} from "../../src/tool/memory-path-guard"
 import { ProjectID } from "../../src/project/schema"
 import { SessionID } from "../../src/session/schema"
 import {
@@ -835,5 +839,98 @@ describe("assertMemoryWriteAllowed — memory write switch", () => {
     }
     expect(message).toContain("memory.disable_write")
     expect(message).toContain("Do NOT retry with another memory path")
+  })
+})
+
+describe("assertCheckpointPatchWriteAllowed", () => {
+  const MEMORY = "/data/memory"
+  const canonical = (sid: string) => path.join(MEMORY, "sessions", sid, "checkpoint.md")
+  const writer = (target: string, patchModeEnabled: boolean, patch?: { fallback: boolean }) =>
+    assertCheckpointPatchWriteAllowed({
+      target,
+      agentName: "checkpoint-writer",
+      memoryRoot: MEMORY,
+      patchModeEnabled,
+      patch,
+    })
+
+  test("patch-active writer is refused the canonical checkpoint.md", () => {
+    expect(() => writer(canonical("ses_parent"), true, { fallback: false })).toThrow(/owned by the checkpoint harness/)
+  })
+
+  // The committed file is the parent's, but a patch-mode writer has no
+  // legitimate direct write to ANY session's checkpoint.md — denying the whole
+  // shape is the cheap superset, and it cannot be defeated by writing through
+  // an unrelated session id.
+  test("patch-active writer is refused another session's canonical checkpoint.md too", () => {
+    expect(() => writer(canonical("ses_other"), true, { fallback: false })).toThrow()
+  })
+
+  test("a `..` alias resolving to the canonical file is refused (path.resolve, not prefix)", () => {
+    const alias = path.join(MEMORY, "sessions", "ses_parent", "..", "ses_parent", "checkpoint.md")
+    expect(() => writer(alias, true, { fallback: false })).toThrow()
+  })
+
+  test("sibling writer paths stay writable in patch mode: MEMORY.md, notes.md, tasks, spillover", () => {
+    for (const target of [
+      path.join(MEMORY, "projects", "p_test", "MEMORY.md"),
+      path.join(MEMORY, "sessions", "ses_parent", "notes.md"),
+      path.join(MEMORY, "sessions", "ses_parent", "tasks", "T1", "progress.md"),
+      path.join(MEMORY, "sessions", "ses_parent", "checkpoint-3.md"),
+    ]) {
+      expect(() => writer(target, true, { fallback: false })).not.toThrow()
+    }
+  })
+
+  // Legacy path, patch off: the pre-existing writer flow edits checkpoint.md in
+  // place and must keep working untouched.
+  test("legacy attempt (patch mode off, no patch state) may edit checkpoint.md", () => {
+    expect(() => writer(canonical("ses_parent"), false, undefined)).not.toThrow()
+  })
+
+  // The deliberate, visible fallback: checkpoint_patch told the writer to stop
+  // batching and edit the file directly. Refusing here would strand the attempt.
+  test("deliberate fallback attempt may edit checkpoint.md", () => {
+    expect(() => writer(canonical("ses_parent"), true, { fallback: true })).not.toThrow()
+  })
+
+  // Fail-closed window: actor.spawn returned but CheckpointContext.set has not
+  // run yet (or a resumed actor lost its entry). A patch-mode writer has no
+  // legitimate direct write, so unknown is refused rather than read as legacy.
+  test("patch mode configured but no attempt registered → refused", () => {
+    expect(() => writer(canonical("ses_parent"), true, undefined)).toThrow()
+  })
+
+  test("no attempt registered and patch mode off → allowed", () => {
+    expect(() => writer(canonical("ses_parent"), false, undefined)).not.toThrow()
+  })
+
+  test("main agent and other agents are unaffected", () => {
+    for (const agentName of ["build", "dream", "distill"]) {
+      expect(() =>
+        assertCheckpointPatchWriteAllowed({
+          target: canonical("ses_parent"),
+          agentName,
+          memoryRoot: MEMORY,
+          patchModeEnabled: true,
+        }),
+      ).not.toThrow()
+    }
+  })
+
+  test("non-memory paths are unaffected", () => {
+    expect(() => writer("/repo/src/checkpoint.md", true, { fallback: false })).not.toThrow()
+  })
+
+  test("refusal names the tool, the hash token, and the writable siblings", () => {
+    let message = ""
+    try {
+      writer(canonical("ses_parent"), true, { fallback: false })
+    } catch (err) {
+      message = (err as Error).message
+    }
+    expect(message).toContain("checkpoint_patch")
+    expect(message).toContain("BASE_HASH")
+    expect(message).toContain("notes.md")
   })
 })

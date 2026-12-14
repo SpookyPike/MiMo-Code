@@ -1512,6 +1512,19 @@ export const layer: Layer.Layer<
           ...(outcome.status === "failure"
             ? { failure_kind: outcome.failure?.kind, failure_name: outcome.failure?.name }
             : {}),
+          // Plan §2 attempt accounting, as structured telemetry: the same
+          // counters the WriterCachePerf bus event carries, on the path that is
+          // actually read. Counts and flags only — no batch bodies, no paths.
+          // Absent on a legacy attempt, which had no patch budget to exceed.
+          ...(attempt?.patch
+            ? {
+                patch_mode: true,
+                patch_fallback: attempt.patch.fallback,
+                patch_corrective_rounds: attempt.patch.correctiveRounds,
+                patch_batches: attempt.patch.batches.length,
+                patch_resnapshots: attempt.patch.resnapshots,
+              }
+            : {}),
         })
 
         // F40: capture pending before deleting the slot so a queued writer
