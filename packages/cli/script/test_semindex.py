@@ -35,6 +35,59 @@ def corpus(count: int = 200):
     return vectors, meta
 
 
+def meta_cache_checks() -> None:
+    """The row-addressable cache must answer what the JSON answers, and repair itself.
+
+    `rank()` reads a `MetaIndex` instead of the parsed rows on the search path, so the
+    two must agree row for row and filter for filter; a cache missing a file must be
+    rebuilt rather than silently trusted.
+    """
+    import shutil
+    import tempfile
+
+    root = pathlib.Path(tempfile.mkdtemp())
+    try:
+        name = "memory"
+        generation = "c" * 32
+        source = root / "generations" / name / generation
+        source.mkdir(parents=True)
+        vectors, meta = corpus()
+        meta = [dict(item, source=f"src/{index % 7}") for index, item in enumerate(meta)]
+        vector_path, meta_path = source / f"{name}.npy", source / f"{name}.json"
+        np.save(vector_path, vectors)
+        meta_path.write_text(semindex.dumps(meta))
+
+        directory = semindex.derive_meta_cache(name, vector_path, meta_path, root)
+        index = semindex.MetaIndex(directory, name)
+        assert len(index) == len(meta), len(index)
+        assert all(index.row(i) == meta[i] for i in range(len(meta))), "row round-trip"
+
+        combos = [(None, None, None), ("doc", None, None), (None, 1100, None),
+                  (None, None, ("/lit/pdfs",)), ("pdf", 1200, ("/lit/pdfs",)),
+                  ("compaction", None, None)]
+        for kind, since, prefixes in combos:
+            expected = semindex.search_mask(meta, kind, since, prefixes)
+            actual = index.mask(kind, since, prefixes)
+            if expected is None:
+                assert actual is None, (kind, since, prefixes)
+            else:
+                assert (expected == actual).all(), (kind, since, prefixes)
+
+        assert [int(i) for i in index.where_source({"src/3"})] == [
+            i for i, item in enumerate(meta) if item["source"] == "src/3"
+        ], "source filter"
+        assert len(index.where_source({"absent"})) == 0, "unknown source must match nothing"
+
+        # An incomplete cache is not trusted, so the next call rebuilds it.
+        (directory / f"{name}.time.npy").unlink()
+        assert not semindex._meta_cache_ready(directory, name, meta_path), "incomplete cache trusted"
+        rebuilt = semindex.MetaIndex(
+            semindex.derive_meta_cache(name, vector_path, meta_path, root), name)
+        assert rebuilt.row(3) == meta[3], "rebuilt cache disagrees"
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main() -> None:
     vectors, meta = corpus()
     query = vectors[3].copy()
@@ -78,6 +131,8 @@ def main() -> None:
     assert [index for _, index in semindex.rank(vectors, meta, query, len(meta), kind="pdf")] == expected
 
     print("semindex pre-filter checks passed")
+    meta_cache_checks()
+    print("semindex metadata cache checks passed")
 
 
 if __name__ == "__main__":
