@@ -24,6 +24,30 @@ const EMPTY_CTX: CheckpointContext.CheckpointContext = {
   expectedRevisions: [],
 }
 
+/**
+ * Whether `checkpoint.writer_patch` is configured — the SAME predicate the write
+ * gate uses (tool/memory-path-guard.ts, assertCheckpointPatchWriteAllowed) when
+ * no attempt is registered. Both sides must agree: the gate refuses a direct
+ * checkpoint.md write in that state, so validating the file here would judge a
+ * document nothing was allowed to write and loop the writer on `topic-missing`.
+ *
+ * Config comes over the plugin client, not Config.Service: this hook body is a
+ * plain async function with no Effect context (same reasoning as
+ * subagent-progress-checker.ts). Fails CLOSED — an unreadable config must not
+ * resurrect the loop this branch exists to stop; abandoning only costs a
+ * re-cover, since no publish record means the watermark stays put.
+ */
+async function checkpointPatchConfigured(client: PluginInput["client"]): Promise<boolean> {
+  try {
+    const res = await client.config.get()
+    // Structural cast: the generated SDK config type lags the engine schema.
+    const data = res?.data as { checkpoint?: { writer_patch?: boolean } } | undefined
+    return data?.checkpoint?.writer_patch === true
+  } catch {
+    return true
+  }
+}
+
 export async function CheckpointSplitoverPlugin(pluginInput: PluginInput): Promise<Hooks> {
   const projectID = pluginInput.project.id as ProjectID
 
@@ -36,10 +60,35 @@ export async function CheckpointSplitoverPlugin(pluginInput: PluginInput): Promi
         // writes to the parent's artifacts. Fall back to input.sessionID for spawn
         // shapes where parent === sessionID (dream/distill don't get the child redirect).
         const sessionID = (input.parentSessionID ?? input.sessionID) as SessionID
-        const ctx = CheckpointContext.get(sessionID, input.actorID) ?? EMPTY_CTX
+        const attempt = CheckpointContext.get(sessionID, input.actorID)
         try {
-          if (ctx.patch) return await runPatchMode(sessionID, input.actorID, ctx, output, projectID)
-          return await runLegacyMode(sessionID, input.actorID, ctx, output, projectID)
+          if (!attempt) {
+            // No registered attempt. With patch mode configured the write gate is
+            // refusing this writer's direct checkpoint.md writes, so the disk copy
+            // is NOT a candidate for this fire: legacy-validating it would report
+            // `topic-missing` against a file the writer was never allowed to touch,
+            // and reflect until MAX_PRE_REACT. Abandon instead — no publish record,
+            // no watermark advance, the next threshold re-covers the range.
+            if (await checkpointPatchConfigured(pluginInput.client)) {
+              log.warn(
+                "no CheckpointContext entry for this writer while patch mode is configured — abandoning without publish",
+                {
+                  sessionID,
+                  actorID: input.actorID,
+                },
+              )
+              Telemetry.record("checkpoint.patch.abandoned", {
+                session_id: sessionID,
+                writer_actor_id: input.actorID,
+                kind: "no-attempt",
+              })
+              return
+            }
+            // Patch mode off: the pre-existing legacy flow, unchanged.
+            return await runLegacyMode(sessionID, input.actorID, EMPTY_CTX, output, projectID)
+          }
+          if (attempt.patch) return await runPatchMode(sessionID, input.actorID, attempt, output, projectID)
+          return await runLegacyMode(sessionID, input.actorID, attempt, output, projectID)
         } catch (err) {
           log.error("checkpoint-splitover hook failed", { err, sessionID, actorID: input.actorID })
         }
