@@ -697,6 +697,7 @@ const live: Layer.Layer<
       const executionScope = !input.ephemeral && (!input.agentID || input.agentID === "main")
         && execution?.sessionID === input.sessionID && execution.userMessageID === input.user.id
         ? { executionAttempt: execution.attempt, directory: execution.directory } : {}
+      const actorID = input.agentID ?? input.user.agentID
       const result = streamText({
         onError({ error }) {
           l.debug("streamText error", {
@@ -757,11 +758,15 @@ const live: Layer.Layer<
           // Same value as x-session-affinity; no new identifier. Other providers
           // must not gain this header. Detect via model + provider.options.baseURL.
           ...openCodeGoSessionHeaders(input.model, input.sessionID, item.options),
-          // codex-proxy forwards this header upstream and uses it to pin the
-          // conversation to an account even if the request prefix changes.
+          // Actors share a storage session but have independent histories.
+          // codex-proxy uses this identity for affinity and forwards it upstream.
           ...(input.model.api.npm === "@ai-sdk/openai" &&
           ProviderTransform.isCodexProxyCacheable(input.model.providerID, input.model.api.id)
-            ? { "session-id": input.sessionID }
+            ? {
+                "session-id": actorID && actorID !== "main"
+                  ? `${input.sessionID}:${encodeURIComponent(actorID)}`
+                  : input.sessionID,
+              }
             : {}),
           ...(!input.ephemeral ? { "x-session-affinity": input.sessionID } : {}),
           ...(!input.ephemeral && input.parentSessionID ? { "x-parent-session-id": input.parentSessionID } : {}),

@@ -3,6 +3,7 @@ import { jsonSchema, type ModelMessage } from "ai"
 import { Effect, Layer, Stream } from "effect"
 import * as CrossSpawnSpawner from "../../src/effect/cross-spawn-spawner"
 import { Provider } from "../../src/provider"
+import { HostModelTransport } from "../../src/provider/host-transport"
 import { ModelID, ProviderID } from "../../src/provider/schema"
 import { LLM } from "../../src/session/llm"
 import { MessageID, SessionID } from "../../src/session/schema"
@@ -11,14 +12,19 @@ import { testEffect } from "../lib/effect"
 
 const it = testEffect(Layer.mergeAll(Provider.defaultLayer, LLM.defaultLayer, CrossSpawnSpawner.defaultLayer))
 
-it.live("routes Codex proxy Sol through stateless Responses with a stable developer prefix", () =>
+it.live("keeps Codex proxy actor affinity and the stateless Responses prefix stable as history grows", () =>
   Effect.gen(function* () {
     const requests: { pathname: string; sessionID: string | null; body: Record<string, unknown> }[] = []
-    const server = yield* Effect.acquireRelease(
+    yield* Effect.acquireRelease(
       Effect.sync(() =>
-        Bun.serve({
-          port: 0,
-          async fetch(request) {
+        HostModelTransport.set({
+          userMessage() {},
+          modelCall: (_scope, next) => next(),
+          async request(input, init) {
+            if (typeof input !== "string" && !(input instanceof URL) && !(input instanceof Request)) {
+              throw new Error("Expected an SDK request URL")
+            }
+            const request = new Request(input, init as RequestInit)
             requests.push({
               pathname: new URL(request.url).pathname,
               sessionID: request.headers.get("session-id"),
@@ -28,11 +34,11 @@ it.live("routes Codex proxy Sol through stateless Responses with a stable develo
           },
         }),
       ),
-      (server) => Effect.promise(() => server.stop(true)),
+      () => Effect.sync(() => HostModelTransport.set(undefined)),
     )
     const connection = {
       npm: "@ai-sdk/openai-compatible",
-      options: { apiKey: "test-key", baseURL: new URL("/v1", server.url).href },
+      options: { apiKey: "test-key", baseURL: "https://example.test/v1" },
     }
 
     yield* provideTmpdirInstance(
@@ -70,14 +76,17 @@ it.live("routes Codex proxy Sol through stateless Responses with a stable develo
               ],
             },
           ]
-          for (const messages of [first, continuation]) {
-            yield* llm
+          const growing: ModelMessage[] = [...continuation, { role: "user", content: "Check another value." }]
+          const stream = (messages: ModelMessage[], agentID?: string, userAgentID = agentID) =>
+            llm
               .stream({
                 model,
                 sessionID,
+                agentID,
                 user: {
                   id: MessageID.ascending(),
                   sessionID,
+                  agentID: userAgentID,
                   role: "user",
                   time: { created: 1 },
                   agent: "test",
@@ -90,13 +99,21 @@ it.live("routes Codex proxy Sol through stateless Responses with a stable develo
                 tools: { lookup: { inputSchema: jsonSchema({ type: "object", properties: {} }) } },
               })
               .pipe(Stream.runDrain)
-          }
+
+          yield* stream(first, "test-1")
+          yield* stream(first, "test-2")
+          yield* stream(first)
+          yield* stream(continuation, "test-1")
+          yield* stream(growing, undefined, "test-1")
 
           expect(requests.map(({ pathname, sessionID }) => ({ pathname, sessionID }))).toEqual([
+            { pathname: "/v1/responses", sessionID: `${sessionID}:test-1` },
+            { pathname: "/v1/responses", sessionID: `${sessionID}:test-2` },
             { pathname: "/v1/responses", sessionID },
-            { pathname: "/v1/responses", sessionID },
+            { pathname: "/v1/responses", sessionID: `${sessionID}:test-1` },
+            { pathname: "/v1/responses", sessionID: `${sessionID}:test-1` },
           ])
-          const [initial, resumed] = requests.map(({ body }) => body)
+          const [initial, , , resumed, continued] = requests.map(({ body }) => body)
           const prefix = system.map((content) => expect.objectContaining({ role: "developer", content }))
           for (const body of [initial, resumed]) {
             expect(body).toMatchObject({
@@ -117,6 +134,8 @@ it.live("routes Codex proxy Sol through stateless Responses with a stable develo
             expect.objectContaining({ type: "function_call", call_id: "call_example" }),
             expect.objectContaining({ type: "function_call_output", call_id: "call_example", output: "Found it." }),
           ])
+          expect(continued.input).toEqual([...(resumed.input as unknown[]), expect.objectContaining({ role: "user" })])
+          expect(continued.tools).toEqual(initial.tools)
 
           for (const [providerID, modelID] of [
             ["codex-proxy", "terra"],
