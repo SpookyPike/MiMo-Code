@@ -119,6 +119,13 @@ describe("model declaration ANDs the model gate with the adapter gate", () => {
     expect(ModelCapability.modelDeclaration(subject, "audio").support).toBe("supported")
   })
 
+  test("Astra audio requires the audio-capable Responses SDK and declared input", () => {
+    const subject = model({ id: "gpt-6.3-astra", npm: "@ai-sdk/openai@3.0.149", audio: true })
+    expect(ModelCapability.rejectionFor(subject, [AUDIO_WAV])).toBeUndefined()
+    expect(ModelCapability.rejectionFor(subject, [{ ...AUDIO_WAV, mimeType: "audio/flac" }])?.kind).toBe("mime-unsupported")
+    expect(ModelCapability.modelDeclaration(model({ id: "gpt-6.3-astra", npm: "@ai-sdk/openai", audio: true }), "audio").support).toBe("unknown")
+  })
+
   test("model declares audio but adapter cannot carry it → unsupported", () => {
     const subject = model({ id: "claude", npm: "@ai-sdk/anthropic", audio: true })
     expect(ModelCapability.modelDeclaration(subject, "audio").support).toBe("unsupported")
