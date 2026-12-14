@@ -1,6 +1,6 @@
 ---
 feature: semindex-meta-cache
-status: in-progress
+status: delivered
 updated: 2026-12-14
 source: feat/semindex-meta-cache
 ---
@@ -8,7 +8,25 @@ source: feat/semindex-meta-cache
 # semindex: row-addressable metadata cache
 
 ## Report
-[Not finalized yet]
+
+**What was built** — chunk metadata is now read on demand. Each row lives as its own
+JSON document in one blob beside an int64 offset table, with uint32 columns for
+`kind`/`time`/`source`/`path`, so a search parses only the rows it returns and filters
+never touch a row at all. The cache is derived state in
+`~/.local/share/semindex/.meta-cache/<corpus>/<generation>/`, keyed by the generation
+name; the sealed generation and its JSON remain the source of truth. `load()` is
+unchanged for `update`, `build`, `pages` and `dedup`.
+
+**Verification** — `test_semindex.py` passes three groups: the original pre-filter
+checks, the metadata-cache checks, and a generation-validation group. 0 row
+mismatches over 190,210 rows across all three corpora; 6-7 filter combinations per
+corpus rank identically through `MetaIndex` and `search_mask`; `search memory`,
+`search traj`, `search lit`, `search all` and the helper are byte-identical to the
+pre-change implementation. Four concurrent searches on a cold cache return identical
+hits and leave a valid cache. A deleted column is detected and rebuilt on the next
+call; an unreadable cache falls back to the JSON with a stderr note and identical
+results. `search all` 0.54 s -> 0.31 s, `search traj` 0.39 s -> 0.31 s, helper
+0.35 s -> 0.20 s; cache-hit metadata load `traj` 145.6 ms -> 2.6 ms.
 
 ## [S1] Problem
 
@@ -51,7 +69,8 @@ Measured on `traj`: load 0.1 ms, source filter 0.24 ms, 8 rows 0.13 ms.
 
 ### [S2.2] The cache never becomes the source of truth
 
-The generation directory is immutable, sealed read-only, and named by content, so
+The generation directory is immutable, sealed read-only, and named by a fresh UUID
+per publication (`uuid.uuid4().hex`), so
 the cache lives outside it at `~/.local/share/semindex/.meta-cache/<corpus>/<generation>/`
 and is keyed by that name. A republished generation gets a new name and therefore a
 new cache directory; no invalidation logic is needed. `ready.json` records
@@ -113,6 +132,18 @@ the JSON with a stderr note and identical results.
 mask equivalence, the source filter and the incomplete-cache rebuild.
 
 ## Journey log
+
+- Independent review (strata/qwen4-35b-a3b, 2026-12-14) found one Major: `search_index`
+  reaches the vectors without `load()`, so the fast path silently dropped `load()`'s
+  dtype/shape check, the manifest protocol check and the sealed size/writability
+  checks. Fixed by extracting `validate_generation` and calling it from both paths;
+  `validation_checks` now pins it.
+- The review also caught that this document claimed the generation is "named by
+  content" when the writer uses `uuid.uuid4().hex`. The design still holds (a fresh
+  name per publication, `meta_size` as the backstop), but the stated reason was false.
+- The test fixture gave every row a `path`, so "a chunk with no path must not satisfy
+  a prefix" was only covered by production data, not by the committed check. Every
+  eleventh fixture row now has no path.
 
 - The first hypothesis was "switch vectors to mmap". Measurement killed it: `load()`
   already uses `mmap_mode="r"` and maps in 0.2 ms. The cost was metadata, not vectors.

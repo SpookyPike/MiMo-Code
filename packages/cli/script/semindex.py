@@ -511,6 +511,45 @@ def load_texts(corpus: str, pinned: tuple[Path, Path, Path] | None = None,
     raise ValueError("body blob unavailable")
 
 
+def validate_generation(corpus: str, vector_path: Path, meta_path: Path, manifest_path: Path,
+                        vectors: np.ndarray, rows: int) -> None:
+    """The guards every read of a generation must pass, cached or parsed.
+
+    `search_index` reaches the vectors without going through `load()`, so this stands
+    on its own: a tampered, truncated, writable or protocol-mismatched generation has
+    to raise on the fast path exactly as it does on the slow one.
+    """
+    if vectors.dtype != np.float32 or vectors.ndim != 2 or vectors.shape != (rows, 768):
+        raise ValueError("index shape or dtype mismatch")
+    if not manifest_path.exists():
+        return
+    manifest = json.loads(manifest_path.read_text())
+    if manifest.get("semantic_protocol") != 1:
+        return
+    if (manifest.get("model") != MODEL or manifest.get("dimension") != 768 or
+        manifest.get("dtype") != "float32" or manifest.get("normalization") != "l2" or
+        manifest.get("document_prefix") != "title-text-v1" or
+        manifest.get("query_prefix") != "task-search-v1" or
+        manifest.get("chunker") != "semindex-chars-1200-150-v1"):
+        raise ValueError("index protocol mismatch")
+    sealed = [vector_path, meta_path]
+    sealed += [p for p in (vector_path.parent / f"{corpus}.text",
+                           vector_path.parent / f"{corpus}.text.npy") if p.exists()]
+    for path in sealed:
+        expected = manifest.get("file_stats", {}).get(path.name, {})
+        actual = path.stat()
+        # Identity is content, not the inode. A copy, a restore or a chmod
+        # changes inode, ctime and mtime without touching a byte, and keying
+        # on them freezes the corpus for good: every later run reads a
+        # generation whose recorded stats can never match again, so no run
+        # can ever publish a fresh one. Size still catches truncation or a
+        # foreign file, and a writable file still means "not sealed".
+        if expected.get("size") is not None and expected["size"] != actual.st_size:
+            raise ValueError(f"generation file size changed: {path.name} {expected['size']} != {actual.st_size}")
+        if actual.st_mode & 0o222:
+            raise ValueError(f"generation file is writable: {path.name} {oct(actual.st_mode & 0o777)}")
+
+
 def load(corpus: str, pinned: tuple[Path, Path, Path] | None = None,
          flat: bool = False, with_text: bool = False) -> tuple[np.ndarray, list[dict]]:
     vector_path, meta_path, manifest_path = pinned if pinned else paths(corpus, flat)
@@ -518,33 +557,7 @@ def load(corpus: str, pinned: tuple[Path, Path, Path] | None = None,
         raise SystemExit(f"no index for {corpus}; run: semindex build {corpus}")
     # mmap keeps a 324 MB trajectory matrix out of the heap; nothing writes through it.
     vectors, meta = np.load(vector_path, allow_pickle=False, mmap_mode="r"), loads(meta_path.read_bytes())
-    if vectors.dtype != np.float32 or vectors.ndim != 2 or vectors.shape != (len(meta), 768):
-        raise ValueError("index shape or dtype mismatch")
-    if manifest_path.exists():
-        manifest = json.loads(manifest_path.read_text())
-        if manifest.get("semantic_protocol") == 1:
-            if (manifest.get("model") != MODEL or manifest.get("dimension") != 768 or
-                manifest.get("dtype") != "float32" or manifest.get("normalization") != "l2" or
-                manifest.get("document_prefix") != "title-text-v1" or
-                manifest.get("query_prefix") != "task-search-v1" or
-                manifest.get("chunker") != "semindex-chars-1200-150-v1"):
-                raise ValueError("index protocol mismatch")
-            sealed = [vector_path, meta_path]
-            sealed += [p for p in (vector_path.parent / f"{corpus}.text",
-                                   vector_path.parent / f"{corpus}.text.npy") if p.exists()]
-            for path in sealed:
-                expected = manifest.get("file_stats", {}).get(path.name, {})
-                actual = path.stat()
-                # Identity is content, not the inode. A copy, a restore or a chmod
-                # changes inode, ctime and mtime without touching a byte, and keying
-                # on them freezes the corpus for good: every later run reads a
-                # generation whose recorded stats can never match again, so no run
-                # can ever publish a fresh one. Size still catches truncation or a
-                # foreign file, and a writable file still means "not sealed".
-                if expected.get("size") is not None and expected["size"] != actual.st_size:
-                    raise ValueError(f"generation file size changed: {path.name} {expected['size']} != {actual.st_size}")
-                if actual.st_mode & 0o222:
-                    raise ValueError(f"generation file is writable: {path.name} {oct(actual.st_mode & 0o777)}")
+    validate_generation(corpus, vector_path, meta_path, manifest_path, vectors, len(meta))
     if with_text:
         bodies = load_texts(corpus, pinned, flat)
         if bodies is not None:
@@ -738,12 +751,15 @@ def search_index(corpus: str, flat: bool = False) -> tuple[np.ndarray, "MetaInde
     Falls back to the whole parsed metadata when the cache cannot be built or read,
     so a cache failure costs speed and never correctness.
     """
-    vector_path, meta_path, _manifest = paths(corpus, flat)
+    vector_path, meta_path, manifest_path = paths(corpus, flat)
     if not vector_path.exists():
         raise SystemExit(f"no index for {corpus}; run: semindex build {corpus}")
     vectors = np.load(vector_path, allow_pickle=False, mmap_mode="r")
     meta = cached_meta(corpus, vector_path, meta_path, expected=len(vectors))
-    return (vectors, meta) if meta is not None else load(corpus, flat=flat)
+    if meta is None:
+        return load(corpus, flat=flat)
+    validate_generation(corpus, vector_path, meta_path, manifest_path, vectors, len(meta))
+    return vectors, meta
 
 
 def meta_row(meta, index: int) -> dict:

@@ -24,14 +24,15 @@ def corpus(count: int = 200):
     vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
     meta = []
     for index in range(count):
-        meta.append(
-            {
-                "kind": "pdf" if index % 2 else "doc",
-                "path": f"/lit/{'pdfs' if index % 2 else 'notes'}/{index}.pdf",
-                # Every fifth chunk carries no timestamp: `since` must not exclude it.
-                "time": 0 if index % 5 == 0 else 1000 + index,
-            }
-        )
+        row = {
+            "kind": "pdf" if index % 2 else "doc",
+            # Every fifth chunk carries no timestamp: `since` must not exclude it.
+            "time": 0 if index % 5 == 0 else 1000 + index,
+        }
+        # Every eleventh chunk carries no path: a prefix filter must not match it.
+        if index % 11:
+            row["path"] = f"/lit/{'pdfs' if index % 2 else 'notes'}/{index}.pdf"
+        meta.append(row)
     return vectors, meta
 
 
@@ -88,6 +89,70 @@ def meta_cache_checks() -> None:
         shutil.rmtree(root, ignore_errors=True)
 
 
+def validation_checks() -> None:
+    """A generation must be checked the same way whichever path reaches its vectors.
+
+    `search_index` skips `load()`, so `validate_generation` has to reject a truncated,
+    writable or protocol-mismatched generation on its own -- otherwise the fast path
+    searches silently where the slow path raises.
+    """
+    import shutil
+    import tempfile
+
+    root = pathlib.Path(tempfile.mkdtemp())
+    try:
+        vectors, meta = corpus(30)
+        vector_path, meta_path = root / "memory.npy", root / "memory.json"
+        manifest_path = root / "memory.manifest.json"
+        np.save(vector_path, vectors)
+        meta_path.write_text(semindex.dumps(meta))
+        manifest = {
+            "semantic_protocol": 1,
+            "model": semindex.MODEL,
+            "dimension": 768,
+            "dtype": "float32",
+            "normalization": "l2",
+            "document_prefix": "title-text-v1",
+            "query_prefix": "task-search-v1",
+            "chunker": "semindex-chars-1200-150-v1",
+            "file_stats": {p.name: {"size": p.stat().st_size} for p in (vector_path, meta_path)},
+        }
+        manifest_path.write_text(semindex.dumps(manifest))
+        for path in (vector_path, meta_path):
+            path.chmod(0o400)
+
+        loaded = np.load(vector_path, allow_pickle=False, mmap_mode="r")
+        semindex.validate_generation("memory", vector_path, meta_path, manifest_path, loaded, len(meta))
+
+        def rejects(label: str) -> None:
+            try:
+                semindex.validate_generation("memory", vector_path, meta_path, manifest_path, loaded, len(meta))
+            except ValueError:
+                return
+            raise AssertionError(f"validate_generation accepted a {label} generation")
+
+        meta_path.chmod(0o644)
+        rejects("writable")
+        meta_path.chmod(0o400)
+
+        manifest["model"] = "some-other-model"
+        manifest_path.write_text(semindex.dumps(manifest))
+        rejects("protocol-mismatched")
+        manifest["model"] = semindex.MODEL
+        manifest_path.write_text(semindex.dumps(manifest))
+
+        rejects_wrong_rows = None
+        try:
+            semindex.validate_generation("memory", vector_path, meta_path, manifest_path, loaded, len(meta) - 1)
+        except ValueError as error:
+            rejects_wrong_rows = str(error)
+        assert rejects_wrong_rows == "index shape or dtype mismatch", rejects_wrong_rows
+    finally:
+        for path in root.iterdir():
+            path.chmod(0o600)
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main() -> None:
     vectors, meta = corpus()
     query = vectors[3].copy()
@@ -132,7 +197,8 @@ def main() -> None:
 
     print("semindex pre-filter checks passed")
     meta_cache_checks()
-    print("semindex metadata cache checks passed")
+    validation_checks()
+    print("semindex metadata cache and generation validation checks passed")
 
 
 if __name__ == "__main__":
