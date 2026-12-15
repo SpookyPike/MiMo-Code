@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Run a check once, retain its raw output, and optionally filter its display."""
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+SELF = str(Path(__file__).resolve())
+RTK = Path.home() / '.local/bin/rtk'
+FILTER_LIMIT = 8 * 1024 * 1024
+INLINE_LIMIT = 64 * 1024
+DETAIL_LINES = 12
+ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
+BUN_FAIL = re.compile(r'^\(fail\) (.+?)(?: \[(.+)\])?\s*$')
+BUN_AT = re.compile(r'^\s*at\s+.*?(\(?\S+:\d+:\d+\)?)\s*$')
+BUN_SNIPPET = re.compile(r'^\s*\d+\s*\|')
+BUN_CARET = re.compile(r'^\s*\^+\s*$')
+BUN_HEADER = re.compile(r'^\S+\.(?:ts|tsx|js|jsx|mts|cts|mjs|cjs):$')
+BUN_RULE = re.compile(r'^\s*-{5,}\s*$')
+BUN_RAN = re.compile(r'^Ran (\d+) tests? across (\d+) files?\.(?: \[(.+)\])?$')
+BUN_COUNT = re.compile(r'^(\d+) (pass|fail|error)$')
+BUN_EXPECTS = re.compile(r'^(\d+) expect\(\) calls$')
+
+
+def choose_filter(argv):
+    """Select only known check/status formats; leave structured evidence intact."""
+    if not argv:
+        return None
+    if any(arg in {'--watch', '-w', '--fix', '--fix-only', '--write', '--pdb',
+                   '--trace', '--verbose', '-v', '-vv', '-vvv', '--full-trace',
+                   '--json', '--xml', '--csv', '--sarif', '--porcelain', '-z'}
+           or arg.startswith(('--porcelain=', '--output-format=', '--reporter=',
+                              '--format=', '--pretty=', '--tb=long')) for arg in argv):
+        return None
+    name, args = Path(argv[0]).name, argv[1:]
+    if name in {'python', 'python3'} and args[:2] == ['-m', 'pytest']:
+        return choose_filter(['pytest', *args[2:]])
+    if name == 'pytest':
+        return 'pytest'
+    if name == 'mypy':
+        return 'mypy'
+    if name in {'tsc', 'tsgo'} and '--noEmit' in args:
+        return 'tsc'
+    if name == 'vitest' and args[:1] == ['run']:
+        return 'vitest'
+    if name == 'bun' and args[:1] == ['test']:
+        return 'bun-test'
+    if name == 'cargo' and args[:1] == ['test']:
+        return 'cargo-test'
+    if name == 'go' and args[:1] == ['test']:
+        return 'go-test'
+    if name == 'ctest':
+        return 'ctest'
+    if name == 'ruff' and args[:1] == ['check']:
+        return 'ruff-check'
+    if name == 'ruff' and args[:1] == ['format'] and '--check' in args:
+        return 'ruff-format'
+    if name == 'git' and args[:1] == ['status']:
+        return 'git-status'
+    if name == 'git' and args[:1] == ['log'] and not any(
+        a in {'-p', '-u', '--patch', '--stat', '--numstat', '--raw', '--name-only',
+              '--name-status', '--oneline'} or a.startswith('--pretty') for a in args
+    ):
+        return 'git-log'
+    # Keep the original environment manager and argv. This selects a display
+    # format only; it does not replace uv, npx, or the executable they invoke.
+    if name == 'uv' and args[:1] == ['run']:
+        for index, arg in enumerate(args[1:], 1):
+            if Path(arg).name in {'pytest', 'mypy', 'ruff'}:
+                return choose_filter(args[index:])
+    if name in {'npx', 'bunx'} and args and not args[0].startswith('-'):
+        return choose_filter(args)
+    return None
+
+
+def rewrite(command):
+    # Shell expansion, redirection, chaining, globbing, comments and assignments
+    # stay with MiMo's original shell. Re-serializing those would change semantics.
+    if not RTK.is_file() or os.environ.get('MIMOCODE_RTK') == '0':
+        return command
+    if len(command) > 16000 or re.search(r'[;&|<>`$\\\n\r*?\[\]{}~()#]', command):
+        return command
+    try:
+        argv = shlex.split(command, posix=True)
+    except ValueError:
+        return command
+    # Every check/status format the helper knows is rewritten: the raw output is
+    # kept on disk and the model reads the filtered view (or the raw output when
+    # the filter cannot make it smaller). Shell constructs never reach here.
+    if choose_filter(argv) is None:
+        return command
+    return shlex.join([SELF, '--', *argv])
+
+
+def filter_bun_test(text, cwd=None):
+    """Compact bun test output to a summary line plus one entry per failure.
+
+    rtk has no bun-test filter, so this runs in-process. Returns None when the
+    output does not carry bun's summary block, leaving the raw output in place.
+    """
+    lines = [ANSI.sub('', line).rstrip('\r') for line in text.splitlines()]
+    ran, summary = None, None
+    for index in range(len(lines) - 1, -1, -1):
+        match = BUN_RAN.match(lines[index].strip())
+        if match:
+            ran, summary = (int(match.group(1)), int(match.group(2)), match.group(3)), index
+            break
+    if ran is None:
+        return None
+    stats = {}
+    for line in lines[max(0, summary - 6):summary]:
+        stripped = line.strip()
+        match = BUN_COUNT.match(stripped)
+        if match:
+            stats[match.group(2)] = int(match.group(1))
+        match = BUN_EXPECTS.match(stripped)
+        if match:
+            stats['expects'] = int(match.group(1))
+    if 'pass' not in stats:
+        return None
+
+    headers = [i for i, line in enumerate(lines) if BUN_HEADER.match(line.strip())]
+    failures, previous = [], -1
+    for index, raw in enumerate(lines):
+        match = BUN_FAIL.match(raw.strip())
+        if not match:
+            continue
+        start = 0
+        for header in headers:
+            if header < index:
+                start = header + 1
+        start = max(start, previous + 1)
+        location, details = None, []
+        for block_line in lines[start:index]:
+            stripped = block_line.strip()
+            if (not stripped or BUN_SNIPPET.match(block_line) or BUN_CARET.match(block_line)
+                    or BUN_HEADER.match(stripped) or BUN_RULE.match(block_line)):
+                continue
+            at = BUN_AT.match(block_line)
+            if at:
+                location = at.group(1).strip('()')
+                continue
+            details.append(stripped)
+        for offset, detail in enumerate(details):
+            if detail.startswith('error:'):
+                details = details[offset:]
+                break
+        failures.append((match.group(1).strip(), match.group(2), location, details))
+        previous = index
+    if not failures and stats.get('fail'):
+        details = [line.strip() for line in lines[:summary]
+                   if line.strip() and not BUN_SNIPPET.match(line) and not BUN_CARET.match(line)
+                   and not BUN_RULE.match(line) and not BUN_HEADER.match(line.strip())
+                   and (line.strip().startswith('error:') or line.strip().startswith('at ')
+                        or line.strip().startswith('# Unhandled'))]
+        if details:
+            failures.append(('unhandled error', None, None, details))
+
+    head = f"bun test: {stats.get('pass', 0)} pass, {stats.get('fail', 0)} fail"
+    if stats.get('error'):
+        head += f", {stats['error']} error"
+    if stats.get('expects') is not None:
+        head += f", {stats['expects']} expect() calls"
+    counts = f"Ran {ran[0]} test{'s' if ran[0] != 1 else ''} across {ran[1]} file{'s' if ran[1] != 1 else ''}"
+    if ran[2]:
+        counts += f" [{ran[2]}]"
+    out = [f'{head} - {counts}']
+    if failures:
+        out += ['', 'Failures:']
+        for number, (name, duration, location, details) in enumerate(failures, 1):
+            if location and cwd:
+                prefix = cwd.rstrip('/') + '/'
+                if location.startswith(prefix):
+                    location = location[len(prefix):]
+            label = f'{number}. [FAIL] {name}'
+            if location:
+                label += f' ({location})'
+            if duration:
+                label += f' [{duration}]'
+            out.append(label)
+            for detail in details[:DETAIL_LINES]:
+                out.append('   ' + detail)
+            if len(details) > DETAIL_LINES:
+                out.append(f'   ... {len(details) - DETAIL_LINES} more lines in raw log')
+    return '\n'.join(out) + '\n'
+
+
+def write_preview(path, content=None, raw=False):
+    size = path.stat().st_size if content is None else len(content)
+    if content is None:
+        with path.open('rb') as stream:
+            if raw or size <= INLINE_LIMIT:
+                while chunk := stream.read(INLINE_LIMIT):
+                    sys.stdout.buffer.write(chunk)
+                return size
+            head = stream.read(INLINE_LIMIT // 2)
+            stream.seek(-INLINE_LIMIT // 2, os.SEEK_END)
+            tail = stream.read()
+    elif size <= INLINE_LIMIT or raw:
+        sys.stdout.buffer.write(content)
+        return size
+    else:
+        head, tail = content[:INLINE_LIMIT // 2], content[-INLINE_LIMIT // 2:]
+    marker = f'\n[Display abbreviated; complete raw output: {path}]\n'.encode()
+    sys.stdout.buffer.write(head + marker + tail)
+    return len(head) + len(marker) + len(tail)
+
+
+def run(argv, raw=False, timeout=None):
+    root = Path(os.environ.get('MIMOCODE_CHECK_LOG_DIR',
+                               str(Path.home() / '.local/state/mimocode/checks')))
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stem = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:10]
+    logfile, metadata = root / (stem + '.log'), root / (stem + '.json')
+    started = time.monotonic()
+    timed_out = False
+    signalled = None
+    with logfile.open('xb') as log:
+        logfile.chmod(0o600)
+        try:
+            child = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT,
+                                     start_new_session=True)
+        except OSError as error:
+            log.write((str(error) + '\n').encode())
+            code = 127 if isinstance(error, FileNotFoundError) else 126
+        else:
+            def forward(sig, _frame):
+                nonlocal signalled
+                signalled = sig
+                try:
+                    os.killpg(child.pid, sig)
+                except ProcessLookupError:
+                    pass
+            previous = {sig: signal.signal(sig, forward)
+                        for sig in (signal.SIGINT, signal.SIGTERM)}
+            try:
+                code = child.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                try:
+                    os.killpg(child.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    child.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    child.wait()
+                code = 124
+            finally:
+                for sig, handler in previous.items():
+                    signal.signal(sig, handler)
+            if signalled:
+                code = 128 + signalled
+            elif code < 0:
+                code = 128 - code
+    selected = None if raw or os.environ.get('MIMOCODE_RTK') == '0' else choose_filter(argv)
+    filtered, filter_status = None, 'unfiltered'
+    original_size = logfile.stat().st_size
+    if selected == 'bun-test' and original_size <= FILTER_LIMIT:
+        try:
+            compact = filter_bun_test(logfile.read_bytes().decode('utf-8', 'replace'), os.getcwd())
+        except OSError:
+            compact = None
+        if compact and len(compact.encode()) < original_size:
+            filtered, filter_status = compact.encode(), 'filtered'
+        else:
+            filter_status = 'raw-fallback'
+    elif selected and RTK.is_file() and original_size <= FILTER_LIMIT:
+        original = logfile.read_bytes()
+        try:
+            result = subprocess.run([str(RTK), 'pipe', '--filter', selected],
+                                    input=original, capture_output=True, timeout=10)
+            if result.returncode == 0 and result.stdout.strip() and len(result.stdout) < len(original):
+                filtered, filter_status = result.stdout, 'filtered'
+            else:
+                filter_status = 'raw-fallback'
+        except (OSError, subprocess.TimeoutExpired):
+            filter_status = 'raw-fallback'
+    displayed = write_preview(logfile, filtered, raw)
+    sys.stdout.buffer.flush()
+    summary = f'\n[mimo-check] exit={code}; {filter_status}; log={logfile}\n'
+    record = dict(argv=argv, cwd=os.getcwd(), exit_code=code, timed_out=timed_out,
+                  seconds=round(time.monotonic() - started, 3), raw_log=str(logfile),
+                  raw_bytes=original_size, displayed_stdout_bytes=displayed,
+                  displayed_bytes=displayed + len(summary.encode()),
+                  filter=selected, filter_status=filter_status)
+    metadata.write_text(json.dumps(record, indent=2) + '\n')
+    metadata.chmod(0o600)
+    sys.stderr.write(summary)
+    return code
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--rewrite', metavar='SHELL_COMMAND', help='Print a safe hook rewrite, or the original')
+    parser.add_argument('--raw', action='store_true', help='Display the complete output without filtering')
+    parser.add_argument('--timeout', type=float, help='Maximum command duration in seconds; timeout exits 124')
+    parser.add_argument('command', nargs=argparse.REMAINDER, help='-- program arguments... (no shell evaluation)')
+    args = parser.parse_args()
+    if args.rewrite is not None:
+        print(rewrite(args.rewrite))
+        return 0
+    if args.timeout is not None and args.timeout <= 0:
+        parser.error('--timeout must be positive')
+    command = args.command[1:] if args.command[:1] == ['--'] else args.command
+    if not command:
+        parser.error('supply -- program arguments...')
+    return run(command, args.raw, args.timeout)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
