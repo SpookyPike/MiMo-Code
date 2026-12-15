@@ -952,6 +952,8 @@ export const layer = Layer.effect(
       agentID?: string
       agent: string
       model: { providerID: string; id: string }
+      /** false skips the bounded wait for an in-flight fresher checkpoint. */
+      waitForWriter?: boolean
     }) {
       const hasCP = yield* checkpoint
         .hasCheckpoint(input.sessionID)
@@ -970,6 +972,7 @@ export const layer = Layer.effect(
           agentID: input.agentID,
           agent: input.agent,
           model: { providerID: input.model.providerID, modelID: input.model.id },
+          waitForWriter: input.waitForWriter,
         })
         .pipe(Effect.catch(() => Effect.succeed(false)))
 
@@ -985,16 +988,23 @@ export const layer = Layer.effect(
     // MANUAL: 5 min, matching waitForWriter's internal bound (i.e. unchanged
     // behaviour). A human just typed /rebuild and is watching a spinner.
     //
-    // AUTO: 3 min. The auto path fires mid-turn WITHOUT being asked, so the
-    // stall is unsolicited and must not be as generous as the manual one.
-    // 180s is exactly the top of the 60-180s band the writer documents for
-    // itself (checkpoint.ts:981), so it admits every writer that behaves as
-    // designed while refusing to hold an unrequested turn for the extra two
-    // minutes a watching human would tolerate. Abandoning the wait does not
-    // cancel the writer — it keeps running detached — so a bound that is too
-    // tight costs one degraded turn, not the checkpoint itself.
+    // AUTO: 3 min. Used by the provider-signalled overflow backstop; the normal
+    // pre-call token-threshold trigger passes `waitForWriter: false` and does
+    // not wait at all (the writer runs in the background while the turn
+    // proceeds). The provider rejected the request, so this path still waits
+    // (and falls back to compaction on failure) rather than looping on it.
+    // Abandoning the wait does not cancel the writer — it keeps running
+    // detached — so a bound that is too tight costs one degraded turn, not the
+    // checkpoint itself.
     const MANUAL_WRITER_WAIT_MS = 300_000
     const AUTO_WRITER_WAIT_MS = 180_000
+
+    // Sessions whose non-blocking auto rebuild started (or found running) a
+    // checkpoint writer. A later call with no writer running and still no
+    // usable checkpoint means that writer settled without publishing → genuine
+    // failure (allows compaction), instead of spawning another writer every
+    // loop iteration. Cleared on rebuild or on that failure verdict.
+    const nonblockingWriterAttempts = new Set<SessionID>()
 
     /**
      * Outcome of a rebuild attempt that is allowed to WRITE a checkpoint first.
@@ -1008,7 +1018,8 @@ export const layer = Layer.effect(
      *
      * - "rebuilt"       a boundary was inserted; context is freed.
      * - "writer-failed" there was no checkpoint, so a writer WAS STARTED AND
-     *                   AWAITED here (bounded by `writerWaitMs`), and it then
+     *                   AWAITED here (bounded by `writerWaitMs`; or could not be
+     *                   started at all in non-blocking mode), and it then
      *                   failed / never ran / the bound expired. This is the ONLY
      *                   state in which a caller may fall back to compaction.
      * - "insert-failed" a checkpoint DOES exist but the boundary insert still
@@ -1021,8 +1032,19 @@ export const layer = Layer.effect(
      * - "checkpoint-off" nothing was attempted because checkpointing is
      *                   explicitly disabled. Callers may compact and must name
      *                   the switch rather than reporting a writer failure.
+     * - "writer-pending" non-blocking mode only: a writer was started (or was
+     *                   already running) in the background and the caller does
+     *                   NOT wait. Not a failure — callers must neither compact
+     *                   nor rebuild this iteration; a later iteration rebuilds
+     *                   once the checkpoint publishes.
      */
-    type RebuildAttempt = "rebuilt" | "writer-failed" | "insert-failed" | "memory-write-off" | "checkpoint-off"
+    type RebuildAttempt =
+      | "rebuilt"
+      | "writer-failed"
+      | "writer-pending"
+      | "insert-failed"
+      | "memory-write-off"
+      | "checkpoint-off"
 
     // The single place that decides whether a rebuild may degrade to
     // compaction. Every caller — both auto context-overflow sites and the
@@ -1046,6 +1068,12 @@ export const layer = Layer.effect(
       writerWaitMs: number
       /** Run once, immediately before the wait begins, to explain the stall. */
       onWaitingForWriter?: Effect.Effect<void>
+      /**
+       * Default true. false = non-blocking: start the writer if needed but do
+       * not await it ("writer-pending"), and do not wait for a fresher
+       * in-flight checkpoint when rebuilding from an existing one.
+       */
+      waitForWriter?: boolean
     }) {
       if (Flag.MIMOCODE_DISABLE_CHECKPOINT) return "checkpoint-off" as const
 
@@ -1070,8 +1098,10 @@ export const layer = Layer.effect(
       if (!isMemoryWriteEnabled(yield* config.get())) return "memory-write-off" as const
 
       // 1. Whatever is already on disk.
-      if (yield* rebuildFromCheckpoint(input).pipe(Effect.catch(() => Effect.succeed(false))))
+      if (yield* rebuildFromCheckpoint(input).pipe(Effect.catch(() => Effect.succeed(false)))) {
+        nonblockingWriterAttempts.delete(input.sessionID)
         return "rebuilt" as const
+      }
 
       // 2. Distinguish "nothing to rebuild from" (may compact) from "checkpoint
       //    present but the insert failed" (must not compact).
@@ -1112,17 +1142,36 @@ export const layer = Layer.effect(
       const writerRunning = yield* checkpoint
         .isWriterRunning(input.sessionID)
         .pipe(Effect.catch(() => Effect.succeed(false)))
+      // Non-blocking mode: did an earlier non-blocking attempt already wait on
+      // a writer that has since settled without publishing?
+      const nonblocking = input.waitForWriter === false
+      const priorAttemptFailed = nonblocking && !writerRunning && nonblockingWriterAttempts.has(input.sessionID)
+      if (priorAttemptFailed) {
+        nonblockingWriterAttempts.delete(input.sessionID)
+        return "writer-failed" as const
+      }
+      let startResult: "started" | "queued" | "skipped" = "skipped"
       if (!writerRunning) {
         // promptOps is declared in TryStartCheckpointWriterInput but never read
         // by the writer (it spawns as a subagent via spawnRef), so a stub
         // suffices.
-        yield* checkpoint
+        startResult = yield* checkpoint
           .tryStartCheckpointWriter({
             sessionID: input.sessionID,
             model: { providerID: input.model.providerID, modelID: input.model.id },
             promptOps: {} as never,
           })
           .pipe(Effect.catch(() => Effect.succeed<"started" | "queued" | "skipped">("skipped")))
+      }
+
+      // Non-blocking mode: the turn must not stall on the writer. A writer that
+      // was started (or is already running) stays in the background; the caller
+      // proceeds and a later iteration re-checks. Only a writer that could not
+      // be started at all is a genuine failure (allows compaction).
+      if (nonblocking) {
+        if (!writerRunning && startResult === "skipped") return "writer-failed" as const
+        nonblockingWriterAttempts.add(input.sessionID)
+        return "writer-pending" as const
       }
 
       if (input.onWaitingForWriter) yield* input.onWaitingForWriter
@@ -1136,8 +1185,10 @@ export const layer = Layer.effect(
       if (writerOutcome !== "success") return "writer-failed" as const
 
       // 4. Writer wrote a checkpoint — rebuild from it.
-      if (yield* rebuildFromCheckpoint(input).pipe(Effect.catch(() => Effect.succeed(false))))
+      if (yield* rebuildFromCheckpoint(input).pipe(Effect.catch(() => Effect.succeed(false)))) {
+        nonblockingWriterAttempts.delete(input.sessionID)
         return "rebuilt" as const
+      }
       return "insert-failed" as const
     })
 
@@ -5907,6 +5958,11 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               agent: lastUser.agent,
               model: { providerID: model.providerID, id: model.id },
               writerWaitMs: AUTO_WRITER_WAIT_MS,
+              // Token-threshold trigger runs BEFORE the model call, so the turn
+              // must not stall on a checkpoint writer: existing checkpoint →
+              // rebuild immediately; none yet → start the writer in background
+              // and keep going. A later loop iteration rebuilds once published.
+              waitForWriter: false,
               // The turn is mid-flight, so explain the stall: without this the
               // TUI would sit on a bare spinner for minutes with no reason.
               // F55: only main owns session status — subagent onIdle never clears it.
@@ -5957,6 +6013,10 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               continue
             }
 
+            // "writer-pending": a background writer is producing the first
+            // checkpoint; the turn proceeds instead of stalling. Next iteration
+            // re-checks and rebuilds if it published.
+            //
             // "insert-failed": a checkpoint DOES exist, so compaction is not
             // permitted here — it would amputate history we hold a usable
             // checkpoint for. Nothing freed context, so do NOT `continue` into
@@ -6737,12 +6797,15 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                   // compaction, via the same shared rebuildEnsuringCheckpoint helper
                   // the token-threshold path and manual /rebuild use — so the
                   // compaction fallback stays ONE condition, not three lookalikes.
+                  // Non-blocking like the token-threshold path: a completed turn
+                  // whose usage crossed the window must not stall on a writer.
                   const attempt2: RebuildAttempt = yield* rebuildEnsuringCheckpoint({
                     sessionID,
                     agentID: lastUser.agentID,
                     agent: lastUser.agent,
                     model: { providerID: model.providerID, id: model.id },
                     writerWaitMs: AUTO_WRITER_WAIT_MS,
+                    waitForWriter: false,
                     // F55: only main owns session status — subagent onIdle never clears it.
                     onWaitingForWriter: (!agentID || agentID === "main")
                       ? status
@@ -6753,6 +6816,12 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                   if (attempt2 === "rebuilt") {
                     skipOverflowCheck = true
                     return "continue" as const
+                  }
+                  if (attempt2 === "writer-pending") {
+                    // The reply already streamed; end this turn rather than
+                    // calling the model again. The writer finishes in the
+                    // background and a later turn rebuilds from its checkpoint.
+                    return "break" as const
                   }
 
                   // Same as above: the writer ran and failed — not "no checkpoint" —
