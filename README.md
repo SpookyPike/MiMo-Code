@@ -16,6 +16,12 @@
 
 ---
 
+> **This repository is a personal fork.** It is forked from
+> [XiaomiMiMo/MiMo-Code](https://github.com/XiaomiMiMo/MiMo-Code), itself a fork of
+> [OpenCode](https://github.com/anomalyco/opencode). See [FORK.md](./FORK.md) for what
+> changed relative to upstream: native embedding-based semantic memory, context-management
+> work, a Codex-proxy prompt-cache fix, and `harness/` — the author's agent configuration.
+
 MiMoCode is a terminal-native AI coding assistant. It can read and write code, run commands, manage Git, and use a persistent memory system to keep a deep understanding of your project across sessions while continuously improving itself.
 
 MiMoCode supports connecting to any mainstream LLM provider API.
