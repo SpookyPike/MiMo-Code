@@ -5,11 +5,15 @@ This repository is a personal fork of
 [OpenCode](https://github.com/anomalyco/opencode). Upstream's README, license and use
 restrictions still apply.
 
-- **Upstream base:** `f53b01fd` — *fix(snapshot): generate file patches with git instead of
-  jsdiff (#2902)* (2026-12-08), merged into the build branch.
-- **`main` here:** the build branch `feat/ctx-opt-integration` at `b67a8ff0` (2026-12-14)
-  plus one commit adding this file and `harness/`.
-- **Delta:** 183 commits, 219 files changed (+25,167 / −988) over upstream `main`.
+- **Upstream base:** `0f3c9de4` — *fix(session): keep per-step diff summaries stats-only and
+  bound patches (#2918)* (2026-12-15), merged into the build branch on 2026-12-15. Its
+  predecessor `044040f9` (skill modernization) and `f53b01fd` (#2902) are in the same merge.
+- **`main` here:** the build branch `feat/ctx-opt-integration` at `b67a8ff0`, merged with that
+  upstream base, plus two commits adding this file and `harness/`.
+- **Delta:** 186 commits ahead of upstream `main`, 334 files changed (+40,017 / −987).
+
+Upstream #2918 supersedes the local summary-diff cap (the `capSummaryDiffs` helper this fork
+carried); the merge takes the upstream stats-only summary and drops the cap and its test.
 
 Everything below is on top of upstream MiMoCode; none of it changes the upstream install
 flow, provider support or permissions model.
