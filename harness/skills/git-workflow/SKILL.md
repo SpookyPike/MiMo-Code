@@ -183,6 +183,7 @@ Keep the PR draft while scope is still moving. Before marking ready:
 git diff --check "origin/$BASE...HEAD"
 git diff --stat "origin/$BASE...HEAD"
 git diff "origin/$BASE...HEAD"          # self-review the actual proposed change
+git -c diff.external=difft diff "origin/$BASE...HEAD"   # optional: structural read, see §12
 python3 "$SKILL/scripts/check_commit_msg.py" --range "origin/$BASE..HEAD"
 ```
 
@@ -355,6 +356,24 @@ Before reporting a Git task complete:
 - [ ] GitHub state was re-read after the last push;
 - [ ] unrelated local work and evidence-bearing worktrees remain intact;
 - [ ] no merge is performed unless the user or repository workflow explicitly calls for it.
+
+## 12. Structural diff (difftastic)
+
+When a line diff obscures a move, rename, or re-indented block, read the same diff with
+`difft` (difftastic) — it compares syntax trees and shows a moved function as a move, not
+40 deletions plus 40 additions. Pass it per command; never write it into git config, and
+never touch the user's own `git diff`.
+
+```bash
+git -c diff.external=difft diff "origin/$BASE...HEAD"       # branch range
+git -c diff.external=difft diff --cached                     # staged self-review
+git -c diff.external=difft show --ext-diff <rev>             # show/log need --ext-diff
+difft --check-only --exit-code old new                       # script gate (both flags)
+```
+
+For agent-readable output use `--color=never --syntax-highlight=off`; add `--width <cols>`
+when wrapping splits an expression mid-line. Full reference: `reference/TOOLS.md`
+§difftastic.
 
 ## References
 
