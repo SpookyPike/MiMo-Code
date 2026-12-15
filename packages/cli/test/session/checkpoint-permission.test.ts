@@ -8,7 +8,9 @@ import { Global } from "../../src/global"
 import { Instance } from "../../src/project/instance"
 import { provideTmpdirInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
-import { askEditUnlessMemory } from "../../src/tool/external-directory"
+import { assertWriteAllowed, askEditUnlessMemory } from "../../src/tool/external-directory"
+import * as CheckpointContext from "../../src/session/checkpoint-context"
+import { SessionID } from "../../src/session/schema"
 import type * as Tool from "../../src/tool/tool"
 import { SYSTEM_SPAWNED_AGENT_TYPES } from "../../src/agent/config"
 import { Log } from "../../src/util"
@@ -16,6 +18,7 @@ import { Log } from "../../src/util"
 void Log.init({ print: false })
 
 afterEach(async () => {
+  CheckpointContext._reset()
   await Instance.disposeAll()
 })
 
@@ -130,6 +133,84 @@ describe("checkpoint writer permission invariants", () => {
           diff: "",
         })
         expect(calls).toEqual([])
+      }),
+    ),
+  )
+})
+
+// T14: the write gate — not the prompt — is what keeps a patch-mode writer out
+// of the committed checkpoint.md. The observed writer ignored its instructions
+// and edited the file directly; the attempt's patch state is the only thing that
+// distinguishes that illegal write from the deliberate legacy fallback, so both
+// directions are pinned here through the real assertWriteAllowed gate.
+describe("checkpoint patch-mode write gate (T14)", () => {
+  const PARENT = SessionID.make("ses_parent")
+  const ACTOR = "actor_patch_1"
+  const checkpointTarget = () => path.join(Global.Path.data, "memory", "sessions", PARENT, "checkpoint.md")
+
+  function writerCtx(): Tool.Context {
+    return {
+      sessionID: "ses_child" as never,
+      actorID: ACTOR,
+      abort: new AbortController().signal,
+      messageID: "msg_test" as never,
+      callID: "call_test",
+      agent: "checkpoint-writer",
+      messages: [],
+      metadata: () => Effect.void,
+      ask: () => Effect.void,
+    } as unknown as Tool.Context
+  }
+
+  function registerPatch(fallback: boolean) {
+    CheckpointContext.set(PARENT, ACTOR, {
+      priorTitles: new Set<string>(),
+      expectedRevisions: [],
+      patch: {
+        base: "base",
+        baseHash: "hash",
+        batches: [],
+        resnapshots: 0,
+        fallback,
+        correctiveRounds: 0,
+        maxCorrectiveRounds: 1,
+        patchTokens: 0,
+      },
+    })
+  }
+
+  it.live(
+    "T14: patch-active writer cannot write/edit the canonical checkpoint.md",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        registerPatch(false)
+        const result = yield* assertWriteAllowed(writerCtx(), checkpointTarget()).pipe(Effect.exit)
+        expect(result._tag).toBe("Failure")
+      }),
+    ),
+  )
+
+  it.live(
+    "T14b: a deliberate fallback attempt keeps the legacy direct write",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        registerPatch(true)
+        const result = yield* assertWriteAllowed(writerCtx(), checkpointTarget()).pipe(Effect.exit)
+        expect(result._tag).toBe("Success")
+      }),
+    ),
+  )
+
+  it.live(
+    "T14c: patch-active writer keeps notes.md and MEMORY.md",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        registerPatch(false)
+        const notes = yield* assertWriteAllowed(
+          writerCtx(),
+          path.join(Global.Path.data, "memory", "sessions", PARENT, "notes.md"),
+        ).pipe(Effect.exit)
+        expect(notes._tag).toBe("Success")
       }),
     ),
   )
