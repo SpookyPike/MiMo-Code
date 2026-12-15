@@ -10,7 +10,8 @@ restrictions still apply.
   predecessor `044040f9` (skill modernization) and `f53b01fd` (#2902) are in the same merge.
 - **`main` here:** the build branch `feat/ctx-opt-integration` at `b67a8ff0`, merged with that
   upstream base, plus two commits adding this file and `harness/`.
-- **Delta:** 186 commits ahead of upstream `main`, 334 files changed (+40,017 / −987).
+- **Delta:** 187 commits ahead of upstream `main` at the time of writing, 334 files changed
+  (+40,017 / −987).
 
 Upstream #2918 supersedes the local summary-diff cap (the `capSummaryDiffs` helper this fork
 carried); the merge takes the upstream stats-only summary and drops the cap and its test.
