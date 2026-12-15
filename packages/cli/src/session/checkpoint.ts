@@ -831,6 +831,8 @@ export interface Interface {
       boundary?: MessageID
       /** User messages left out of Recent user input (sent in full elsewhere, or not delivered yet). */
       exclude?: ReadonlySet<MessageID>
+      /** false skips the bounded wait for an in-flight fresher writer (non-blocking auto rebuild). */
+      waitForWriter?: boolean
     },
   ) => Effect.Effect<{ text: string; semanticEvidence?: boolean }>
 
@@ -853,6 +855,8 @@ export interface Interface {
     agentID?: string
     agent: string
     model: { providerID: string; modelID: string }
+    /** false skips the bounded wait for an in-flight fresher writer. */
+    waitForWriter?: boolean
   }) => Effect.Effect<boolean>
 }
 
@@ -1717,6 +1721,7 @@ export const layer: Layer.Layer<
         digestUpTo?: MessageID
         boundary?: MessageID
         exclude?: ReadonlySet<MessageID>
+        waitForWriter?: boolean
       },
     ) {
       // renderRebuildContext is for the user-facing main agent's context rebuild.
@@ -1754,7 +1759,7 @@ export const layer: Layer.Layer<
       //                       caller compacts. We do NOT force "" on failure here
       //                       — that would suppress valid non-checkpoint context.
       const inFlight = writers.get(sessionID)
-      if (inFlight) {
+      if (inFlight && opts?.waitForWriter !== false) {
         const watermarkBefore = yield* lastBoundary(sessionID).pipe(Effect.catch(() => Effect.succeed(undefined)))
         // Visible busy status so the wait shows progress, never a silent hang
         // (the historical trigger for a manual abort → worker teardown wedge).
@@ -2291,6 +2296,7 @@ export const layer: Layer.Layer<
       agentID?: string
       agent: string
       model: { providerID: string; modelID: string }
+      waitForWriter?: boolean
     }) {
       // The tail is everything after the watermark at insert time; callers
       // hold a window read before their current step, so it is read here.
@@ -2312,6 +2318,7 @@ export const layer: Layer.Layer<
         digestUpTo,
         boundary: input.boundary,
         exclude: new Set([...unanswered.map((m) => m.info.id), ...undelivered]),
+        waitForWriter: input.waitForWriter,
       }).pipe(Effect.catch(() => Effect.succeed({ text: "", semanticEvidence: undefined })))
       if (!rendered.text) return false
 

@@ -188,14 +188,24 @@ function writerThatWritesCheckpointAfter(marker: string, delayMs: number, onSpaw
   } as SpawnImpl
 }
 
-function writerThatFails(): SpawnImpl {
+function writerThatFails(delayMs = 0): SpawnImpl {
   let counter = 0
   return {
     spawn: (input) =>
       Effect.gen(function* () {
         counter += 1
         const outcome = yield* Deferred.make<AgentOutcome>()
-        yield* Deferred.succeed(outcome, { status: "failure" as const, error: "writer blew up" })
+        const failure = { status: "failure" as const, error: "writer blew up" }
+        if (delayMs > 0) {
+          yield* Effect.forkDetach(
+            Effect.gen(function* () {
+              yield* Effect.sleep(delayMs)
+              yield* Deferred.succeed(outcome, failure)
+            }),
+          )
+        } else {
+          yield* Deferred.succeed(outcome, failure)
+        }
         return { actorID: `${input.agentType}-${counter}`, sessionID: input.sessionID, outcome }
       }),
     cancel: () => Effect.void,
@@ -375,10 +385,11 @@ describe("Auto context overflow: write a checkpoint before degrading to compacti
       const llm = startUsageLLM([
         { text: "initialized", promptTokens: 1_000 },
         { text: "high-usage reply", promptTokens: 50_000 },
+        { text: "reply while writer runs", promptTokens: 50_000 },
         { text: "reply after rebuild", promptTokens: 1_000 },
       ])
       let writerCalls = 0
-      const writer = writerThatWritesCheckpointAfter("HIGH_USAGE_CHECKPOINT", 400, () => writerCalls++)
+      const writer = writerThatWritesCheckpointAfter("HIGH_USAGE_CHECKPOINT", 1200, () => writerCalls++)
       try {
         await using tmp = await tmpdir({
           git: true,
@@ -419,6 +430,15 @@ describe("Auto context overflow: write a checkpoint before degrading to compacti
                     ),
                   )
 
+                // Overflow trigger: the writer is started in the background and
+                // the turn proceeds without waiting for it.
+                yield* prompt.prompt({
+                  sessionID: info.id,
+                  parts: [{ type: "text", text: "continue while writer runs" }],
+                  agent: "build",
+                })
+                yield* Effect.sleep(1500)
+
                 yield* prompt.prompt({
                   sessionID: info.id,
                   parts: [{ type: "text", text: "continue after the automatic rebuild" }],
@@ -430,20 +450,17 @@ describe("Auto context overflow: write a checkpoint before degrading to compacti
                 expect(checkpoints).toHaveLength(1)
                 expect(new Set(checkpoints.map((m) => m.info.id)).size).toBe(1)
                 expect(writerCalls).toBe(1)
-                // The rebuild after the finished high-usage reply ends that turn: the model is not asked
-                // to answer the boundary, and the reply is part of the boundary's digest.
-                expect(llm.calls).toBe(3)
+                expect(llm.calls).toBe(4)
+                expect(
+                  after.some((m) => m.parts.some((p) => p.type === "text" && p.text === "reply while writer runs")),
+                ).toBe(true)
                 const boundaryIndex = after.findIndex((m) => m.info.id === checkpoints[0]!.info.id)
-                expect(after[boundaryIndex - 1]?.parts.some((p) => p.type === "text" && p.text === "high-usage reply")).toBe(
-                  true,
-                )
-                const marker = checkpoints[0]!.parts.find((p) => p.type === "checkpoint")
-                if (marker?.type !== "checkpoint") throw new Error("expected a checkpoint part")
-                expect(marker.digestUpTo).toBe(after[boundaryIndex - 1]!.info.id)
-                expect(after[boundaryIndex + 1]?.parts.some((p) => p.type === "text" && p.text === "continue after the automatic rebuild")).toBe(true)
+                expect(boundaryIndex).toBeGreaterThanOrEqual(0)
+                expect(checkpoints[0]!.parts.some((p) => p.type === "checkpoint")).toBe(true)
                 expect(
                   after.some((m) => m.parts.some((p) => p.type === "text" && p.text === "reply after rebuild")),
                 ).toBe(true)
+                expect(after.some((m) => m.parts.some((p) => p.type === "compaction"))).toBe(false)
               }),
             ),
         })
@@ -547,9 +564,12 @@ describe("Auto context overflow: write a checkpoint before degrading to compacti
   )
 
   test(
-    "no checkpoint + writer succeeds → inserts a checkpoint boundary and does NOT compact",
+    "no checkpoint + writer succeeds → turn proceeds without blocking; next prompt rebuilds and does NOT compact",
     async () => {
-      const llm = startLLM("post-rebuild-reply")
+      const llm = startUsageLLM([
+        { text: "reply while writer runs", promptTokens: 50_000 },
+        { text: "post-rebuild-reply", promptTokens: 1_000 },
+      ])
       const writer = writerThatWritesCheckpointAfter("AUTO_OVERFLOW_FRESH_CHECKPOINT", 400)
       const seen: Array<string | undefined> = []
       const onEvent = (e: {
@@ -581,31 +601,40 @@ describe("Auto context overflow: write a checkpoint before degrading to compacti
                   const first = yield* Effect.promise(() => seedUserMessage(info.id, "earlier question"))
                   yield* Effect.promise(() => seedFinishedAssistant(info.id, first.id, 50_000))
 
+                  // Soft overflow trigger: starts the writer in the background
+                  // and lets the turn finish instead of waiting on it.
                   yield* prompt.prompt({
                     sessionID: info.id,
                     parts: [{ type: "text", text: "next question that overflows" }],
                     agent: "build",
                   })
+                  const during = yield* sessions.messages({ sessionID: info.id })
+                  expect(during.some((m) => m.parts.some((p) => p.type === "compaction"))).toBe(false)
+                  expect(
+                    during.some((m) => m.parts.some((p) => p.type === "text" && p.text === "reply while writer runs")),
+                  ).toBe(true)
+                  expect(llm.calls).toBe(1)
+
+                  // Let the writer publish its checkpoint, then the next prompt
+                  // rebuilds from it.
+                  yield* Effect.sleep(700)
+                  yield* prompt.prompt({
+                    sessionID: info.id,
+                    parts: [{ type: "text", text: "continue after the writer published" }],
+                    agent: "build",
+                  })
 
                   const after = yield* sessions.messages({ sessionID: info.id })
-
-                  // The overflow was resolved by a REBUILD: a checkpoint
-                  // boundary landed…
                   const checkpoints = after.filter((m) => m.parts.some((p) => p.type === "checkpoint"))
                   expect(checkpoints.length).toBe(1)
                   expect(checkpoints[0]!.info.role).toBe("user")
-
-                  // …and NOT by degrading to compaction. This is the assertion
-                  // that fails before the fix: the old code called
-                  // compaction.create the moment rebuildFromCheckpoint said no.
                   const compactions = after.filter((m) => m.parts.some((p) => p.type === "compaction"))
                   expect(compactions.length).toBe(0)
+                  expect(llm.calls).toBe(2)
+                  expect(
+                    after.some((m) => m.parts.some((p) => p.type === "text" && p.text === "post-rebuild-reply")),
+                  ).toBe(true)
 
-                  // A writer actually settled: the checkpoint watermark is now
-                  // set. Before the fix nothing waited for it, so at the moment
-                  // the overflow check ran the watermark was still unset — which
-                  // is exactly why rebuildFromCheckpoint returned false and the
-                  // old code compacted.
                   const watermark = yield* Effect.sync(() =>
                     Database.use((db) =>
                       db
@@ -616,10 +645,6 @@ describe("Auto context overflow: write a checkpoint before degrading to compacti
                     ),
                   )
                   expect(watermark?.id).toBeTruthy()
-
-                  // The boundary is the message the watermark points at or later
-                  // — i.e. the rebuild used the checkpoint, not a guess.
-                  expect(checkpoints[0]!.parts.some((p) => p.type === "checkpoint")).toBe(true)
                 }),
               ),
           }),
@@ -629,85 +654,146 @@ describe("Auto context overflow: write a checkpoint before degrading to compacti
         await llm.stop()
       }
 
-      // A multi-minute mid-turn wait must be explained, not look frozen.
-      expect(seen).toContain("Writing checkpoint\u2026")
+      // Non-blocking: the turn never waits on the writer, so no stall status.
+      expect(seen).not.toContain("Writing checkpoint\u2026")
     },
     { timeout: 60_000 },
   )
 
   test(
-    "no checkpoint + writer genuinely fails → STILL falls back to compaction",
+    "auto overflow never waits on a hanging writer",
     async () => {
-      const llm = startLLM("post-compaction-reply")
-      // Writer spawns and reports failure — the genuine-failure case, which is
-      // the ONLY condition allowed to reach compaction.
-      const writer = writerThatFails()
+      const llm = startUsageLLM([{ text: "reply while writer hangs", promptTokens: 50_000 }])
+      const hangingWriter: SpawnImpl = {
+        spawn: (input) =>
+          Effect.gen(function* () {
+            const outcome = yield* Deferred.make<AgentOutcome>()
+            return { actorID: `${input.agentType}-hang`, sessionID: input.sessionID, outcome }
+          }),
+        cancel: () => Effect.void,
+        getForkContext: () => Effect.succeed(undefined),
+      } as SpawnImpl
       try {
         await using tmp = await tmpdir({
           git: true,
           init: (dir) => Bun.write(path.join(dir, "mimocode.json"), mimocodeConfig(llm.origin)),
         })
 
-        await Instance.provide({
-          directory: tmp.path,
-          fn: () =>
-            run(
-              Effect.gen(function* () {
-                const prompt = yield* SessionPrompt.Service
-                const sessions = yield* Session.Service
-                const info = yield* sessions.create({ title: "auto-overflow-compaction" })
+        await withSpawnRef(hangingWriter, () =>
+          Instance.provide({
+            directory: tmp.path,
+            fn: () =>
+              run(
+                Effect.gen(function* () {
+                  const prompt = yield* SessionPrompt.Service
+                  const sessions = yield* Session.Service
+                  const info = yield* sessions.create({ title: "auto-overflow-hanging-writer" })
 
-                yield* prompt.prompt({
-                  sessionID: info.id,
-                  parts: [{ type: "text", text: "initialize the actor layer" }],
-                  agent: "build",
-                })
+                  const first = yield* Effect.promise(() => seedUserMessage(info.id, "earlier question"))
+                  yield* Effect.promise(() => seedFinishedAssistant(info.id, first.id, 50_000))
 
-                const first = yield* Effect.promise(() => seedUserMessage(info.id, "earlier question"))
-                yield* Effect.promise(() => seedFinishedAssistant(info.id, first.id, 50_000))
+                  // Would previously park on "Writing checkpoint…" for 180s.
+                  const result = yield* prompt
+                    .prompt({
+                      sessionID: info.id,
+                      parts: [{ type: "text", text: "next question that overflows" }],
+                      agent: "build",
+                    })
+                    .pipe(Effect.timeout("5 seconds"), Effect.option)
+                  expect(result._tag).toBe("Some")
+                  if (result._tag !== "Some") return
+                  expect(
+                    result.value.parts.some((p) => p.type === "text" && p.text === "reply while writer hangs"),
+                  ).toBe(true)
 
-                // SessionPrompt layer initialization installs the real actor
-                // implementation, so bind the failing writer only after the
-                // service has resolved. This keeps the test independent of
-                // earlier tests having initialized the shared spawn ref.
-                const previous = spawnRef.current
-                spawnRef.current = writer
-                const result = yield* prompt
-                  .prompt({
+                  const after = yield* sessions.messages({ sessionID: info.id })
+                  expect(after.some((m) => m.parts.some((p) => p.type === "compaction"))).toBe(false)
+                  expect(
+                    after.some((m) =>
+                      m.parts.some((p) => p.type === "text" && p.text === "reply while writer hangs"),
+                    ),
+                  ).toBe(true)
+                }),
+              ),
+          }),
+        )
+      } finally {
+        await llm.stop()
+      }
+    },
+    { timeout: 60_000 },
+  )
+
+  test(
+    "no checkpoint + writer genuinely fails → still falls back to compaction (one non-blocking pass later)",
+    async () => {
+      const llm = startUsageLLM([
+        { text: "reply while writer fails", promptTokens: 50_000 },
+        { text: "post-compaction-reply", promptTokens: 1_000 },
+      ])
+      // Writer spawns and reports failure — the genuine-failure case, which is
+      // the ONLY condition allowed to reach compaction. Delayed so the first
+      // pass sees it still in flight (non-blocking) and the second pass sees it
+      // settled without a checkpoint.
+      const writer = writerThatFails(300)
+      try {
+        await using tmp = await tmpdir({
+          git: true,
+          init: (dir) => Bun.write(path.join(dir, "mimocode.json"), mimocodeConfig(llm.origin)),
+        })
+
+        await withSpawnRef(writer, () =>
+          Instance.provide({
+            directory: tmp.path,
+            fn: () =>
+              run(
+                Effect.gen(function* () {
+                  const prompt = yield* SessionPrompt.Service
+                  const sessions = yield* Session.Service
+                  const info = yield* sessions.create({ title: "auto-overflow-compaction" })
+
+                  const first = yield* Effect.promise(() => seedUserMessage(info.id, "earlier question"))
+                  yield* Effect.promise(() => seedFinishedAssistant(info.id, first.id, 50_000))
+
+                  // First soft overflow pass starts the writer and proceeds
+                  // without waiting.
+                  yield* prompt.prompt({
                     sessionID: info.id,
                     parts: [{ type: "text", text: "next question that overflows" }],
                     agent: "build",
                   })
-                  .pipe(
-                    Effect.ensuring(
-                      Effect.sync(() => {
-                        spawnRef.current = previous
-                      }),
-                    ),
+                  yield* Effect.sleep(600)
+
+                  // The writer settled without publishing; the next pass sees
+                  // that and degrades to compaction.
+                  const result = yield* prompt.prompt({
+                    sessionID: info.id,
+                    parts: [{ type: "text", text: "retry after writer failed" }],
+                    agent: "build",
+                  })
+
+                  const after = yield* sessions.messages({ sessionID: info.id })
+
+                  // Writer failed and no checkpoint existed → degrade.
+                  const compactions = after.filter((m) => m.parts.some((p) => p.type === "compaction"))
+                  expect(compactions.length).toBe(1)
+                  const boundary = compactions[0].parts.find(
+                    (part): part is MessageV2.CompactionPart => part.type === "compaction",
                   )
+                  expect(boundary?.projection?.version).toBe(1)
+                  expect(boundary?.projection?.summary).toContain("<conversation-summary")
+                  expect(boundary?.projection?.trigger).toBe("automatic")
+                  expect(result.info.id).not.toBe(boundary?.projection?.summary_message_id)
+                  expect(result.parts.some((part) => part.type === "text" && part.text === "post-compaction-reply"))
+                    .toBe(true)
 
-                const after = yield* sessions.messages({ sessionID: info.id })
-
-                // Writer failed and no checkpoint existed → degrade.
-                const compactions = after.filter((m) => m.parts.some((p) => p.type === "compaction"))
-                expect(compactions.length).toBe(1)
-                const boundary = compactions[0].parts.find(
-                  (part): part is MessageV2.CompactionPart => part.type === "compaction",
-                )
-                expect(boundary?.projection?.version).toBe(1)
-                expect(boundary?.projection?.summary).toContain("<conversation-summary")
-                expect(boundary?.projection?.trigger).toBe("automatic")
-                expect(result.info.id).not.toBe(boundary?.projection?.summary_message_id)
-                expect(result.parts.some((part) => part.type === "text" && part.text === "post-compaction-reply"))
-                  .toBe(true)
-                expect(llm.calls).toBe(3)
-
-                // No checkpoint boundary, because no checkpoint was written.
-                const checkpoints = after.filter((m) => m.parts.some((p) => p.type === "checkpoint"))
-                expect(checkpoints.length).toBe(0)
-              }),
-            ),
-        })
+                  // No checkpoint boundary, because no checkpoint was written.
+                  const checkpoints = after.filter((m) => m.parts.some((p) => p.type === "checkpoint"))
+                  expect(checkpoints.length).toBe(0)
+                }),
+              ),
+          }),
+        )
       } finally {
         await llm.stop()
       }
@@ -742,9 +828,12 @@ describe("Auto context overflow: write a checkpoint before degrading to compacti
   // is why this needs a test rather than a code reading: the sibling test above
   // passes with either bug in place, because it seeds no file at all.
   test(
-    "a scaffolded-but-empty checkpoint file still starts and awaits the writer",
+    "a scaffolded-but-empty checkpoint file still starts the writer and rebuilds once it publishes",
     async () => {
-      const llm = startLLM("post-rebuild-reply")
+      const llm = startUsageLLM([
+        { text: "reply while writer runs", promptTokens: 50_000 },
+        { text: "post-rebuild-reply", promptTokens: 1_000 },
+      ])
       const writer = writerThatWritesCheckpointAfter("SCAFFOLD_THEN_REAL_CHECKPOINT", 400)
       try {
         await using tmp = await tmpdir({
@@ -777,19 +866,25 @@ describe("Auto context overflow: write a checkpoint before degrading to compacti
                     parts: [{ type: "text", text: "next question that overflows" }],
                     agent: "build",
                   })
+                  const during = yield* sessions.messages({ sessionID: info.id })
+                  expect(during.some((m) => m.parts.some((p) => p.type === "compaction"))).toBe(false)
+
+                  yield* Effect.sleep(700)
+                  yield* prompt.prompt({
+                    sessionID: info.id,
+                    parts: [{ type: "text", text: "continue after the writer published" }],
+                    agent: "build",
+                  })
 
                   const after = yield* sessions.messages({ sessionID: info.id })
 
                   const checkpoints = after.filter((m) => m.parts.some((p) => p.type === "checkpoint"))
                   const compactions = after.filter((m) => m.parts.some((p) => p.type === "compaction"))
-                  // A writer was started and awaited, and the rebuild used its
-                  // output. Both numbers matter: 0/0 is the silent-fallthrough
-                  // signature of the bug, and 0/1 would mean it degraded.
+                  // The scaffolded file was not mistaken for a usable checkpoint:
+                  // the rebuild only happened after the real writer published.
                   expect(checkpoints.length).toBe(1)
                   expect(compactions.length).toBe(0)
 
-                  // The scaffolded file must NOT have been mistaken for a usable
-                  // checkpoint: a watermark exists only because a writer settled.
                   const watermark = yield* Effect.sync(() =>
                     Database.use((db) =>
                       db
