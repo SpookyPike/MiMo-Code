@@ -10,8 +10,8 @@ restrictions still apply.
   predecessor `044040f9` (skill modernization) and `f53b01fd` (#2902) are in the same merge.
 - **`main` here:** the build branch `feat/ctx-opt-integration`, merged with that upstream base
   and the three branch fixes below, plus commits adding this file and `harness/`.
-- **Delta:** 198 commits ahead of upstream `main` at the time of writing, 342 files changed
-  (+40,955 / −994).
+- **Delta:** 202 commits ahead of upstream `main` at the time of writing, 343 files changed
+  (+41,262 / −1,104).
 
 Upstream #2918 supersedes the local summary-diff cap (the `capSummaryDiffs` helper this fork
 carried); the merge takes the upstream stats-only summary and drops the cap and its test.
@@ -54,6 +54,9 @@ no compatible index generation is prepared.
   (validators run on the assembled in-memory content; the file on disk changes only at
   publish).
 - `push_caps.rebuild_optional_total` — optional aggregate rebuild budget.
+- Non-blocking automatic checkpoint rebuild: the auto overflow path starts the writer in
+  the background and lets the turn proceed instead of waiting on it; a later pass rebuilds
+  once the checkpoint publishes (manual `/rebuild` still waits).
 - Tool-output pinning and retention bounds, telemetry, a no-progress overflow guard.
 - Design record: `docs/context-opt/PLAN.md`, `docs/context-opt/ORCHESTRATION.md`.
 
