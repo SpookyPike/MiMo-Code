@@ -8,13 +8,20 @@ restrictions still apply.
 - **Upstream base:** `0f3c9de4` — *fix(session): keep per-step diff summaries stats-only and
   bound patches (#2918)* (2026-12-15), merged into the build branch on 2026-12-15. Its
   predecessor `044040f9` (skill modernization) and `f53b01fd` (#2902) are in the same merge.
-- **`main` here:** the build branch `feat/ctx-opt-integration` at `b67a8ff0`, merged with that
-  upstream base, plus two commits adding this file and `harness/`.
-- **Delta:** 187 commits ahead of upstream `main` at the time of writing, 334 files changed
-  (+40,017 / −987).
+- **`main` here:** the build branch `feat/ctx-opt-integration`, merged with that upstream base
+  and the three branch fixes below, plus commits adding this file and `harness/`.
+- **Delta:** 198 commits ahead of upstream `main` at the time of writing, 342 files changed
+  (+40,955 / −994).
 
 Upstream #2918 supersedes the local summary-diff cap (the `capSummaryDiffs` helper this fork
 carried); the merge takes the upstream stats-only summary and drops the cap and its test.
+
+Three unmerged feature branches were merged into the build branch and `main`:
+
+- `feat/checkpoint-patch-guard` — checkpoint patch-mode writer guard and preStop abandon.
+- `feat/astra-native-audio` — native Astra audio input via the Responses API.
+- `feat/semindex-meta-cache` — semindex metadata cache and generation guards on the cached
+  search path.
 
 Everything below is on top of upstream MiMoCode; none of it changes the upstream install
 flow, provider support or permissions model.
@@ -81,7 +88,7 @@ work-in-progress line on top of the same upstream base; `ahead` counts commits o
 |---|---|---|
 | `feat/checkpoint-patch-guard` | 185 | 0a9d3d54 🐛 fix(checkpoint): abandon preStop with no attempt |
 | `feat/astra-native-audio` | 184 | c45dd885 ✨ feat(provider): native Astra audio via Responses |
-| `feat/ctx-opt-integration` | 183 | b67a8ff0 🔀 merge(session): actor-specific Codex cache affinity (Codex review) |
+| `feat/ctx-opt-integration` | 192 | bbdf0cab merge(semindex): metadata cache + generation guards on the cached search path |
 | `feat/ctx-opt-w2-writer-patch` | 159 | 5d8dc294 🐛 fix(checkpoint): drop stale batches when a re-snapshot loses a heading |
 | `feat/ctx-opt-w4-rebuild` | 157 | 38a2991d ✨ feat(session): optional aggregate rebuild budget |
 | `feat/ctx-opt-w5-gpt-cache` | 149 | 7d6e4d4b 📝 docs(context-opt): require step 1 acceptance before the cache numbers |
