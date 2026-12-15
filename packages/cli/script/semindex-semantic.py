@@ -18,6 +18,9 @@ except ImportError:
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import semindex  # noqa: E402  (the row-addressable metadata cache, one implementation)
+
 # The trajectory metadata is ~45 MB and this helper parses it on every call; orjson
 # reads it in 105 ms against json's 268 ms. Optional, with the stdlib as fallback.
 try:
@@ -265,13 +268,16 @@ def search_once(request, root):
             raise ValueError("generation file size changed")
         if actual.st_mode & 0o222:
             raise ValueError("generation file is writable")
-    meta = loads(meta_path.read_bytes())
     bodies = bodies_of(genroot, corpus)
     vectors = np.load(vector_path, allow_pickle=False, mmap_mode="r")
+    meta = semindex.cached_meta(corpus, vector_path, meta_path, expected=len(vectors), root=root)
+    if meta is None:
+        meta = loads(meta_path.read_bytes())
     if vectors.dtype != np.float32 or len(meta) != len(vectors) or manifest.get("chunks") != len(meta) or vectors.ndim != 2 or vectors.shape[1] != 768:
         raise ValueError("index shape mismatch")
-    rows = [(i, item) for i, item in enumerate(meta) if item.get("source") in allowed]
-    if not rows:
+    indices = (meta.where_source(allowed) if isinstance(meta, semindex.MetaIndex)
+               else np.asarray([i for i, item in enumerate(meta) if item.get("source") in allowed], dtype=np.int64))
+    if not len(indices):
         print("[]")
         return
     query_text = request.get("query")
@@ -281,12 +287,12 @@ def search_once(request, root):
     if model_digest(model, ollama) != manifest.get("model_digest"):
         raise ValueError("resident model digest changed")
     query = embed(["task: search result | query: " + query_text], model, ollama)[0]
-    indices = np.asarray([i for i, _ in rows], dtype=np.int64)
     scores = vectors[indices] @ query
     order = np.argsort(-scores)[:min(max(1, min(int(request.get("limit", 8)), 50)), len(indices))]
     hits = []
     for rank, position in enumerate(order, 1):
-        row, item = rows[int(position)]
+        row = int(indices[int(position)])
+        item = semindex.meta_row(meta, row)
         text = bodies[row] if bodies is not None else item.get("text")
         sig = item.get("sig")
         if not isinstance(text, str) or not isinstance(sig, str) or hashlib.sha1(text.encode()).hexdigest()[:12] != sig:
