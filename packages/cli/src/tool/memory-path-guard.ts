@@ -138,6 +138,63 @@ function isReservedForCheckpointWriter(parts: string[]): boolean {
   return false
 }
 
+/** True for the canonical `<memoryRoot>/sessions/<sid>/checkpoint.md` only — the
+ *  file the harness publishes. `checkpoint-<topic>.md` spillovers are separate
+ *  writer-authored files and stay writable. */
+function isCanonicalCheckpoint(parts: string[]): boolean {
+  return parts.length === 3 && parts[0] === "sessions" && parts[2] === "checkpoint.md"
+}
+
+/**
+ * Throws when a checkpoint writer that is publishing through `checkpoint_patch`
+ * tries to write the canonical checkpoint.md directly. Pure — reads the caller's
+ * already-resolved attempt state, never the filesystem or the actor registry.
+ *
+ * This is deliberately NOT part of the writer allowlist above. The allowlist
+ * answers "which paths may the writer touch at all", and in patch mode the
+ * writer must still reach MEMORY.md, notes.md and tasks/<TID>/*.md. The one
+ * path it must not reach is the file the harness now owns, and whether it may
+ * is a fact about the ATTEMPT, not the path: patch mode owns checkpoint.md,
+ * the deliberate legacy fallback does not. Callers resolve the attempt from
+ * `ctx.actorID` via CheckpointContext.findByActor and pass its patch state.
+ *
+ * Fail-closed direction: with `checkpoint.writer_patch` configured but no
+ * attempt registered (the window between `actor.spawn` returning and
+ * `CheckpointContext.set`, or a resumed actor whose entry is gone), the write
+ * is REFUSED. A patch-mode writer has no legitimate direct checkpoint.md write
+ * at any point, so the unknown window costs it nothing — whereas reading
+ * "unknown" as "legacy" leaves the original hole open exactly while the
+ * committed file is most exposed.
+ */
+export function assertCheckpointPatchWriteAllowed(input: {
+  target: string
+  agentName: string
+  memoryRoot: string
+  /** `checkpoint.writer_patch` from config — the only signal when no attempt is registered. */
+  patchModeEnabled: boolean
+  /** The calling actor's patch state; absent means no attempt is registered. */
+  patch?: { fallback: boolean }
+}): void {
+  if (input.agentName !== "checkpoint-writer") return
+  // Registered patch state wins over config: it is per-attempt truth, and
+  // `fallback` is the harness TELLING the writer to edit in place.
+  const patchActive = input.patch ? !input.patch.fallback : input.patchModeEnabled
+  if (!patchActive) return
+
+  const target = path.resolve(input.target)
+  const rel = path.relative(path.resolve(input.memoryRoot), target)
+  if (!isCanonicalCheckpoint(rel.split(path.sep))) return
+
+  throw new Error(
+    `checkpoint.md is owned by the checkpoint harness for this attempt, so it cannot be edited directly.\n` +
+      `Refused: ${target}.\n` +
+      `This fire publishes through \`checkpoint_patch\`: the harness merges your batches onto the snapshot it captured, validates the result, and writes the file atomically at the end. A direct edit would either be overwritten by that publication or silently become the merge base.\n` +
+      `Do this instead: send the CHANGED sections with \`checkpoint_patch\` using the BASE_HASH from your prompt, then reply CHECKPOINT_COMPLETE.\n` +
+      `If \`checkpoint_patch\` has already told you to use the legacy path, that tool call set this attempt to fallback and this refusal no longer applies.\n` +
+      `MEMORY.md, notes.md and tasks/<task_id>/*.md remain writable.`,
+  )
+}
+
 /**
  * Throws if the target write would violate memory-scope or reserved-path
  * rules. Pure function — does not touch the filesystem.

@@ -511,6 +511,45 @@ def load_texts(corpus: str, pinned: tuple[Path, Path, Path] | None = None,
     raise ValueError("body blob unavailable")
 
 
+def validate_generation(corpus: str, vector_path: Path, meta_path: Path, manifest_path: Path,
+                        vectors: np.ndarray, rows: int) -> None:
+    """The guards every read of a generation must pass, cached or parsed.
+
+    `search_index` reaches the vectors without going through `load()`, so this stands
+    on its own: a tampered, truncated, writable or protocol-mismatched generation has
+    to raise on the fast path exactly as it does on the slow one.
+    """
+    if vectors.dtype != np.float32 or vectors.ndim != 2 or vectors.shape != (rows, 768):
+        raise ValueError("index shape or dtype mismatch")
+    if not manifest_path.exists():
+        return
+    manifest = json.loads(manifest_path.read_text())
+    if manifest.get("semantic_protocol") != 1:
+        return
+    if (manifest.get("model") != MODEL or manifest.get("dimension") != 768 or
+        manifest.get("dtype") != "float32" or manifest.get("normalization") != "l2" or
+        manifest.get("document_prefix") != "title-text-v1" or
+        manifest.get("query_prefix") != "task-search-v1" or
+        manifest.get("chunker") != "semindex-chars-1200-150-v1"):
+        raise ValueError("index protocol mismatch")
+    sealed = [vector_path, meta_path]
+    sealed += [p for p in (vector_path.parent / f"{corpus}.text",
+                           vector_path.parent / f"{corpus}.text.npy") if p.exists()]
+    for path in sealed:
+        expected = manifest.get("file_stats", {}).get(path.name, {})
+        actual = path.stat()
+        # Identity is content, not the inode. A copy, a restore or a chmod
+        # changes inode, ctime and mtime without touching a byte, and keying
+        # on them freezes the corpus for good: every later run reads a
+        # generation whose recorded stats can never match again, so no run
+        # can ever publish a fresh one. Size still catches truncation or a
+        # foreign file, and a writable file still means "not sealed".
+        if expected.get("size") is not None and expected["size"] != actual.st_size:
+            raise ValueError(f"generation file size changed: {path.name} {expected['size']} != {actual.st_size}")
+        if actual.st_mode & 0o222:
+            raise ValueError(f"generation file is writable: {path.name} {oct(actual.st_mode & 0o777)}")
+
+
 def load(corpus: str, pinned: tuple[Path, Path, Path] | None = None,
          flat: bool = False, with_text: bool = False) -> tuple[np.ndarray, list[dict]]:
     vector_path, meta_path, manifest_path = pinned if pinned else paths(corpus, flat)
@@ -518,33 +557,7 @@ def load(corpus: str, pinned: tuple[Path, Path, Path] | None = None,
         raise SystemExit(f"no index for {corpus}; run: semindex build {corpus}")
     # mmap keeps a 324 MB trajectory matrix out of the heap; nothing writes through it.
     vectors, meta = np.load(vector_path, allow_pickle=False, mmap_mode="r"), loads(meta_path.read_bytes())
-    if vectors.dtype != np.float32 or vectors.ndim != 2 or vectors.shape != (len(meta), 768):
-        raise ValueError("index shape or dtype mismatch")
-    if manifest_path.exists():
-        manifest = json.loads(manifest_path.read_text())
-        if manifest.get("semantic_protocol") == 1:
-            if (manifest.get("model") != MODEL or manifest.get("dimension") != 768 or
-                manifest.get("dtype") != "float32" or manifest.get("normalization") != "l2" or
-                manifest.get("document_prefix") != "title-text-v1" or
-                manifest.get("query_prefix") != "task-search-v1" or
-                manifest.get("chunker") != "semindex-chars-1200-150-v1"):
-                raise ValueError("index protocol mismatch")
-            sealed = [vector_path, meta_path]
-            sealed += [p for p in (vector_path.parent / f"{corpus}.text",
-                                   vector_path.parent / f"{corpus}.text.npy") if p.exists()]
-            for path in sealed:
-                expected = manifest.get("file_stats", {}).get(path.name, {})
-                actual = path.stat()
-                # Identity is content, not the inode. A copy, a restore or a chmod
-                # changes inode, ctime and mtime without touching a byte, and keying
-                # on them freezes the corpus for good: every later run reads a
-                # generation whose recorded stats can never match again, so no run
-                # can ever publish a fresh one. Size still catches truncation or a
-                # foreign file, and a writable file still means "not sealed".
-                if expected.get("size") is not None and expected["size"] != actual.st_size:
-                    raise ValueError(f"generation file size changed: {path.name} {expected['size']} != {actual.st_size}")
-                if actual.st_mode & 0o222:
-                    raise ValueError(f"generation file is writable: {path.name} {oct(actual.st_mode & 0o777)}")
+    validate_generation(corpus, vector_path, meta_path, manifest_path, vectors, len(meta))
     if with_text:
         bodies = load_texts(corpus, pinned, flat)
         if bodies is not None:
@@ -553,6 +566,205 @@ def load(corpus: str, pinned: tuple[Path, Path, Path] | None = None,
             for item, body in zip(meta, bodies.all()):
                 item["text"] = body
     return vectors, meta
+
+
+META_CACHE_PROTOCOL = 1
+
+# Everything a cache directory must hold before it can be trusted: the per-corpus
+# arrays, then the two shared files that carry no corpus prefix.
+META_CACHE_SUFFIXES = ("meta", "meta.npy", "kind.npy", "time.npy", "source.npy", "path.npy")
+META_CACHE_NAMES = ("strings.json", "ready.json")
+
+
+def _meta_cache_ready(directory: Path, corpus: str, meta_path: Path) -> bool:
+    """Whether `directory` was built from exactly this metadata file, and is complete."""
+    try:
+        if any(not (directory / f"{corpus}.{suffix}").exists() for suffix in META_CACHE_SUFFIXES):
+            return False
+        if any(not (directory / name).exists() for name in META_CACHE_NAMES):
+            return False
+        ready = loads((directory / "ready.json").read_bytes())
+        chunks = len(np.load(directory / f"{corpus}.meta.npy", allow_pickle=False, mmap_mode="r")) - 1
+        size = meta_path.stat().st_size
+    except (OSError, ValueError):
+        return False
+    return (ready.get("protocol") == META_CACHE_PROTOCOL
+            and ready.get("chunks") == chunks
+            and ready.get("meta_size") == size)
+
+
+def derive_meta_cache(corpus: str, vector_path: Path, meta_path: Path,
+                      root: Path | None = None) -> Path:
+    """Build the row-addressable cache for one generation, once, and return its directory.
+
+    The generation name is unique per publication, so a cache directory belongs to
+    exactly the generation it was built from and nothing needs invalidating when the
+    pointer moves. `ready.json` re-checks the metadata size for the remaining case,
+    a generation republished under a name that already has a cache.
+    """
+    directory = (ROOT if root is None else root) / ".meta-cache" / corpus / vector_path.parent.name
+    if _meta_cache_ready(directory, corpus, meta_path):
+        return directory
+
+    meta = loads(meta_path.read_bytes())
+    kinds = sorted({str(item.get("kind") or "") for item in meta})
+    sources = sorted({str(item.get("source") or "") for item in meta})
+    paths = sorted({str(item.get("path") or "") for item in meta})
+    columns = (
+        ("kind", kinds, [str(item.get("kind") or "") for item in meta]),
+        ("source", sources, [str(item.get("source") or "") for item in meta]),
+        ("path", paths, [str(item.get("path") or "") for item in meta]),
+    )
+    documents = [dumps(item).encode() for item in meta]
+    offsets = np.zeros(len(documents) + 1, dtype=np.int64)
+    offsets[1:] = np.cumsum([len(document) for document in documents])
+
+    staging = directory.with_name(f"{vector_path.parent.name}.staging-{os.getpid()}")
+    shutil.rmtree(staging, ignore_errors=True)
+    # A build that died mid-write leaves its staging directory behind under a different
+    # pid; sweep only ones old enough that no live build can still own them.
+    for stale in directory.parent.glob(f"{vector_path.parent.name}.staging-*"):
+        try:
+            if time.time() - stale.stat().st_mtime > 600:
+                shutil.rmtree(stale, ignore_errors=True)
+        except OSError:
+            continue
+    staging.mkdir(parents=True)
+    (staging / f"{corpus}.meta").write_bytes(b"".join(documents))
+    np.save(staging / f"{corpus}.meta.npy", offsets)
+    # A chunk without a timestamp stores 0, which `mask` reads as "cannot be excluded".
+    np.save(staging / f"{corpus}.time.npy",
+            np.fromiter((int(item.get("time") or 0) for item in meta), dtype=np.int64, count=len(meta)))
+    for name, names, values in columns:
+        table = {value: index for index, value in enumerate(names)}
+        np.save(staging / f"{corpus}.{name}.npy",
+                np.fromiter((table[value] for value in values), dtype=np.uint32, count=len(values)))
+    (staging / "strings.json").write_bytes(
+        dumps({"kinds": kinds, "sources": sources, "paths": paths}).encode())
+    (staging / "ready.json").write_bytes(dumps({
+        "protocol": META_CACHE_PROTOCOL,
+        "chunks": len(meta),
+        "meta_size": meta_path.stat().st_size,
+    }).encode())
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(directory, ignore_errors=True)
+    try:
+        os.replace(staging, directory)
+    except OSError:
+        # Another process published the same generation's cache first.
+        shutil.rmtree(staging, ignore_errors=True)
+        if not _meta_cache_ready(directory, corpus, meta_path):
+            raise
+    return directory
+
+
+class MetaIndex:
+    """Chunk metadata read one row at a time, with the filter columns already decoded.
+
+    `traj` holds 120k chunks, so parsing its 45 MB metadata JSON to print eight hits
+    cost 123 ms on every search, while the vectors themselves mapped in 0.2 ms. Rows
+    now sit in one blob beside an offset table, the layout `Texts` already uses for
+    bodies, and the columns a filter reads are separate arrays, so a search parses
+    only the rows it returns.
+    """
+
+    def __init__(self, directory: Path, corpus: str) -> None:
+        self.corpus = corpus
+        # Opened now, not on first use: a later publication prunes the generation this
+        # cache describes, and an open handle keeps these bytes alive.
+        self.stream = (directory / f"{corpus}.meta").open("rb")
+        self.offsets = np.load(directory / f"{corpus}.meta.npy", allow_pickle=False, mmap_mode="r")
+        self.kind = np.load(directory / f"{corpus}.kind.npy", allow_pickle=False, mmap_mode="r")
+        self.time = np.load(directory / f"{corpus}.time.npy", allow_pickle=False, mmap_mode="r")
+        self.source = np.load(directory / f"{corpus}.source.npy", allow_pickle=False, mmap_mode="r")
+        self.path = np.load(directory / f"{corpus}.path.npy", allow_pickle=False, mmap_mode="r")
+        table = loads((directory / "strings.json").read_bytes())
+        self.kinds: list[str] = table["kinds"]
+        self.sources: list[str] = table["sources"]
+        self.paths: list[str] = table["paths"]
+        self._kind_code = {name: index for index, name in enumerate(self.kinds)}
+        self._source_code = {name: index for index, name in enumerate(self.sources)}
+
+    def __len__(self) -> int:
+        return max(0, len(self.offsets) - 1)
+
+    def row(self, index: int) -> dict:
+        start, end = int(self.offsets[index]), int(self.offsets[index + 1])
+        self.stream.seek(start)
+        return loads(self.stream.read(end - start))
+
+    def rows(self, indices) -> list[dict]:
+        return [self.row(int(index)) for index in indices]
+
+    def mask(self, kind: str | None = None, since_ms: int | None = None,
+             path_prefixes: tuple[str, ...] | None = None) -> np.ndarray | None:
+        """`search_mask`'s rule, read from the columns instead of the rows."""
+        if not kind and not since_ms and not path_prefixes:
+            return None
+        keep = np.ones(len(self), dtype=bool)
+        if kind:
+            code = self._kind_code.get(str(kind))
+            if code is None:
+                return np.zeros(len(self), dtype=bool)
+            keep &= self.kind == code
+        if since_ms:
+            # A chunk without a timestamp cannot be excluded by `since`.
+            keep &= (self.time == 0) | (self.time >= since_ms)
+        if path_prefixes:
+            wanted = [index for index, path in enumerate(self.paths)
+                      if path.startswith(tuple(path_prefixes))]
+            if not wanted:
+                return np.zeros(len(self), dtype=bool)
+            keep &= np.isin(self.path, np.asarray(wanted, dtype=self.path.dtype))
+        return keep
+
+    def where_source(self, allowed) -> np.ndarray:
+        """Row indices whose `source` is one of `allowed`, in corpus order."""
+        codes = [self._source_code[str(name)] for name in allowed if str(name) in self._source_code]
+        if not codes:
+            return np.empty(0, dtype=np.int64)
+        return np.flatnonzero(np.isin(self.source, np.asarray(codes, dtype=self.source.dtype)))
+
+
+def cached_meta(corpus: str, vector_path: Path, meta_path: Path,
+                expected: int | None = None, root: Path | None = None) -> "MetaIndex | None":
+    """Row-addressable metadata for this generation, or None when it cannot be used.
+
+    A cache that cannot be built or read is removed rather than left in place, so the
+    next call rebuilds it instead of paying the JSON parse on every search from here on.
+    """
+    directory = (ROOT if root is None else root) / ".meta-cache" / corpus / vector_path.parent.name
+    try:
+        meta = MetaIndex(derive_meta_cache(corpus, vector_path, meta_path, root), corpus)
+        if expected is not None and len(meta) != expected:
+            raise ValueError(f"cache holds {len(meta)} rows, the vectors hold {expected}")
+        return meta
+    except (OSError, ValueError, KeyError) as error:
+        shutil.rmtree(directory, ignore_errors=True)
+        print(f"metadata cache unavailable for {corpus} ({error}); parsing the JSON", file=sys.stderr)
+        return None
+
+
+def search_index(corpus: str, flat: bool = False) -> tuple[np.ndarray, "MetaIndex | list[dict]"]:
+    """Vectors plus row-addressable metadata, for the search path only.
+
+    Falls back to the whole parsed metadata when the cache cannot be built or read,
+    so a cache failure costs speed and never correctness.
+    """
+    vector_path, meta_path, manifest_path = paths(corpus, flat)
+    if not vector_path.exists():
+        raise SystemExit(f"no index for {corpus}; run: semindex build {corpus}")
+    vectors = np.load(vector_path, allow_pickle=False, mmap_mode="r")
+    meta = cached_meta(corpus, vector_path, meta_path, expected=len(vectors))
+    if meta is None:
+        return load(corpus, flat=flat)
+    validate_generation(corpus, vector_path, meta_path, manifest_path, vectors, len(meta))
+    return vectors, meta
+
+
+def meta_row(meta, index: int) -> dict:
+    """One metadata row, from a MetaIndex or from the fully parsed list."""
+    return meta.row(index) if isinstance(meta, MetaIndex) else meta[index]
 
 
 def _dir_bytes(path: Path) -> int:
@@ -621,10 +833,14 @@ def prune_generations(corpus: str, keep: int | None = None,
         keep_others = max(keep_others, 1)
     removed = freed = 0
     for entry in others[keep_others:]:
-        freed += _dir_bytes(entry)
+        # The generation's metadata cache is derived state for that exact publication,
+        # so it goes with it rather than lingering as an orphan.
+        cache = ROOT / ".meta-cache" / corpus / entry.name
+        freed += _dir_bytes(entry) + _dir_bytes(cache)
         if not dry_run:
             _chmod_tree(entry)
             shutil.rmtree(entry, ignore_errors=True)
+            shutil.rmtree(cache, ignore_errors=True)
         removed += 1
     return (removed, freed)
 
@@ -1068,7 +1284,7 @@ def search_mask(meta: list[dict], kind: str | None, since_ms: int | None,
     return keep
 
 
-def rank(vectors: np.ndarray, meta: list[dict], query_vector: np.ndarray, k: int,
+def rank(vectors: np.ndarray, meta: "list[dict] | MetaIndex", query_vector: np.ndarray, k: int,
          kind: str | None = None, since_ms: int | None = None,
          path_prefixes: tuple[str, ...] | None = None) -> list[tuple[float, int]]:
     """Score-ordered candidates (up to max(k * 4, 20)), filtered before selection.
@@ -1077,12 +1293,10 @@ def rank(vectors: np.ndarray, meta: list[dict], query_vector: np.ndarray, k: int
     than k hits whenever the pool ran out, and a matching chunk outside the pool was
     lost. Masking the scores first costs one comparison per chunk and keeps the
     candidate pool full; the caller merges corpora and trims to k.
-    ponytail: masking reads every metadata row in Python (~25 ms over 113k chunks); a
-    columnar sidecar would make it free, worth it only if a filtered search becomes
-    the common path.
     """
     scores = vectors @ query_vector
-    keep = search_mask(meta, kind, since_ms, path_prefixes)
+    keep = (meta.mask(kind, since_ms, path_prefixes) if isinstance(meta, MetaIndex)
+            else search_mask(meta, kind, since_ms, path_prefixes))
     depth = max(k * 4, 20)
     if keep is not None:
         matched = int(keep.sum())
@@ -1106,10 +1320,10 @@ def cmd_search(corpora: list[str], query: str, k: int, as_json: bool, kind: str 
     hits: list[tuple[float, str, int, dict]] = []
     bodies: dict[str, Texts | None] = {}
     for corpus in corpora:
-        vectors, meta = load(corpus, flat=flat)
+        vectors, meta = search_index(corpus, flat=flat)
         bodies[corpus] = load_texts(corpus, flat=flat)
         for score, index in rank(vectors, meta, query_vector, k, kind, since_ms, path_prefixes):
-            hits.append((score, corpus, index, meta[index]))
+            hits.append((score, corpus, index, meta_row(meta, index)))
     hits.sort(key=lambda hit: -hit[0])
     hits = hits[:k]
 

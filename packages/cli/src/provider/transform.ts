@@ -38,6 +38,7 @@ function sdkKey(npm: string): string | undefined {
     case "@ai-sdk/azure":
       return "azure"
     case "@ai-sdk/openai":
+    case "@ai-sdk/openai@3.0.149":
       return "openai"
     case "@ai-sdk/amazon-bedrock":
       return "bedrock"

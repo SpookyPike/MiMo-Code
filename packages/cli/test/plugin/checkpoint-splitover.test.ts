@@ -24,9 +24,16 @@ function tmpProjectID(): ProjectID {
   return ("proj_test_" + Math.random().toString(36).slice(2, 10)) as ProjectID
 }
 
-function fakeInput(projectID: ProjectID): PluginInput {
+function fakeInput(projectID: ProjectID, opts?: { writerPatch?: boolean }): PluginInput {
   return {
-    client: {},
+    // The hook reads `checkpoint.writer_patch` over the plugin client (the same
+    // predicate the write gate uses for the no-attempt case), so the stub is
+    // part of the fixture: default OFF = the pre-existing legacy flow.
+    client: {
+      config: {
+        get: async () => ({ data: { checkpoint: { writer_patch: opts?.writerPatch === true } } }),
+      },
+    },
     project: { id: projectID },
     directory: "",
     worktree: "",
@@ -322,6 +329,70 @@ describe("CheckpointSplitoverPlugin", () => {
 
     expect(output.continue).toBeUndefined()
     expect(output.reason).toBeUndefined()
+  })
+
+  // -------------------------------------------------------------------------
+  // Regression: absent attempt entry must agree with the write gate
+  // -------------------------------------------------------------------------
+  // tool/memory-path-guard.ts refuses a patch-mode writer's direct checkpoint.md
+  // write when NO attempt is registered and `checkpoint.writer_patch` is on
+  // (fail-closed window: spawn returned, CheckpointContext.set not yet run, or a
+  // resumed actor whose entry is gone). preStop used to legacy-validate the disk
+  // copy in exactly that state — a file nothing was allowed to write — and
+  // reflected `topic-missing` until MAX_PRE_REACT. Same predicate, same
+  // direction: abandon, publish nothing, hold the watermark.
+  describe("no attempt entry vs writer_patch", () => {
+    // Empty checkpoint.md is the discriminator: legacy mode reports
+    // topic-missing on it, so "no reflection" proves validation never ran.
+    async function emptyCheckpointSession(): Promise<{ sessionID: SessionID; projectID: ProjectID }> {
+      const sessionID = tmpSessionID()
+      const projectID = tmpProjectID()
+      await setupSession(sessionID, projectID)
+      await fs.writeFile(checkpointPath(sessionID), "")
+      await fs.writeFile(memoryPath(projectID), CLEAN_MEMORY)
+      return { sessionID, projectID }
+    }
+
+    test("absent entry + writer_patch on → abandon: no legacy validation, no publish", async () => {
+      const { sessionID, projectID } = await emptyCheckpointSession()
+      const hooks = await CheckpointSplitoverPlugin(fakeInput(projectID, { writerPatch: true }))
+      const reg = hooks["actor.preStop"]
+      if (!reg || typeof reg === "function") throw new Error("expected registration object")
+
+      const output: ActorStopOutput = {}
+      await reg.run(fakeStopInput(sessionID), output)
+
+      expect(output.continue).toBeUndefined()
+      expect(output.reason).toBeUndefined()
+      expect(CheckpointContext.getPublish(sessionID, "act_test")).toBeUndefined()
+    })
+
+    test("absent entry + writer_patch off → legacy validation still runs", async () => {
+      const { sessionID, projectID } = await emptyCheckpointSession()
+      const hooks = await CheckpointSplitoverPlugin(fakeInput(projectID, { writerPatch: false }))
+      const reg = hooks["actor.preStop"]
+      if (!reg || typeof reg === "function") throw new Error("expected registration object")
+
+      const output: ActorStopOutput = {}
+      await reg.run(fakeStopInput(sessionID), output)
+
+      expect(output.continue).toBe(true)
+      expect(output.reason!).toContain("CHECKPOINT_PATH = ")
+    })
+
+    test("absent entry + unreadable config → fails closed (abandon, no reflection)", async () => {
+      const { sessionID, projectID } = await emptyCheckpointSession()
+      const input = { ...fakeInput(projectID), client: {} } as unknown as PluginInput
+      const hooks = await CheckpointSplitoverPlugin(input)
+      const reg = hooks["actor.preStop"]
+      if (!reg || typeof reg === "function") throw new Error("expected registration object")
+
+      const output: ActorStopOutput = {}
+      await reg.run(fakeStopInput(sessionID), output)
+
+      expect(output.continue).toBeUndefined()
+      expect(CheckpointContext.getPublish(sessionID, "act_test")).toBeUndefined()
+    })
   })
 
   // -------------------------------------------------------------------------

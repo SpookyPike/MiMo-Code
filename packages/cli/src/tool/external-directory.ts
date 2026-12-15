@@ -8,7 +8,12 @@ import { isMemoryWriteEnabled } from "@/memory/write-gate"
 import type * as Tool from "./tool"
 import { Instance } from "../project/instance"
 import { ProjectID } from "../project/schema"
-import { assertMemoryWriteAllowed, assertAgentWriteSandbox } from "./memory-path-guard"
+import {
+  assertCheckpointPatchWriteAllowed,
+  assertMemoryWriteAllowed,
+  assertAgentWriteSandbox,
+} from "./memory-path-guard"
+import * as CheckpointContext from "../session/checkpoint-context"
 import { AppFileSystem } from "@mimo-ai/shared/filesystem"
 
 type Kind = "file" | "directory"
@@ -89,11 +94,28 @@ const memoryWriteEnabled = Effect.gen(function* () {
 })
 
 /**
+ * Whether `checkpoint.writer_patch` is configured (see the patch guard below).
+ *
+ * Same serviceOption shape as memoryWriteEnabled, but the default is `false`
+ * rather than `true`: this flag only closes the window where no attempt is
+ * registered yet, and a missing Config service (unit tests, detached fibers)
+ * must not refuse a legacy writer its only write path. The registered attempt
+ * state is the primary signal and is checked independently of this flag.
+ */
+const checkpointPatchEnabled = Effect.gen(function* () {
+  const svc = yield* Effect.serviceOption(Config.Service)
+  if (Option.isNone(svc)) return false
+  return (yield* svc.value.get()).checkpoint?.writer_patch === true
+})
+
+/**
  * The single write-permission gate for file-mutating tools (edit, write,
  * apply_patch, notebook_edit). Runs every write check in order:
  *   1. external_directory — asks before touching paths outside the worktree
  *      (defers the memory subtree to the memory guard; see the early return above).
  *   2. memory-path-guard — finer authority over the memory tree.
+ *   3. checkpoint-patch guard — the writer may not edit the canonical
+ *      checkpoint.md while the harness owns it (patch mode).
  *
  * Collapsing into one call makes "call one gate but forget another"
  * unrepresentable — a new write tool that calls this cannot drift into
@@ -138,6 +160,22 @@ export const assertWriteAllowed = Effect.fn("Tool.assertWriteAllowed")(function*
     taskId: ctx.taskId,
     writeEnabled: yield* memoryWriteEnabled,
   })
+
+  // 3. checkpoint-patch guard — the writer must not edit the file the harness
+  //    publishes. Contextual, not path-based: the attempt's patch state (keyed
+  //    on the PARENT session + this actor) decides. Both the registry scan and
+  //    the config read are skipped for every other agent, so the main agent's
+  //    write path pays nothing for this check.
+  if (ctx.agent === "checkpoint-writer") {
+    const attempt = ctx.actorID ? CheckpointContext.findByActor(ctx.actorID) : undefined
+    assertCheckpointPatchWriteAllowed({
+      target,
+      agentName: ctx.agent,
+      memoryRoot: path.join(Global.Path.data, "memory"),
+      patchModeEnabled: yield* checkpointPatchEnabled,
+      patch: attempt?.ctx.patch,
+    })
+  }
 })
 
 /**

@@ -79,6 +79,15 @@ const OPENAI_AUDIO_MIMES = [
 // list is what the API accepts, not what the adapter refuses: anything else
 // (e.g. video/webm, video/x-matroska) would be sent and fail server-side.
 const OPENAI_VIDEO_MIMES = ["video/mp4", "video/quicktime", "video/x-msvideo", "video/x-ms-wmv"]
+const OPENAI_RESPONSES_AUDIO_MIMES = [
+  "audio/wav", "audio/wave", "audio/x-wav", "audio/mpeg", "audio/mp3",
+  "audio/mp4", "audio/m4a", "audio/x-m4a", "audio/webm", "audio/ogg",
+]
+
+export function supportsOpenAIResponsesAudio(model: Provider.Model) {
+  // The bundled 3.0.113 adapter predates Responses audio. Only opt in the verified SDK and upstream model.
+  return model.api.npm === "@ai-sdk/openai@3.0.149" && model.api.id === "gpt-6.3-astra"
+}
 
 const TEXT_SUPPORTED: ModalityDeclaration = {
   support: "supported",
@@ -202,11 +211,13 @@ function modelGate(model: Provider.Model, modality: Modality): boolean {
  * modality is `unsupported` for it regardless of what its adapter could carry.
  */
 export function modelDeclaration(model: Provider.Model, modality: Modality): ModalityDeclaration {
-  const adapter = adapterDeclaration(model.api.npm)[modality]
   if (!modelGate(model, modality)) {
     return { support: "unsupported", mimeTypes: [], maxBytes: 0 }
   }
-  return adapter
+  if (modality === "audio" && supportsOpenAIResponsesAudio(model)) {
+    return { support: "supported", mimeTypes: OPENAI_RESPONSES_AUDIO_MIMES, maxBytes: DEFAULT_MAX_MEDIA_BYTES }
+  }
+  return adapterDeclaration(model.api.npm)[modality]
 }
 
 /** One piece of content a sampling request wants to send. */

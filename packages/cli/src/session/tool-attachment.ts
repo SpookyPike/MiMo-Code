@@ -1,4 +1,5 @@
 import type { Provider } from "@/provider"
+import { ModelCapability } from "@/provider/capability-registry"
 
 export type ToolAttachment = {
   mime: string
@@ -70,6 +71,10 @@ function providerAcceptsSynthetic(model: Provider.Model, attachment: ToolAttachm
   if (mime.startsWith("audio/")) {
     if (!isInlineAttachment(attachment)) return false
     if (OPENAI_CHAT_PACKAGES.has(npm)) return OPENAI_AUDIO_MIMES.has(mime)
+    if (ModelCapability.supportsOpenAIResponsesAudio(model)) {
+      const audio = ModelCapability.modelDeclaration(model, "audio")
+      return audio.mimeTypes !== "any" && audio.mimeTypes.includes(mime)
+    }
     return GOOGLE_PACKAGES.has(npm)
   }
   // The patched openai-compatible chat adapter serializes inline video as a
