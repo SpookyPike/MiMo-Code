@@ -77,12 +77,13 @@ it.live("keeps Codex proxy actor affinity and the stateless Responses prefix sta
             },
           ]
           const growing: ModelMessage[] = [...continuation, { role: "user", content: "Check another value." }]
-          const stream = (messages: ModelMessage[], agentID?: string, userAgentID = agentID) =>
+          const stream = (messages: ModelMessage[], agentID?: string, userAgentID = agentID, ephemeral = false) =>
             llm
               .stream({
                 model,
                 sessionID,
                 agentID,
+                ephemeral,
                 user: {
                   id: MessageID.ascending(),
                   sessionID,
@@ -105,6 +106,7 @@ it.live("keeps Codex proxy actor affinity and the stateless Responses prefix sta
           yield* stream(first)
           yield* stream(continuation, "test-1")
           yield* stream(growing, undefined, "test-1")
+          yield* stream(first, "test-1", "test-1", true)
 
           expect(requests.map(({ pathname, sessionID }) => ({ pathname, sessionID }))).toEqual([
             { pathname: "/v1/responses", sessionID: `${sessionID}:test-1` },
@@ -112,6 +114,7 @@ it.live("keeps Codex proxy actor affinity and the stateless Responses prefix sta
             { pathname: "/v1/responses", sessionID },
             { pathname: "/v1/responses", sessionID: `${sessionID}:test-1` },
             { pathname: "/v1/responses", sessionID: `${sessionID}:test-1` },
+            { pathname: "/v1/responses", sessionID: null },
           ])
           const [initial, , , resumed, continued] = requests.map(({ body }) => body)
           const prefix = system.map((content) => expect.objectContaining({ role: "developer", content }))

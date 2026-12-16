@@ -880,7 +880,8 @@ const actorID = input.agentID ?? input.user.agentID
           ...openCodeGoSessionHeaders(input.model, input.sessionID, item.options),
           // Actors share a storage session but have independent histories.
           // codex-proxy uses this identity for affinity and forwards it upstream.
-          ...(input.model.api.npm === "@ai-sdk/openai" &&
+          ...(!input.ephemeral &&
+          input.model.api.npm === "@ai-sdk/openai" &&
           ProviderTransform.isCodexProxyCacheable(input.model.providerID, input.model.api.id)
             ? {
                 "session-id": actorID && actorID !== "main"
