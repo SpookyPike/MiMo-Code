@@ -151,6 +151,27 @@ describe("buildExtractionReflection", () => {
     expect(msg).toContain("checkpoint.md (12000 tokens > 8000 budget)")
     expect(msg).toContain("spillover")
   })
+
+  test("patch mode tells the writer to use checkpoint_patch, not edit checkpoint.md", () => {
+    const msg = buildExtractionReflection(
+      [{ file: "checkpoint.md", rule: "budget-exceeded", severity: "extract-required", detail: "12000 tokens > 8000 budget" }],
+      { patchMode: true },
+    )
+    expect(msg).toContain("EXTRACTION REQUIRED")
+    expect(msg).toContain("checkpoint_patch")
+    expect(msg).toContain("do NOT edit checkpoint.md directly")
+    expect(msg).not.toContain("edit the main file")
+  })
+
+  test("patch-mode reflection message directs checkpoint fixes through checkpoint_patch", () => {
+    const msg = buildReflectionMessage(
+      [{ file: "checkpoint.md", rule: "topic-missing", severity: "error", detail: "missing topic" }],
+      { checkpoint: "/tmp/example/checkpoint.md", memory: "/tmp/example/MEMORY.md" },
+      { patchMode: true },
+    )
+    expect(msg).toContain("checkpoint_patch")
+    expect(msg).toContain("do not edit checkpoint.md directly")
+  })
 })
 
 const VALID =

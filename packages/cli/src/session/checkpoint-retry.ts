@@ -290,6 +290,7 @@ export async function quarantineCheckpoint(
 export function buildReflectionMessage(
   errors: Violation[],
   paths: { checkpoint: string; memory: string },
+  opts?: { patchMode?: boolean },
 ): string {
   const grouped = new Map<string, string[]>()
   for (const e of errors) {
@@ -302,7 +303,9 @@ export function buildReflectionMessage(
   )
   return [
     "<system-reminder>",
-    "The previous attempt at this checkpoint had validation errors. Read your output at the absolute paths below, fix ONLY the issues listed, and write again. Other content may stay the same.",
+    opts?.patchMode
+      ? "The previous attempt at this checkpoint had validation errors. Fix ONLY the issues listed below. For checkpoint.md, send corrected `checkpoint_patch` batches (do not edit checkpoint.md directly); MEMORY.md and notes.md can be edited directly. Other content may stay the same."
+      : "The previous attempt at this checkpoint had validation errors. Read your output at the absolute paths below, fix ONLY the issues listed, and write again. Other content may stay the same.",
     "",
     sections.join("\n\n"),
     "",
@@ -317,9 +320,18 @@ export function buildReflectionMessage(
  * the writer to split over-budget files into spillover files rather than
  * fixing structural errors.
  */
-export function buildExtractionReflection(violations: Violation[]): string {
+export function buildExtractionReflection(violations: Violation[], opts?: { patchMode?: boolean }): string {
   const overBudget = violations.filter((v) => v.severity === "extract-required")
   const files = overBudget.map((v) => `${v.file} (${v.detail})`).join(", ")
+  const apply = opts?.patchMode
+    ? `After extraction:
+  - For MEMORY.md: edit it directly — REMOVE the extracted lines and INSERT an index line near the bottom:
+    "- See <spillover-filename>.md (N entries) — short summary"
+  - For checkpoint.md: do NOT edit checkpoint.md directly — this fire publishes through \`checkpoint_patch\`. Send a \`checkpoint_patch\` batch for each changed section with the trimmed body (extracted lines removed, spillover index line inserted), echoing the BASE_HASH from your prompt. The spillover file itself is written directly.`
+    : `After extraction, edit the main file to:
+  - REMOVE the extracted lines
+  - INSERT an index line near the bottom:
+    "- See <spillover-filename>.md (N entries) — short summary"`
   return `EXTRACTION REQUIRED: The following files exceed their token budget: ${files}.
 
 Extract the LESS-IMPORTANT topic cluster from the over-budget file into a new spillover file:
@@ -332,10 +344,7 @@ Selection criteria for "less important" (extract THESE first):
   - Historical / completed steps before recent / in-progress
   - Topics not directly relevant to the current focus task
 
-After extraction, edit the main file to:
-  - REMOVE the extracted lines
-  - INSERT an index line near the bottom:
-    "- See <spillover-filename>.md (N entries) — short summary"
+${apply}
 
 Re-validation will run after this single extraction.`
 }
