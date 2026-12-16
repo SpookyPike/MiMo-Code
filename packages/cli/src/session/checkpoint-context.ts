@@ -76,6 +76,12 @@ export type CheckpointContext = {
    * is treated as "not proven": an extra re-cover, never a silent gap.
    */
   checkpointHashAtStart?: string
+  /**
+   * sha256 of `MEMORY.md` when this fire started. A MEMORY-only change is still
+   * progress: it is accepted when `checkpointChanged || memoryChanged`, and
+   * absent means "unknown" (not proven, same as checkpointHashAtStart).
+   */
+  memoryHashAtStart?: string
   patch?: PatchState
 }
 

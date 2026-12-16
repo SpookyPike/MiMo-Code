@@ -833,6 +833,7 @@ describe("CheckpointSplitoverPlugin — publication provenance (D16)", () => {
       priorTitles: new Set(),
       expectedRevisions: [],
       checkpointHashAtStart: hashContent(CLEAN_CHECKPOINT),
+      memoryHashAtStart: hashContent(CLEAN_MEMORY),
     })
 
     const hooks = await CheckpointSplitoverPlugin(fakeInput(projectID))
@@ -845,6 +846,32 @@ describe("CheckpointSplitoverPlugin — publication provenance (D16)", () => {
     expect(output.continue).toBeUndefined()
     expect(CheckpointContext.getPublish(sessionID, actorID)).toBeUndefined()
   })
+
+  test("legacy mode accepts a MEMORY-only change as progress", async () => {
+    const sessionID = tmpSessionID()
+    const projectID = tmpProjectID()
+    const actorID = "act_legacy_memory_only"
+    await setupSession(sessionID, projectID)
+    await fs.writeFile(checkpointPath(sessionID), CLEAN_CHECKPOINT)
+    await fs.writeFile(memoryPath(projectID), CLEAN_MEMORY + "- extra rule\n")
+
+    CheckpointContext.set(sessionID, actorID, {
+      priorTitles: new Set(),
+      expectedRevisions: [],
+      checkpointHashAtStart: hashContent(CLEAN_CHECKPOINT),
+      memoryHashAtStart: hashContent(CLEAN_MEMORY),
+    })
+
+    const hooks = await CheckpointSplitoverPlugin(fakeInput(projectID))
+    const reg = hooks["actor.preStop"]
+    if (!reg || typeof reg === "function") throw new Error("expected registration object")
+
+    const output: ActorStopOutput = {}
+    await reg.run({ ...fakeStopInput(sessionID), actorID }, output)
+
+    expect(output.continue).toBeUndefined()
+    expect(CheckpointContext.getPublish(sessionID, actorID)).toBeDefined()
+  })
 })
 
 describe("CheckpointSplitoverPlugin — round 2 regressions", () => {
@@ -855,6 +882,7 @@ describe("CheckpointSplitoverPlugin — round 2 regressions", () => {
     await setupSession(sessionID, projectID)
     await fs.writeFile(memoryPath(projectID), CLEAN_MEMORY)
     await fs.writeFile(checkpointPath(sessionID), PATCH_BASE)
+    await fs.writeFile(notesPath(sessionID), "# Session notes\n\n## [turn 1] keep me\n")
 
     // The exact body that round-trips to the one the base already has: the
     // merge wraps the body in one leading and two trailing newlines, so
@@ -872,6 +900,7 @@ describe("CheckpointSplitoverPlugin — round 2 regressions", () => {
       priorTitles: new Set(),
       expectedRevisions: [],
       checkpointHashAtStart: hashContent(PATCH_BASE),
+      memoryHashAtStart: hashContent(CLEAN_MEMORY),
       patch: state,
     })
 
@@ -884,6 +913,52 @@ describe("CheckpointSplitoverPlugin — round 2 regressions", () => {
 
     expect(CheckpointContext.getPublish(sessionID, actorID)).toBeUndefined()
     expect(await Bun.file(checkpointPath(sessionID)).text()).toBe(PATCH_BASE)
+    // Neither file changed → no publish AND no notes reset (a bare notes drain
+    // is not progress).
+    expect(await Bun.file(notesPath(sessionID)).text()).toContain("keep me")
+  })
+
+  test("A1b: a MEMORY-only change in patch mode publishes without a no-op checkpoint rename", async () => {
+    const sessionID = tmpSessionID()
+    const projectID = tmpProjectID()
+    const actorID = "act_patch_memory_only"
+    await setupSession(sessionID, projectID)
+    await fs.writeFile(checkpointPath(sessionID), PATCH_BASE)
+    await fs.writeFile(notesPath(sessionID), "# Session notes\n\n## [turn 1] keep me\n")
+
+    // Pre-fire memory hash differs from what is on disk now: the writer changed
+    // only MEMORY.md, leaving checkpoint.md byte-identical.
+    const memoryAfter = CLEAN_MEMORY + "- new project rule\n"
+    await fs.writeFile(memoryPath(projectID), memoryAfter)
+
+    const sections = indexSections(PATCH_BASE)
+    const s5 = sections.find((section) => section.title === "§5 Current work")!
+    const raw = PATCH_BASE.slice(s5.headEnd, s5.end)
+    const noopBody = raw.replace(/^\n/, "").replace(/\s+$/, "")
+    const state = patchState(PATCH_BASE, [{ section: "§5", body: noopBody, source_message_ids: [] }])
+    expect(assemblePatch(state).content).toBe(PATCH_BASE)
+
+    CheckpointContext.set(sessionID, actorID, {
+      priorTitles: new Set(),
+      expectedRevisions: [],
+      checkpointHashAtStart: hashContent(PATCH_BASE),
+      memoryHashAtStart: hashContent(CLEAN_MEMORY),
+      patch: state,
+    })
+
+    const hooks = await CheckpointSplitoverPlugin(fakeInput(projectID))
+    const reg = hooks["actor.preStop"]
+    if (!reg || typeof reg === "function") throw new Error("expected registration object")
+
+    const output: ActorStopOutput = {}
+    await reg.run({ ...fakeStopInput(sessionID), actorID }, output)
+
+    expect(output.continue).toBeUndefined()
+    expect(CheckpointContext.getPublish(sessionID, actorID)).toBeDefined()
+    // The no-op rename was skipped: the file is untouched, still byte-identical.
+    expect(await Bun.file(checkpointPath(sessionID)).text()).toBe(PATCH_BASE)
+    // A MEMORY-only fire is progress, so notes were drained/reset.
+    expect(await Bun.file(notesPath(sessionID)).text()).toBe(NOTES_TEMPLATE)
   })
 
   test("A2: a fallback fire still resets notes.md (the model was forbidden from doing it)", async () => {

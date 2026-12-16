@@ -1,4 +1,6 @@
 import { describe, expect } from "bun:test"
+import * as fs from "fs/promises"
+import path from "path"
 import { Deferred, Effect, Layer } from "effect"
 import { Bus } from "../../src/bus"
 import { Config } from "../../src/config"
@@ -13,10 +15,13 @@ import { Log } from "../../src/util"
 import { Plugin } from "../../src/plugin"
 import { provideTmpdirInstance } from "../fixture/fixture"
 import { Session as SessionNs } from "../../src/session"
-import { MessageID, PartID } from "../../src/session/schema"
+import { MessageID, PartID, type SessionID } from "../../src/session/schema"
 import { ModelID, ProviderID } from "../../src/provider/schema"
 import { ProviderTest } from "../fake/provider"
 import * as CheckpointContext from "../../src/session/checkpoint-context"
+import { notesPath } from "../../src/session/checkpoint-paths"
+import { SessionTable } from "../../src/session/session.sql"
+import { Database, eq } from "../../src/storage"
 import { testEffect } from "../lib/effect"
 import * as CrossSpawnSpawner from "../../src/effect/cross-spawn-spawner"
 
@@ -44,6 +49,7 @@ const controllableActor = Layer.effect(
           const outcome = yield* Deferred.make<AgentOutcome>()
           const actorID = `${input.agentType}-${counter}`
           outcomes.push({ actorID, outcome })
+          input.onActorID?.(actorID)
           return { actorID, sessionID: input.sessionID, outcome }
         }),
       cancel: () => Effect.void,
@@ -79,12 +85,9 @@ const env = Layer.mergeAll(
 
 const it = testEffect(env)
 
-// Seed a session with a few messages and start a writer. Returns the session
-// info AND the exact outcome Deferred for THIS writer (captured by the
-// array-length delta, so parallel tests never resolve each other's writer).
-function seedAndStartWriter() {
+// Seed a session with a few messages (no writer yet).
+function seedSessionWithMessages() {
   return Effect.gen(function* () {
-    const svc = yield* SessionCheckpoint.Service
     const ssn = yield* SessionNs.Service
     const info = yield* ssn.create({})
     for (let i = 0; i < 2; i++) {
@@ -104,6 +107,17 @@ function seedAndStartWriter() {
         text: `seed ${i}`,
       })
     }
+    return info
+  })
+}
+
+// Seed a session with a few messages and start a writer. Returns the session
+// info AND the exact outcome Deferred for THIS writer (captured by the
+// array-length delta, so parallel tests never resolve each other's writer).
+function seedAndStartWriter() {
+  return Effect.gen(function* () {
+    const svc = yield* SessionCheckpoint.Service
+    const info = yield* seedSessionWithMessages()
     const idxBefore = outcomes.length
     const started = yield* svc.tryStartCheckpointWriter({
       sessionID: info.id,
@@ -114,6 +128,14 @@ function seedAndStartWriter() {
     const { actorID, outcome } = outcomes[idxBefore]
     return { info, outcome, actorID }
   })
+}
+
+function setWatermark(sessionID: SessionID, value: MessageID) {
+  return Effect.sync(() =>
+    Database.use((d) =>
+      d.update(SessionTable).set({ last_checkpoint_message_id: value }).where(eq(SessionTable.id, sessionID)).run(),
+    ),
+  )
 }
 
 describe("checkpoint watermark is transactional (advances only on writer success)", () => {
@@ -225,6 +247,63 @@ describe("checkpoint watermark is transactional (advances only on writer success
         yield* Effect.sleep("500 millis")
         const after = yield* svc.lastBoundary(info.id).pipe(Effect.catch(() => Effect.succeed(undefined)))
         expect(after ?? undefined).toBeUndefined()
+      }),
+    ),
+  )
+
+  it.live(
+    "boundary check is <=: a watermark already at or past the candidate covers the range, so no writer starts",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const svc = yield* SessionCheckpoint.Service
+        const info = yield* seedSessionWithMessages()
+        const ahead = MessageID.ascending()
+        yield* setWatermark(info.id, ahead)
+        const before = outcomes.length
+
+        const status = yield* svc.tryStartCheckpointWriter({
+          sessionID: info.id,
+          model: { providerID: "test", modelID: "test-model" },
+          promptOps: {} as never,
+        })
+        expect(status).toBe("skipped")
+        expect(outcomes.length).toBe(before)
+      }),
+    ),
+  )
+
+  it.live(
+    "watermark write is monotonic: a late writer success never moves it backward",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const svc = yield* SessionCheckpoint.Service
+        const info = yield* seedSessionWithMessages()
+        const ahead = MessageID.ascending()
+        yield* setWatermark(info.id, ahead)
+        // Unreconciled notes bypass the no-work skip so a writer still spawns.
+        yield* Effect.promise(async () => {
+          await fs.mkdir(path.dirname(notesPath(info.id)), { recursive: true })
+          await fs.writeFile(notesPath(info.id), "# Session notes\n\n## [turn 1] pending\n")
+        })
+
+        const idxBefore = outcomes.length
+        const started = yield* svc.tryStartCheckpointWriter({
+          sessionID: info.id,
+          model: { providerID: "test", modelID: "test-model" },
+          promptOps: {} as never,
+        })
+        expect(started).toBe("started")
+        const { actorID, outcome } = outcomes[idxBefore]
+        CheckpointContext.recordPublish(info.id, actorID)
+        yield* Deferred.succeed(outcome, { status: "success" } as AgentOutcome)
+
+        let running = yield* svc.isWriterRunning(info.id)
+        for (let i = 0; i < 50 && running; i++) {
+          yield* Effect.sleep("20 millis")
+          running = yield* svc.isWriterRunning(info.id)
+        }
+        const after = yield* svc.lastBoundary(info.id).pipe(Effect.catch(() => Effect.succeed(undefined)))
+        expect(after).toBe(ahead)
       }),
     ),
   )
