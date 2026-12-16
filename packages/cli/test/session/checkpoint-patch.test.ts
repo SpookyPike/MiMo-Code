@@ -37,6 +37,7 @@ function newPatch(base: string): PatchState {
     fallback: false,
     correctiveRounds: 0,
     maxCorrectiveRounds: 1,
+    extractRounds: 0,
     patchTokens: 0,
   }
 }

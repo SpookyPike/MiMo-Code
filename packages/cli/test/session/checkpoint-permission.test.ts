@@ -173,6 +173,7 @@ describe("checkpoint patch-mode write gate (T14)", () => {
         resnapshots: 0,
         fallback,
         correctiveRounds: 0,
+        extractRounds: 0,
         maxCorrectiveRounds: 1,
         patchTokens: 0,
       },

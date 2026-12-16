@@ -129,20 +129,20 @@ async function runLegacyMode(
     return
   }
 
+  const paths = { checkpoint: checkpointPath(sessionID), memory: memoryPath(projectID) }
   const extractRequired = violations.filter((v) => v.severity === "extract-required")
+  const errors = violations.filter((v) => v.severity === "error")
   if (extractRequired.length > 0) {
     output.continue = true
-    output.reason = buildExtractionReflection(extractRequired)
+    output.reason =
+      buildExtractionReflection(extractRequired) +
+      (errors.length > 0 ? `\n\n${buildReflectionMessage(errors, paths)}` : "")
     return
   }
 
-  const errors = violations.filter((v) => v.severity === "error")
   if (errors.length > 0) {
     output.continue = true
-    output.reason = buildReflectionMessage(errors, {
-      checkpoint: checkpointPath(sessionID),
-      memory: memoryPath(projectID),
-    })
+    output.reason = buildReflectionMessage(errors, paths)
     return
   }
   // warn-only → fall through, leave output untouched. A warn-only fire still
@@ -235,11 +235,40 @@ async function runPatchMode(
   })
 
   const extractRequired = violations.filter((v) => v.severity === "extract-required")
+  const errors = violations.filter((v) => v.severity === "error")
   if (extractRequired.length > 0) {
-    return corrective(buildExtractionReflection(extractRequired, { patchMode: true }), "extract-required")
+    // Extraction has its own one-shot budget: it does not spend a corrective
+    // validation round (`writer_patch_max_corrective_rounds` defaults to 1 for
+    // real validation errors). A second extraction request is abandoned.
+    const reason =
+      buildExtractionReflection(extractRequired, { patchMode: true }) +
+      (errors.length > 0
+        ? `\n\n${buildReflectionMessage(
+            errors,
+            { checkpoint: checkpointPath(sessionID), memory: memoryPath(projectID) },
+            { patchMode: true },
+          )}`
+        : "")
+    const live = CheckpointContext.peek(sessionID, actorID)
+    if (live?.patch && live.patch.extractRounds < 1) {
+      live.patch.extractRounds += 1
+      output.continue = true
+      output.reason = reason
+      return
+    }
+    log.warn("checkpoint patch attempt exhausted its extraction round without a valid document", {
+      sessionID,
+      actorID,
+      kind: "extract-required",
+    })
+    Telemetry.record("checkpoint.patch.abandoned", {
+      session_id: sessionID,
+      writer_actor_id: actorID,
+      kind: "extract-required",
+    })
+    return
   }
 
-  const errors = violations.filter((v) => v.severity === "error")
   if (errors.length > 0) {
     // Point the reflection at the path the writer can actually see. Under patch
     // mode the file does not contain its work yet, so the message tells it to

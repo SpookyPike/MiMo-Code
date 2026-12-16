@@ -39,6 +39,8 @@ export type PatchState = {
   fallback: boolean
   /** Corrective rounds already requested at preStop. */
   correctiveRounds: number
+  /** Extraction rounds already requested at preStop (capped separately, < 1). */
+  extractRounds: number
   /** Ceiling captured at spawn from checkpoint.writer_patch_max_corrective_rounds. */
   maxCorrectiveRounds: number
   /** Estimated tokens across all accumulated batch bodies (budget proxy). */
