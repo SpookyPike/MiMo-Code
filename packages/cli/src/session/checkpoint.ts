@@ -2,6 +2,7 @@ import fs from "fs/promises"
 import path from "path"
 import { Global } from "@/global"
 import { Bus } from "@/bus"
+import { File } from "../file"
 import { Config } from "@/config"
 import { Flag } from "@/flag/flag"
 import { Memory } from "@/memory"
@@ -1486,6 +1487,7 @@ export const layer: Layer.Layer<
                 .run(),
             ),
           )
+          yield* bus.publish(File.Event.Edited, { file: checkpointPath(input.sessionID) }).pipe(Effect.ignore)
         } else if (outcome.status === "success") {
           log.warn(
             "checkpoint writer reported success with no publish record — leaving watermark unchanged so the delta is re-covered",

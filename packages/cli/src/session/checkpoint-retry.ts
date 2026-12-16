@@ -1,8 +1,6 @@
 import fs from "fs/promises"
 import path from "path"
-import { Data, Effect, Option } from "effect"
-import { Bus } from "@/bus"
-import { File } from "@/file"
+import { Data, Effect } from "effect"
 import { SessionID, MessageID } from "./schema"
 import { ProjectID } from "@/project/schema"
 import {
@@ -256,14 +254,6 @@ export function publishCheckpoint(input: {
           cause,
         }),
     })
-
-    // After the rename: subscribers (e.g. the semantic memory indexer) observe
-    // the published file at its final path. Service-optional so callers with no
-    // Bus context still publish the file.
-    const bus = yield* Effect.serviceOption(Bus.Service)
-    if (Option.isSome(bus)) {
-      yield* bus.value.publish(File.Event.Edited, { file: target }).pipe(Effect.ignore)
-    }
 
     CheckpointContext.recordPublish(input.sessionID, input.actorID, { endMessageID: input.endMessageID })
 

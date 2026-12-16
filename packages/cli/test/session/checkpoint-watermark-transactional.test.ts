@@ -3,6 +3,7 @@ import * as fs from "fs/promises"
 import path from "path"
 import { Deferred, Effect, Layer } from "effect"
 import { Bus } from "../../src/bus"
+import { File } from "../../src/file"
 import { Config } from "../../src/config"
 import { Agent } from "../../src/agent/agent"
 import { Memory } from "../../src/memory"
@@ -19,7 +20,7 @@ import { MessageID, PartID, type SessionID } from "../../src/session/schema"
 import { ModelID, ProviderID } from "../../src/provider/schema"
 import { ProviderTest } from "../fake/provider"
 import * as CheckpointContext from "../../src/session/checkpoint-context"
-import { notesPath } from "../../src/session/checkpoint-paths"
+import { checkpointPath, notesPath } from "../../src/session/checkpoint-paths"
 import { SessionTable } from "../../src/session/session.sql"
 import { Database, eq } from "../../src/storage"
 import { testEffect } from "../lib/effect"
@@ -191,6 +192,29 @@ describe("checkpoint watermark is transactional (advances only on writer success
           yield* Effect.sleep("50 millis")
         }
         expect(wm).toBeTruthy()
+      }),
+    ),
+  )
+
+  it.live(
+    "writer SUCCESS with a publish record publishes File.Event.Edited for the checkpoint path",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const svc = yield* SessionCheckpoint.Service
+        const bus = yield* Bus.Service
+        const edited: string[] = []
+        yield* bus.subscribeCallback(File.Event.Edited, (evt) => {
+          edited.push(evt.properties.file)
+        })
+        const { info, outcome, actorID } = yield* seedAndStartWriter()
+
+        CheckpointContext.recordPublish(info.id, actorID)
+        yield* Deferred.succeed(outcome, { status: "success" } as AgentOutcome)
+
+        for (let i = 0; i < 50 && edited.length === 0; i++) {
+          yield* Effect.sleep("20 millis")
+        }
+        expect(edited).toContain(checkpointPath(info.id))
       }),
     ),
   )

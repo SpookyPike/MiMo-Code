@@ -14,8 +14,6 @@ import {
   loadPriorDiscoveredTitles,
 } from "../../src/session/checkpoint-retry"
 import { checkpointPath, memoryPath, metaDir } from "../../src/session/checkpoint-paths"
-import { Bus } from "../../src/bus"
-import { File } from "../../src/file"
 import type { SessionID } from "../../src/session/schema"
 import { ProjectID } from "../../src/project/schema"
 
@@ -247,27 +245,6 @@ describe("publishCheckpoint (plan §1b)", () => {
     await publish({ sessionID, actorID: "w", content: VALID })
     await publish({ sessionID, actorID: "w", content: next })
     expect(await Bun.file(checkpointPath(sessionID)).text()).toBe(next)
-  })
-
-  test("publishes File.Event.Edited for the published path after the rename", async () => {
-    const sessionID = tmpSessionID()
-    await setupSession(sessionID)
-    await fs.writeFile(checkpointPath(sessionID), "Topic: old\n")
-    const events: Array<{ type: string; file: string }> = []
-    const bus = {
-      publish: (def: { type: string }, props: { file: string }) =>
-        Effect.sync(() => {
-          events.push({ type: def.type, file: props.file })
-        }),
-    } as unknown as Bus.Interface
-
-    await Effect.runPromise(
-      publishCheckpoint({ sessionID, actorID: "w", content: VALID }).pipe(
-        Effect.provideService(Bus.Service, bus),
-      ),
-    )
-
-    expect(events).toEqual([{ type: File.Event.Edited.type, file: checkpointPath(sessionID) }])
   })
 })
 
