@@ -6463,21 +6463,38 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                   // Fork agents are always subagents (lastUser.agentID is set); use
                   // per-actor compaction on overflow (same as non-fork subagent path).
                   if (!isBoundedComputation && (result === "provider-overflow" || result === "threshold-overflow")) {
-                    // Plan §1a: a provider-rejected request that the previous
-                    // compaction already failed to shrink cannot be fixed by
-                    // compacting the same span again. Surface the typed error and
-                    // stop instead of re-entering the overflow loop.
-                    if (
-                      yield* stopOnNoProgressOverflow({
-                        msgs,
+                    const forkOverflowMsgs: MessageV2.WithParts[] = msgs.some((m) => m.info.id === handle.message.id)
+                      ? msgs
+                      : [...msgs, { info: handle.message, parts: MessageV2.parts(handle.message.id) }]
+                    if (result === "provider-overflow") {
+                      // Plan §1a: a provider-rejected request that the previous
+                      // compaction already failed to shrink cannot be fixed by
+                      // compacting the same span again. Surface the typed error and
+                      // stop instead of re-entering the overflow loop.
+                      if (
+                        yield* stopOnNoProgressOverflow({
+                          msgs: forkOverflowMsgs,
+                          sessionID,
+                          agentID: lastUser.agentID,
+                          model,
+                          tokens: handle.message.tokens,
+                          assistant: handle.message,
+                        })
+                      )
+                        return "break" as const
+                    } else if (
+                      yield* overflowMadeNoProgress({
+                        msgs: forkOverflowMsgs,
                         sessionID,
                         agentID: lastUser.agentID,
                         model,
                         tokens: handle.message.tokens,
-                        assistant: handle.message,
                       })
-                    )
-                      return "break" as const
+                    ) {
+                      // Soft threshold overflow on a no-progress lane: never
+                      // compact and never fail a successful step.
+                      return forkClassification.type === "continue" ? "continue" as const : "break" as const
+                    }
                     yield* compaction
                       .create({
                         sessionID,
@@ -6754,7 +6771,6 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                   parts: MessageV2.parts(handle.message.id),
                   processResult: result,
                 })
-                if (process.env.MIMO_DEBUG_OVERFLOW) console.error("DEBUG result", result, "finish", handle.message.finish, "clar", classification.type, "err", !!(handle.message as any).error, "parts", MessageV2.parts(handle.message.id).map(p=>p.type))
                 resetDropsOnProgress(MessageV2.parts(handle.message.id))
                 if (classification.type === "filtered") {
                   yield* writeContentFilterError({ assistant: handle.message })
@@ -6805,20 +6821,34 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                   // Gate must exclude "main" — see comment at the matching gate
                   // earlier in this file (~line 1716) and at checkpoint.ts:715.
                   if (lastUser.agentID && lastUser.agentID !== "main") {
-                    // Plan §1a: the previous compaction already left this lane
-                    // at or above the trigger, so re-compacting the same span is
-                    // a fixed point. Stop with the typed error instead.
-                    if (
-                      yield* stopOnNoProgressOverflow({
+                    if (result === "provider-overflow") {
+                      // Plan §1a hard path: the previous compaction already left
+                      // this lane at or above the trigger, so re-compacting the
+                      // same span is a fixed point. Stop with the typed error.
+                      if (
+                        yield* stopOnNoProgressOverflow({
+                          msgs: overflowMsgs,
+                          sessionID,
+                          agentID: lastUser.agentID,
+                          model,
+                          tokens: handle.message.tokens,
+                          assistant: handle.message,
+                        })
+                      )
+                        return "break" as const
+                    } else if (
+                      yield* overflowMadeNoProgress({
                         msgs: overflowMsgs,
                         sessionID,
                         agentID: lastUser.agentID,
                         model,
                         tokens: handle.message.tokens,
-                        assistant: handle.message,
                       })
-                    )
-                      return "break" as const
+                    ) {
+                      // Soft threshold overflow on a no-progress subagent lane:
+                      // never compact and never fail a successful step.
+                      return classification.type === "continue" ? "continue" as const : "break" as const
+                    }
                     yield* compaction
                       .create({
                         sessionID,
