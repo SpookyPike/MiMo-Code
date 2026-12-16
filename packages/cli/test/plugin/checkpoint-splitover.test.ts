@@ -580,6 +580,38 @@ describe("CheckpointSplitoverPlugin — patch mode", () => {
     expect(await Bun.file(notesPath(sessionID)).text()).toBe(NOTES_TEMPLATE)
   })
 
+  test("extract-required in patch mode → corrective round tells the writer to use checkpoint_patch, never edit checkpoint.md", async () => {
+    const sessionID = tmpSessionID()
+    const projectID = tmpProjectID()
+    const actorID = "act_patch_extract"
+    await setupSession(sessionID, projectID)
+    await fs.writeFile(memoryPath(projectID), CLEAN_MEMORY)
+    await fs.writeFile(checkpointPath(sessionID), "")
+
+    // §1 budget is 500 tokens; a 3000-char body blows past it and triggers extract-required.
+    CheckpointContext.set(sessionID, actorID, {
+      priorTitles: new Set(),
+      expectedRevisions: [],
+      patch: patchState(PATCH_BASE, [
+        { section: "§1", body: "x ".repeat(1500), source_message_ids: [] },
+      ]),
+    })
+
+    const hooks = await CheckpointSplitoverPlugin(fakeInput(projectID))
+    const reg = hooks["actor.preStop"]
+    if (!reg || typeof reg === "function") throw new Error("expected registration object")
+
+    const output: ActorStopOutput = {}
+    await reg.run({ ...fakeStopInput(sessionID), actorID }, output)
+
+    expect(output.continue).toBe(true)
+    expect(output.reason!).toContain("EXTRACTION REQUIRED")
+    expect(output.reason!).toContain("checkpoint_patch")
+    expect(output.reason!).toContain("do NOT edit checkpoint.md directly")
+    expect(output.reason!).not.toContain("edit the main file")
+    expect(CheckpointContext.getPublish(sessionID, actorID)).toBeUndefined()
+  })
+
   test("no batches → one corrective round, nothing published", async () => {
     const sessionID = tmpSessionID()
     const projectID = tmpProjectID()

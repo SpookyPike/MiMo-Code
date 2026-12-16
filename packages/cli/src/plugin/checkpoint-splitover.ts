@@ -236,7 +236,7 @@ async function runPatchMode(
 
   const extractRequired = violations.filter((v) => v.severity === "extract-required")
   if (extractRequired.length > 0) {
-    return corrective(buildExtractionReflection(extractRequired), "extract-required")
+    return corrective(buildExtractionReflection(extractRequired, { patchMode: true }), "extract-required")
   }
 
   const errors = violations.filter((v) => v.severity === "error")
@@ -245,10 +245,14 @@ async function runPatchMode(
     // mode the file does not contain its work yet, so the message tells it to
     // resend a batch rather than to re-read a stale document.
     return corrective(
-      buildReflectionMessage(errors, {
-        checkpoint: checkpointPath(sessionID),
-        memory: memoryPath(projectID),
-      }) +
+      buildReflectionMessage(
+        errors,
+        {
+          checkpoint: checkpointPath(sessionID),
+          memory: memoryPath(projectID),
+        },
+        { patchMode: true },
+      ) +
         "\n\nNOTE: checkpoint.md does not yet contain this fire's patches. Fix the problems by sending corrected `checkpoint_patch` batches — do not try to read them back from CHECKPOINT_PATH.",
       "validation-errors",
     )
