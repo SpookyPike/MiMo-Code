@@ -1,6 +1,6 @@
 ---
 feature: ctx-audit-fixes
-status: designed
+status: in-progress
 updated: 2026-12-16
 source: feat/ctx-opt-integration
 ---
@@ -182,3 +182,9 @@ run (so a valid final patch/legacy edit can still publish).
   exit). All rulings are folded into S2.
 - **2026-12-16** — main-build backport is out of scope by project policy (harness changes
   stay on the experimental build); recorded in S3.
+- **2026-12-16** — after merging W-A/W-B/W-C the tree hung `test/actor/spawn.test.ts`
+  (`Instance.disposeAll` timeouts in afterEach). Debugged by codex `gpt-6.2-sol` (medium):
+  the async-generator idle wrapper in `llm.ts` (from `ace0d018`) left Effect finalizers
+  awaiting `generator.return()` behind a pending `next()` read, stalling cancellation
+  before the abort controller ran. Fixed in `a610df49` — the idle deadline now applies per
+  Effect stream read; the generator is not wrapped.
