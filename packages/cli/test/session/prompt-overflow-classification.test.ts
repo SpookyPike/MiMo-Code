@@ -118,7 +118,7 @@ function hangingWriter(): SpawnImpl {
  * genuine user material arrived since. The trailing synthetic continuation
  * makes the lane resumable without resetting the no-progress verdict.
  */
-function seedNoProgressLane(sessionID: SessionID, sessions: Session.Interface) {
+function seedNoProgressLane(sessionID: SessionID, sessions: Session.Interface, agentID = "main") {
   return Effect.gen(function* () {
     const base = Date.now() - 10_000
     const userId = MessageID.ascending()
@@ -131,7 +131,7 @@ function seedNoProgressLane(sessionID: SessionID, sessions: Session.Interface) {
       id: userId,
       role: "user",
       sessionID,
-      agentID: "main",
+      agentID,
       agent: "build",
       model,
       time: { created: base },
@@ -147,7 +147,7 @@ function seedNoProgressLane(sessionID: SessionID, sessions: Session.Interface) {
       id: boundaryId,
       role: "user",
       sessionID,
-      agentID: "main",
+      agentID,
       agent: "build",
       model,
       time: { created: base + 1000 },
@@ -171,7 +171,7 @@ function seedNoProgressLane(sessionID: SessionID, sessions: Session.Interface) {
       role: "assistant",
       sessionID,
       parentID: boundaryId,
-      agentID: "main",
+      agentID,
       agent: "build",
       mode: "build",
       modelID: ref.modelID,
@@ -195,7 +195,7 @@ function seedNoProgressLane(sessionID: SessionID, sessions: Session.Interface) {
       role: "assistant",
       sessionID,
       parentID: boundaryId,
-      agentID: "main",
+      agentID,
       agent: "build",
       mode: "build",
       modelID: ref.modelID,
@@ -210,7 +210,7 @@ function seedNoProgressLane(sessionID: SessionID, sessions: Session.Interface) {
       id: continueId,
       role: "user",
       sessionID,
-      agentID: "main",
+      agentID,
       agent: "build",
       model,
       time: { created: base + 4000 },
@@ -415,6 +415,45 @@ describe("post-step overflow classification", () => {
                   expect(last.info.id).toBe(result.info.id)
                   // Persisted, not just published: the actor reports failure.
                   expect(last.info.error?.name).toBe("ContextOverflowError")
+                }),
+              ),
+          })
+        } finally {
+          llm.stop()
+        }
+      })
+    },
+    { timeout: 60_000 },
+  )
+
+  test(
+    "soft threshold overflow on a no-progress subagent lane does not compact or fail the step",
+    async () => {
+      await withCheckpointDisabled(async () => {
+        const llm = startLLM([{ lines: textStopResponse("sub soft reply", { promptTokens: 50_000 }) }])
+        try {
+          await using tmp = await tmpdir({
+            git: true,
+            init: (dir) => Bun.write(path.join(dir, "mimocode.json"), mimocodeConfig(llm.origin)),
+          })
+          await Instance.provide({
+            directory: tmp.path,
+            fn: () =>
+              run(
+                Effect.gen(function* () {
+                  const prompt = yield* SessionPrompt.Service
+                  const sessions = yield* Session.Service
+                  const info = yield* sessions.create({ title: "subagent-soft-no-progress" })
+                  yield* seedNoProgressLane(info.id, sessions, "sub-1")
+                  const result = yield* prompt.loop({ sessionID: info.id, agentID: "sub-1" })
+                  expect(llm.calls).toBe(1)
+                  const messages = yield* sessions.messages({ sessionID: info.id, agentID: "sub-1" })
+                  // Only the seeded boundary remains — no fixed-point compaction.
+                  expect(compactionParts(messages)).toHaveLength(1)
+                  const last = finalAssistant(messages)
+                  expect(last.info.id).toBe(result.info.id)
+                  expect(last.info.error).toBeUndefined()
+                  expect(last.parts.some((part) => part.type === "text" && part.text === "sub soft reply")).toBe(true)
                 }),
               ),
           })
