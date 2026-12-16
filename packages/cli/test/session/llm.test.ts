@@ -1331,6 +1331,111 @@ export default async () => ({ "chat.params": async () => {
     })
   }, 15_000)
 
+  test("applies the headerTimeout override to a non-OpenAI provider", async () => {
+    const server = state.server
+    if (!server) throw new Error("Server not initialized")
+
+    const providerID = ProviderID.make("slow-chat")
+    const first = deferred<Capture>()
+    const second = deferred<Capture>()
+    state.queue.push({
+      path: "/chat/completions",
+      resolve: first.resolve,
+      response: async () => {
+        await Bun.sleep(500)
+        return new Response(createChatStream("late"), {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        })
+      },
+    })
+    state.queue.push({
+      path: "/chat/completions",
+      resolve: second.resolve,
+      response: () =>
+        new Response(createChatStream("ok"), {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+    })
+
+    await using tmp = await tmpdir({
+      init: async (dir) => {
+        await Bun.write(
+          path.join(dir, "mimocode.json"),
+          JSON.stringify({
+            $schema: "https://opencode.ai/config.json",
+            enabled_providers: [providerID],
+            provider: {
+              [providerID]: {
+                npm: "@ai-sdk/openai-compatible",
+                options: {
+                  apiKey: "test-key",
+                  baseURL: `${server.url.origin}/v1`,
+                  headerTimeout: 25,
+                },
+                models: { "test/model": {} },
+                retry: {
+                  network: { mode: "bounded", maxRetries: 1, initialDelayMs: 10, maxDelayMs: 10, jitterRatio: 0 },
+                },
+              },
+            },
+          }),
+        )
+      },
+    })
+
+    await Instance.provide({
+      directory: tmp.path,
+      fn: async () => {
+        const model = await AppRuntime.runPromise(
+          Effect.gen(function* () {
+            const provider = yield* Provider.Service
+            return yield* provider.getModel(providerID, ModelID.make("test/model"))
+          }),
+        )
+        const sessionID = SessionID.make("session-test-chat-header-timeout")
+        const agent = {
+          name: "test",
+          mode: "primary",
+          options: {},
+          permission: [{ permission: "*", pattern: "*", action: "allow" }],
+        } satisfies Agent.Info
+        const retries: Array<{ kind: string; phase: string }> = []
+        const unsubscribe = Bus.subscribe(Session.Event.RetryAttempt, (event) => {
+          if (event.properties.sessionID === sessionID) retries.push(event.properties)
+        })
+        const events = await llm
+          .runPromise((svc) =>
+            svc
+              .stream({
+                user: {
+                  id: MessageID.make("user-chat-header-timeout"),
+                  sessionID,
+                  role: "user",
+                  time: { created: Date.now() },
+                  agent: agent.name,
+                  model: { providerID, modelID: model.id },
+                },
+                sessionID,
+                model,
+                agent,
+                system: ["You are a helpful assistant."],
+                messages: [{ role: "user", content: "Hello" }],
+                tools: {},
+              })
+              .pipe(Stream.runCollect),
+          )
+          .finally(unsubscribe)
+
+        expect(retries).toEqual([expect.objectContaining({ kind: "network", phase: "request" })])
+        expect(Array.from(events).some((event) => event.type === "error")).toBe(false)
+        expect((await first.promise).url.pathname.endsWith("/chat/completions")).toBe(true)
+        expect((await second.promise).url.pathname.endsWith("/chat/completions")).toBe(true)
+      },
+    })
+  }, 15_000)
+
   test("accepts user image attachments as data URLs for OpenAI models", async () => {
     const server = state.server
     if (!server) {

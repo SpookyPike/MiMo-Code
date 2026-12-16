@@ -1,16 +1,18 @@
 import { describe, expect, test } from "bun:test"
 import {
+  DEFAULT_HEADER_TIMEOUT,
   DEFAULT_REQUEST_TIMEOUT,
   normalizeTimeoutError,
   requestSignal,
+  resolveHeaderTimeout,
   resolveRequestTimeout,
   trackAbortSource,
   wrapRequestTimeout,
 } from "../../src/provider/provider"
 
 describe("default request timeout", () => {
-  test("an unconfigured provider gets the documented 5-minute default", () => {
-    expect(DEFAULT_REQUEST_TIMEOUT).toBe(300_000)
+  test("an unconfigured provider gets the documented 30-minute default", () => {
+    expect(DEFAULT_REQUEST_TIMEOUT).toBe(1_800_000)
     expect(resolveRequestTimeout(undefined)).toBe(DEFAULT_REQUEST_TIMEOUT)
   })
 
@@ -18,6 +20,20 @@ describe("default request timeout", () => {
     expect(resolveRequestTimeout(61_000)).toBe(61_000)
     expect(resolveRequestTimeout(false)).toBeUndefined()
     expect(resolveRequestTimeout(0)).toBeUndefined()
+  })
+})
+
+describe("default header timeout", () => {
+  test("every provider inherits the 5-minute default when unset", () => {
+    expect(DEFAULT_HEADER_TIMEOUT).toBe(300_000)
+    expect(resolveHeaderTimeout(undefined)).toBe(DEFAULT_HEADER_TIMEOUT)
+    expect(resolveHeaderTimeout(null)).toBe(DEFAULT_HEADER_TIMEOUT)
+  })
+
+  test("explicit number wins and false/0 disables", () => {
+    expect(resolveHeaderTimeout(25)).toBe(25)
+    expect(resolveHeaderTimeout(false)).toBeUndefined()
+    expect(resolveHeaderTimeout(0)).toBeUndefined()
   })
 })
 
