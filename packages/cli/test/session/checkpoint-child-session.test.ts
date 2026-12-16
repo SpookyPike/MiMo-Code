@@ -4,6 +4,8 @@ import path from "path"
 import { Deferred, Effect, Layer } from "effect"
 import { eq } from "drizzle-orm"
 import { Bus } from "../../src/bus"
+import { WriterCachePerf } from "../../src/actor/events"
+import { MessageV2 } from "../../src/session/message-v2"
 import { Config } from "../../src/config"
 import { Agent } from "../../src/agent/agent"
 import { Memory } from "../../src/memory"
@@ -13,7 +15,7 @@ import { spawnRef } from "../../src/actor/spawn-ref"
 import { prefixCaptureRef } from "../../src/session/prefix-capture-ref"
 import { TaskRegistry } from "../../src/task/registry"
 import { SessionCheckpoint } from "../../src/session/checkpoint"
-import { checkpointPath } from "../../src/session/checkpoint-paths"
+import { checkpointPath, notesPath } from "../../src/session/checkpoint-paths"
 import { SessionPrune } from "../../src/session/prune"
 import * as CheckpointContext from "../../src/session/checkpoint-context"
 import { Database } from "../../src/storage"
@@ -41,6 +43,8 @@ const ref = {
 const spawnLog: {
   count: number
   lastInput?: { sessionID: string; parentSessionID?: string; mode: string; task: string }
+  lastActorID?: string
+  contextAtSpawn?: { present: boolean; priorTitles: number; memoryHashAtStart?: string }
 } = { count: 0 }
 const settleNextSuccess: { value: boolean } = { value: false }
 // T10 uses explicit (test-driven) settlement to avoid the documented race
@@ -73,6 +77,15 @@ const recordingActor = Layer.effect(
           }
           const outcome = yield* Deferred.make<AgentOutcome>()
           const actorID = `${input.agentType}-${counter}`
+          spawnLog.lastActorID = actorID
+          // Real spawn calls onActorID synchronously before the work fiber runs.
+          input.onActorID?.(actorID)
+          const ctx = CheckpointContext.peek((input.parentSessionID ?? input.sessionID) as never, actorID)
+          spawnLog.contextAtSpawn = {
+            present: ctx !== undefined,
+            priorTitles: ctx?.priorTitles.size ?? 0,
+            memoryHashAtStart: ctx?.memoryHashAtStart,
+          }
           if (settleNextSuccess.value) {
             settleNextSuccess.value = false
             // Faithful stand-in for the preStop hook: a writer that reports
@@ -138,6 +151,8 @@ const it = testEffect(env)
 const resetSpawnLog = Effect.sync(() => {
   spawnLog.count = 0
   spawnLog.lastInput = undefined
+  spawnLog.lastActorID = undefined
+  spawnLog.contextAtSpawn = undefined
   settleNextSuccess.value = false
   pendingOutcomes.length = 0
   prefixCaptureRef.current = undefined
@@ -199,6 +214,114 @@ describe("checkpoint writer child-session isolation", () => {
         // false topic-missing → MAX_PRE_REACT loop.
         expect(spawnLog.lastInput?.sessionID).toBe(children[0].id)
         expect(spawnLog.lastInput?.parentSessionID).toBe(info.id)
+        // The context entry is registered synchronously via onActorID before
+        // spawn returns, carrying the pre-fire memory hash for publish gating.
+        expect(spawnLog.contextAtSpawn?.present).toBe(true)
+        expect(spawnLog.contextAtSpawn?.memoryHashAtStart).toBeTruthy()
+      }),
+    ),
+  )
+
+  it.live(
+    "loads prior Discovered titles before spawn so the context is complete at onActorID",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        yield* resetSpawnLog
+        const svc = yield* SessionCheckpoint.Service
+        const { info } = yield* seedParentSession()
+        const priorCheckpoint = `Topic: prior
+
+### Execution context
+(none)
+
+### Live resources
+(none)
+
+### Session metadata
+(none)
+
+### Discovered
+- prior title for dedupe
+  Why: test
+  How to apply: test
+
+### Dead ends
+(none)
+`
+        yield* Effect.promise(async () => {
+          await fs.mkdir(path.dirname(checkpointPath(info.id)), { recursive: true })
+          await fs.writeFile(checkpointPath(info.id), priorCheckpoint)
+        })
+
+        const outcome = yield* svc.tryStartCheckpointWriter({
+          sessionID: info.id,
+          model: { providerID: "test", modelID: "test-model" },
+          promptOps: {} as never,
+        })
+        expect(outcome).toBe("started")
+        expect(spawnLog.contextAtSpawn?.present).toBe(true)
+        expect(spawnLog.contextAtSpawn?.priorTitles).toBe(1)
+      }),
+    ),
+  )
+
+  it.live(
+    "WriterCachePerf aggregates the writer CHILD session's messages, not the parent's",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        yield* resetSpawnLog
+        const svc = yield* SessionCheckpoint.Service
+        const ssn = yield* SessionNs.Service
+        const bus = yield* Bus.Service
+        const { info } = yield* seedParentSession()
+        const perfEvents: Array<{ total_input_tokens: number; num_llm_calls: number }> = []
+        yield* bus.subscribeCallback(WriterCachePerf, (evt) => {
+          perfEvents.push({
+            total_input_tokens: evt.properties.total_input_tokens,
+            num_llm_calls: evt.properties.num_llm_calls,
+          })
+        })
+
+        const started = yield* svc.tryStartCheckpointWriter({
+          sessionID: info.id,
+          model: { providerID: "test", modelID: "test-model" },
+          promptOps: {} as never,
+        })
+        expect(started).toBe("started")
+        const childID = spawnLog.lastInput!.sessionID as never
+        const actorID = spawnLog.lastActorID!
+
+        // The writer's assistant row lives in the CHILD session (Axis A).
+        yield* ssn.updateMessage({
+          id: MessageID.ascending(),
+          sessionID: childID,
+          role: "assistant",
+          parentID: MessageID.ascending(),
+          time: { created: Date.now() },
+          agent: "checkpoint-writer",
+          agentID: actorID,
+          mode: "build",
+          modelID: ModelID.make("test-model"),
+          providerID: ProviderID.make("test"),
+          path: { cwd: "/tmp/example", root: "/tmp/example" },
+          cost: 0,
+          tokens: {
+            input: 100,
+            output: 5,
+            reasoning: 0,
+            cache: { read: 900, write: 50 },
+          },
+        } as unknown as MessageV2.Info)
+
+        CheckpointContext.recordPublish(info.id, actorID)
+        yield* Deferred.succeed(pendingOutcomes[pendingOutcomes.length - 1], { status: "success" } as AgentOutcome)
+
+        for (let i = 0; i < 50 && perfEvents.length === 0; i++) {
+          yield* Effect.sleep("20 millis")
+        }
+        expect(perfEvents.length).toBeGreaterThanOrEqual(1)
+        expect(perfEvents[0].total_input_tokens).toBe(1_050)
+        expect(perfEvents[0].num_llm_calls).toBe(1)
       }),
     ),
   )
@@ -504,6 +627,13 @@ describe("checkpoint writer child-session isolation", () => {
           ),
         )
         expect(yield* svc.lastBoundary(info.id)).toBe(previousBoundary)
+
+        // The watermark already covers the candidate range, so the no-work gate
+        // would skip. Unreconciled notes are genuine pending work and still
+        // start a writer (a bare drain alone is not enough to publish).
+        yield* Effect.promise(async () => {
+          await fs.writeFile(notesPath(info.id), "# Session notes\n\n## [turn 1] pending\n")
+        })
 
         // Fire the threshold; the writer spawns and then FAILS.
         yield* prune.fireCheckpoints({

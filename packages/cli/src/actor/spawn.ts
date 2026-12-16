@@ -471,19 +471,10 @@ export const layer = Layer.effect(
               lastResult = turn
 
               iteration++
-              if (iteration > MAX_PRE_REACT) {
-                yield* bus.publish(HookEvent.ReActMaxReached, {
-                  phase: "pre",
-                  actorID: input.actorID,
-                  agentType: input.agentType,
-                })
-                log.warn("actor.preStop hit MAX_PRE_REACT cap; skipping further hook checks", {
-                  actorID: input.actorID,
-                  totalTurns: iteration,
-                })
-                break
-              }
 
+              // preStop runs after EVERY turn, including the last permitted one:
+              // a valid final edit/patch still publishes there. Only RE-ENTRY is
+              // capped at MAX_PRE_REACT.
               const decision = yield* plugin.triggerActorPreStop({
                 sessionID: input.sessionID,
                 parentSessionID: input.parentSessionID,
@@ -498,6 +489,21 @@ export const layer = Layer.effect(
                 task_id: input.task_id,
                 iteration: iteration - 1,
               })
+
+              if (iteration > MAX_PRE_REACT) {
+                if (decision.continue) {
+                  yield* bus.publish(HookEvent.ReActMaxReached, {
+                    phase: "pre",
+                    actorID: input.actorID,
+                    agentType: input.agentType,
+                  })
+                  log.warn("actor.preStop hit MAX_PRE_REACT cap; ending loop without another re-entry", {
+                    actorID: input.actorID,
+                    totalTurns: iteration,
+                  })
+                }
+                break
+              }
               if (!decision.continue) break
               if (!decision.reason) break // defense-in-depth — T4 invariant guarantees this won't fire
 

@@ -445,6 +445,98 @@ describe("actor.preStop ReAct loop", () => {
       await server.stop()
     }
   })
+
+  test("preStop runs on the final allowed turn; a stopping decision there does not publish ReActMaxReached", async () => {
+    const server = startScriptedLLMServer([
+      { lines: textStopResponse("turn1") },
+      { lines: textStopResponse("turn2") },
+      { lines: textStopResponse("turn3") },
+      { lines: textStopResponse("turn4") },
+      { lines: textStopResponse("turn5_unused") },
+    ])
+    try {
+      await using tmp = await tmpdir({
+        init: async (dir) => {
+          const file = path.join(dir, "plugin.ts")
+          await Bun.write(
+            file,
+            [
+              "export default async () => ({",
+              '  "actor.preStop": async (input, output) => {',
+              "    if (input.iteration < 3) {",
+              "      output.continue = true",
+              '      output.reason = "keep going"',
+              "    }",
+              "  },",
+              "})",
+              "",
+            ].join("\n"),
+          )
+          await Bun.write(
+            path.join(dir, "mimocode.json"),
+            JSON.stringify({
+              $schema: "https://opencode.ai/config.json",
+              plugin: [pathToFileURL(file).href],
+              enabled_providers: ["alibaba"],
+              provider: {
+                alibaba: {
+                  options: {
+                    apiKey: "test-key",
+                    baseURL: `${server.origin}/v1`,
+                  },
+                },
+              },
+              agent: {
+                custom: {
+                  model: "alibaba/qwen-plus",
+                },
+              },
+            }),
+          )
+        },
+      })
+
+      const maxReachedEvents: string[] = []
+      await Instance.provide({
+        directory: tmp.path,
+        fn: async () =>
+          AppRuntime.runPromise(
+            Effect.gen(function* () {
+              const bus = yield* Bus.Service
+              yield* bus.subscribe(HookEvent.ReActMaxReached).pipe(
+                Stream.runForEach((p) =>
+                  Effect.sync(() => {
+                    maxReachedEvents.push(p.properties.phase)
+                  }),
+                ),
+                Effect.forkScoped,
+              )
+              const actor = yield* Actor.Service
+              const session = yield* Session.Service
+              const sess = yield* session.create({ title: "preStop final turn" })
+              const result = yield* actor.spawn({
+                mode: "subagent",
+                sessionID: sess.id,
+                agentType: "custom",
+                task: "go",
+                context: "none",
+                tools: [],
+                background: false,
+              })
+              yield* Deferred.await(result.outcome)
+              yield* Effect.sleep("100 millis")
+            }).pipe(Effect.scoped),
+          ),
+      })
+
+      // The hook stopped on iteration 3 (the 4th turn): preStop was invoked on
+      // the final allowed turn, so no cap event fired.
+      expect(server.captures.length).toBe(4)
+      expect(maxReachedEvents).toEqual([])
+    } finally {
+      await server.stop()
+    }
+  })
 })
 
 describe("actor.postStop ReAct loop", () => {

@@ -36,7 +36,7 @@ const ref = {
 // settle watcher fires deterministically (mirrors checkpoint-child-session.test.ts).
 const spawnLog: {
   count: number
-  lastInput?: { sessionID: string; mode: string; forkContext?: unknown; tools?: readonly string[] }
+  lastInput?: { sessionID: string; mode: string; task: string; forkContext?: unknown; tools?: readonly string[] }
 } = { count: 0 }
 const captureLog: { calls: Array<{ sessionID: string; agentName: string; msgsLen: number; firstMsgRole?: string; firstMsgID?: string }> } = { calls: [] }
 
@@ -55,6 +55,7 @@ const recordingActor = Layer.effect(
           spawnLog.lastInput = {
             sessionID: input.sessionID,
             mode: input.mode,
+            task: input.task,
             forkContext: input.forkContext,
             tools: Array.isArray(input.tools) ? input.tools : undefined,
           }
@@ -616,6 +617,9 @@ describe("writer tool whitelist vs checkpoint.writer_patch", () => {
           })
           expect(started).toBe("started")
           expect(spawnLog.lastInput!.tools).toContain("checkpoint_patch")
+          // writer_patch_max_batches defaults to 11 (one batch per section), so a
+          // full 11-section fire does not immediately fall back to legacy.
+          expect(spawnLog.lastInput!.task).toContain("Budget for this fire: 11 batches")
           // Still an exact list, never a sentinel: the writer's other tools are
           // unchanged, and no wildcard is present.
           expect(spawnLog.lastInput!.tools).not.toContain("mcp:*")

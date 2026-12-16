@@ -125,29 +125,29 @@ async function runLegacyMode(
     sessionID,
   })
   if (violations.length === 0) {
-    await recordLegacyPublish(sessionID, actorID, ctx, onDisk)
+    await recordLegacyPublish(sessionID, actorID, ctx, onDisk, projectID)
     return
   }
 
+  const paths = { checkpoint: checkpointPath(sessionID), memory: memoryPath(projectID) }
   const extractRequired = violations.filter((v) => v.severity === "extract-required")
+  const errors = violations.filter((v) => v.severity === "error")
   if (extractRequired.length > 0) {
     output.continue = true
-    output.reason = buildExtractionReflection(extractRequired)
+    output.reason =
+      buildExtractionReflection(extractRequired) +
+      (errors.length > 0 ? `\n\n${buildReflectionMessage(errors, paths)}` : "")
     return
   }
 
-  const errors = violations.filter((v) => v.severity === "error")
   if (errors.length > 0) {
     output.continue = true
-    output.reason = buildReflectionMessage(errors, {
-      checkpoint: checkpointPath(sessionID),
-      memory: memoryPath(projectID),
-    })
+    output.reason = buildReflectionMessage(errors, paths)
     return
   }
   // warn-only → fall through, leave output untouched. A warn-only fire still
   // published: the content is on disk and nothing blocks the watermark.
-  await recordLegacyPublish(sessionID, actorID, ctx, onDisk)
+  await recordLegacyPublish(sessionID, actorID, ctx, onDisk, projectID)
 }
 
 /**
@@ -235,11 +235,40 @@ async function runPatchMode(
   })
 
   const extractRequired = violations.filter((v) => v.severity === "extract-required")
+  const errors = violations.filter((v) => v.severity === "error")
   if (extractRequired.length > 0) {
-    return corrective(buildExtractionReflection(extractRequired, { patchMode: true }), "extract-required")
+    // Extraction has its own one-shot budget: it does not spend a corrective
+    // validation round (`writer_patch_max_corrective_rounds` defaults to 1 for
+    // real validation errors). A second extraction request is abandoned.
+    const reason =
+      buildExtractionReflection(extractRequired, { patchMode: true }) +
+      (errors.length > 0
+        ? `\n\n${buildReflectionMessage(
+            errors,
+            { checkpoint: checkpointPath(sessionID), memory: memoryPath(projectID) },
+            { patchMode: true },
+          )}`
+        : "")
+    const live = CheckpointContext.peek(sessionID, actorID)
+    if (live?.patch && live.patch.extractRounds < 1) {
+      live.patch.extractRounds += 1
+      output.continue = true
+      output.reason = reason
+      return
+    }
+    log.warn("checkpoint patch attempt exhausted its extraction round without a valid document", {
+      sessionID,
+      actorID,
+      kind: "extract-required",
+    })
+    Telemetry.record("checkpoint.patch.abandoned", {
+      session_id: sessionID,
+      writer_actor_id: actorID,
+      kind: "extract-required",
+    })
+    return
   }
 
-  const errors = violations.filter((v) => v.severity === "error")
   if (errors.length > 0) {
     // Point the reflection at the path the writer can actually see. Under patch
     // mode the file does not contain its work yet, so the message tells it to
@@ -270,12 +299,14 @@ async function runPatchMode(
     )
   }
 
-  // The same "prove THIS fire published" rule the legacy path enforces. A
-  // no-op batch (one that round-trips to the body the base already has) makes
-  // the assembled document byte-identical to the snapshot, so publishing it
-  // would advance the watermark without covering anything.
-  if (hashContent(assembled.content) === patch.baseHash) {
-    log.warn("assembled checkpoint is identical to the pre-fire document — not publishing", {
+  // The same "prove THIS fire published" rule the legacy path enforces, plus
+  // the MEMORY-only rule: a fire is accepted when EITHER file changed. A no-op
+  // batch whose assembled document round-trips to the base changed nothing, and
+  // a bare notes drain is not progress either.
+  const checkpointChanged = hashContent(assembled.content) !== patch.baseHash
+  const memoryChanged = await memoryChangedSinceStart(projectID, ctx)
+  if (!checkpointChanged && !memoryChanged) {
+    log.warn("assembled checkpoint and MEMORY.md are identical to the pre-fire documents — not publishing", {
       sessionID,
       actorID,
     })
@@ -283,14 +314,20 @@ async function runPatchMode(
     return
   }
 
-  try {
-    await Effect.runPromise(
-      publishCheckpoint({ sessionID, actorID, content: assembled.content }),
-    )
-  } catch (err) {
-    log.error("checkpoint publication failed; watermark will not advance", { err, sessionID, actorID })
-    Telemetry.record("checkpoint.publish.failed", { session_id: sessionID, writer_actor_id: actorID })
-    return
+  if (checkpointChanged) {
+    try {
+      await Effect.runPromise(
+        publishCheckpoint({ sessionID, actorID, content: assembled.content }),
+      )
+    } catch (err) {
+      log.error("checkpoint publication failed; watermark will not advance", { err, sessionID, actorID })
+      Telemetry.record("checkpoint.publish.failed", { session_id: sessionID, writer_actor_id: actorID })
+      return
+    }
+  } else {
+    // MEMORY-only change: checkpoint.md is byte-identical to the snapshot, so
+    // skip the no-op rename and record the publication directly.
+    CheckpointContext.recordPublish(sessionID, actorID)
   }
 
   // Notes reset, HARNESS-side and strictly after publication. The model used to
@@ -310,16 +347,20 @@ async function recordLegacyPublish(
   actorID: string,
   ctx: CheckpointContext.CheckpointContext,
   onDisk: string,
+  projectID: ProjectID,
 ): Promise<void> {
   // A valid file is not proof that THIS fire wrote it. On the legacy path the
   // writer edits in place and leaves no other trace, so a fire that wrote
   // nothing still leaves a valid file behind from a previous fire — and
   // recording a publish for it would advance the watermark over a span nothing
-  // covers. The pre-fire hash is the only evidence of a real write. Unknown
-  // (no captured hash) is treated as "not proven": re-cover, never skip.
-  const changed = ctx.checkpointHashAtStart !== undefined && hashContent(onDisk) !== ctx.checkpointHashAtStart
-  if (!changed) {
-    log.warn("checkpoint writer left checkpoint.md unchanged — not recording a publication", {
+  // covers. The pre-fire hashes are the only evidence of a real write; unknown
+  // (no captured hash) is treated as "not proven": re-cover, never skip. A
+  // MEMORY-only change still counts as progress.
+  const checkpointChanged =
+    ctx.checkpointHashAtStart !== undefined && hashContent(onDisk) !== ctx.checkpointHashAtStart
+  const memoryChanged = await memoryChangedSinceStart(projectID, ctx)
+  if (!checkpointChanged && !memoryChanged) {
+    log.warn("checkpoint writer left checkpoint.md and MEMORY.md unchanged — not recording a publication", {
       sessionID,
       actorID,
     })
@@ -330,4 +371,15 @@ async function recordLegacyPublish(
   // A fire that began in patch mode never had the model-driven reset, so the
   // harness still owns it. A pure legacy fire keeps the model-driven reset.
   if (ctx.patch) return resetNotes(sessionID, actorID)
+}
+
+async function memoryChangedSinceStart(
+  projectID: ProjectID,
+  ctx: CheckpointContext.CheckpointContext,
+): Promise<boolean> {
+  if (ctx.memoryHashAtStart === undefined) return false
+  const onDisk = await Bun.file(memoryPath(projectID))
+    .text()
+    .catch(() => "")
+  return hashContent(onDisk) !== ctx.memoryHashAtStart
 }

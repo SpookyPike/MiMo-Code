@@ -39,6 +39,8 @@ export type PatchState = {
   fallback: boolean
   /** Corrective rounds already requested at preStop. */
   correctiveRounds: number
+  /** Extraction rounds already requested at preStop (capped separately, < 1). */
+  extractRounds: number
   /** Ceiling captured at spawn from checkpoint.writer_patch_max_corrective_rounds. */
   maxCorrectiveRounds: number
   /** Estimated tokens across all accumulated batch bodies (budget proxy). */
@@ -74,6 +76,12 @@ export type CheckpointContext = {
    * is treated as "not proven": an extra re-cover, never a silent gap.
    */
   checkpointHashAtStart?: string
+  /**
+   * sha256 of `MEMORY.md` when this fire started. A MEMORY-only change is still
+   * progress: it is accepted when `checkpointChanged || memoryChanged`, and
+   * absent means "unknown" (not proven, same as checkpointHashAtStart).
+   */
+  memoryHashAtStart?: string
   patch?: PatchState
 }
 

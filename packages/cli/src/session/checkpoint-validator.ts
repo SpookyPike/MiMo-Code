@@ -103,7 +103,11 @@ export function validateSnapshot(body: string, filename: string): Violation[] {
 }
 
 export function extractDiscoveredEntries(body: string): { title: string; block: string }[] {
-  const match = body.match(/^(?:Topic:.*\n+)?### discovered\s*\n([\s\S]*?)(?=\n### |$)/i)
+  // `### Discovered` lives inside §7, so it can appear anywhere in the document,
+  // not only straight after the Topic line.
+  // `(?![\s\S])` is end-of-input even under the `m` flag (where `$` would match
+  // every line end and truncate the capture at the first line).
+  const match = body.match(/^### discovered[ \t]*\r?\n([\s\S]*?)(?=\r?\n### |(?![\s\S]))/im)
   if (!match) return []
   const block = match[1]
   const entries: { title: string; block: string }[] = []

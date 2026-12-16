@@ -2,6 +2,7 @@ import fs from "fs/promises"
 import path from "path"
 import { Global } from "@/global"
 import { Bus } from "@/bus"
+import { File } from "../file"
 import { Config } from "@/config"
 import { Flag } from "@/flag/flag"
 import { Memory } from "@/memory"
@@ -13,7 +14,7 @@ import { ActorRegistry } from "@/actor/registry"
 import type { AgentOutcome, FailureInfo, ForkContext } from "@/actor/spawn"
 import { spawnRef } from "@/actor/spawn-ref"
 import { prefixCaptureRef } from "./prefix-capture-ref"
-import { Database, and, eq, inArray, isNull, not, or } from "@/storage"
+import { Database, and, eq, inArray, isNull, lt, not, or } from "@/storage"
 import { InboxTable } from "@/inbox/inbox.sql"
 import { Instance } from "@/project/instance"
 import { ProjectID } from "@/project/schema"
@@ -510,6 +511,12 @@ function composeWriterPrompt(input: {
   }
 }): string {
   const patch = input.patch
+  const toolList = patch
+    ? "read, write, edit, apply_patch, glob, grep, task, checkpoint_patch"
+    : "read, write, edit, apply_patch, glob, grep, task"
+  const availableTools = patch
+    ? "read, write, edit, apply_patch, glob, grep, task and checkpoint_patch"
+    : "read, write, edit, apply_patch, glob, grep and task"
   const notesReset = patch
     ? [
         "For notes.md: do NOT write NOTES_PATH. The harness resets notes.md to its template AFTER the checkpoint is published, so a crash between a model-driven reset and publication cannot lose the entries. Anything in notes.md you want kept must reach checkpoint §9 (or §3/§7/§11) through a checkpoint_patch batch in this fire.",
@@ -523,7 +530,7 @@ function composeWriterPrompt(input: {
       ].join("\n")
   return [
     "<system-reminder>",
-    "You are now operating in checkpoint-writer mode. Ignore the general coding-assistant framing in the system prompt above. The read, write, edit, glob, grep, and task tools are available; do not invoke others.",
+    `You are now operating in checkpoint-writer mode. Ignore the general coding-assistant framing in the system prompt above. The ${availableTools} tools are available; do not invoke others.`,
     "",
     "========================================================================",
     "ABSOLUTE PATHS — USE THESE VERBATIM. NEVER COMPUTE, INFER, OR MODIFY.",
@@ -595,10 +602,9 @@ function composeWriterPrompt(input: {
           "",
         ].join("\n")
       : "",
-    PROMPT_CHECKPOINT_WRITER.replace("{{SECTION_BUDGETS}}", renderSectionBudgets(CHECKPOINT_SECTION_BUDGETS)).replace(
-      "{{NOTES_RESET}}",
-      notesReset,
-    ),
+    PROMPT_CHECKPOINT_WRITER.replace("{{SECTION_BUDGETS}}", renderSectionBudgets(CHECKPOINT_SECTION_BUDGETS))
+      .replace("{{NOTES_RESET}}", notesReset)
+      .replace("{{TOOL_LIST}}", toolList),
     "</system-reminder>",
     "",
     `Write the next checkpoint for this session.`,
@@ -669,12 +675,15 @@ function renderActiveIntent(
       const msg = msgs[i]
       if (msg.info.role !== "user") continue
       if (isBoundaryUser(msg)) continue
+      // Hook/agent/machine-injected turns are not the user's own words. A
+      // synthetic-only user message already yields empty text via userMsgText.
+      if (msg.info.provenance) continue
       const text = userMsgText(msg.parts as Array<{ type: string; text?: string; synthetic?: boolean }>)
       if (!text.trim()) continue
       const messageID = msg.info.id
       return [
         `ACTIVE_INTENT_MESSAGE_ID = ${messageID}`,
-        "Exact user text of that message (quote it verbatim in §1; SECRET EXCLUSION still applies):",
+        "Latest real user message at/below the watermark. Per §1 Rule 1.5, update §1 and quote this text verbatim ONLY when it is the commitment-style active intent being written into §1; keep an existing §1 unchanged for inspection-style prompts (SECRET EXCLUSION still applies):",
         "",
         truncateVerbatimUserMsg(text, 500, messageID),
       ].join("\n")
@@ -1079,7 +1088,7 @@ export const layer: Layer.Layer<
       const progressItems = yield* Effect.promise(() =>
         buildProgressDiffItems(input.sessionID).catch(() => [] as ProgressDiffItem[]),
       )
-      const boundaryUnchanged = lastCheckpointMessageID !== undefined && lastCheckpointMessageID === endMessageID
+      const boundaryUnchanged = lastCheckpointMessageID !== undefined && endMessageID <= lastCheckpointMessageID
       if (boundaryUnchanged && progressItems.length === 0) {
         const unreconciledNotes = yield* Effect.promise(() => hasUnreconciledNotes(input.sessionID))
         if (!unreconciledNotes) {
@@ -1129,10 +1138,12 @@ export const layer: Layer.Layer<
       //   - both modes: the "did THIS fire change anything" reference the
       //     publication gate needs (see CheckpointContext.checkpointHashAtStart).
       const baseSnapshot = yield* Effect.promise(() => Bun.file(checkpointFile).text().catch(() => ""))
+      const memorySnapshot = yield* Effect.promise(() => Bun.file(memoryFile).text().catch(() => ""))
+      const checkpointHashAtStart = hashContent(baseSnapshot)
       const patchPrompt = patchMode
         ? {
-            baseHash: hashContent(baseSnapshot),
-            maxBatches: cfg.checkpoint?.writer_patch_max_batches ?? 3,
+            baseHash: checkpointHashAtStart,
+            maxBatches: cfg.checkpoint?.writer_patch_max_batches ?? 11,
             maxCorrectiveRounds: cfg.checkpoint?.writer_patch_max_corrective_rounds ?? 1,
             tokenCeiling: cfg.checkpoint?.writer_patch_token_ceiling ?? 50_000,
             headings: indexSections(baseSnapshot).map((section) => section.title),
@@ -1162,6 +1173,35 @@ export const layer: Layer.Layer<
       if (!actor) {
         log.warn("tryStartCheckpointWriter skipping — Actor service unavailable", { sessionID: input.sessionID })
         return "skipped" as const
+      }
+
+      // Load prior Discovered titles before the spawn so the per-actor context is
+      // complete the instant the actor exists: actor.spawn fires onActorID
+      // synchronously after registration and BEFORE the writer's first turn, so
+      // the preStop hook can read this entry with no spawn/set race.
+      const priorTitles = yield* Effect.promise(() => loadPriorDiscoveredTitles(input.sessionID))
+      const attemptContext: CheckpointContext.CheckpointContext = {
+        priorTitles,
+        expectedRevisions: [],
+        // Patch mode: the base snapshot captured before the spawn, the CAS
+        // token derived from it, and the per-attempt budget counters. Absent
+        // in legacy mode, which is what makes the splitover hook validate the
+        // file on disk instead of an assembled document.
+        checkpointHashAtStart,
+        memoryHashAtStart: hashContent(memorySnapshot),
+        patch: patchMode
+          ? {
+              base: baseSnapshot,
+              baseHash: checkpointHashAtStart,
+              batches: [],
+              resnapshots: 0,
+              fallback: false,
+              correctiveRounds: 0,
+              extractRounds: 0,
+              maxCorrectiveRounds: cfg.checkpoint?.writer_patch_max_corrective_rounds ?? 1,
+              patchTokens: 0,
+            }
+          : undefined,
       }
 
       // Axis B: branch forkContext shape on config.checkpoint.fork.
@@ -1397,37 +1437,10 @@ export const layer: Layer.Layer<
         },
         background: true,
         forkContext: forkCtx,
+        onActorID: (id) => CheckpointContext.set(input.sessionID, id, attemptContext),
       })
 
       const actorID = result.actorID
-
-      // Capture priorTitles (from checkpoint.md as it stood at the watermark)
-      // and register the per-actor context entry BEFORE the writer's first
-      // turn so the splitover plugin's preStop hook can read it. The set
-      // runs in microseconds; the writer's first LLM round-trip takes
-      // seconds — no race in practice. See spec §6.1.
-      const priorTitles = yield* Effect.promise(() => loadPriorDiscoveredTitles(input.sessionID))
-      CheckpointContext.set(input.sessionID, actorID, {
-        priorTitles,
-        expectedRevisions: [],
-        // Patch mode: the base snapshot captured before the spawn, the CAS
-        // token derived from it, and the per-attempt budget counters. Absent
-        // in legacy mode, which is what makes the splitover hook validate the
-        // file on disk instead of an assembled document.
-        checkpointHashAtStart: hashContent(baseSnapshot),
-        patch: patchMode
-          ? {
-                base: baseSnapshot,
-                baseHash: hashContent(baseSnapshot),
-                batches: [],
-                resnapshots: 0,
-                fallback: false,
-                correctiveRounds: 0,
-                maxCorrectiveRounds: cfg.checkpoint?.writer_patch_max_corrective_rounds ?? 1,
-                patchTokens: 0,
-              }
-          : undefined,
-      })
 
       writers.set(input.sessionID, { writing: result.outcome })
 
@@ -1460,10 +1473,21 @@ export const layer: Layer.Layer<
             Database.use((d) =>
               d.update(SessionTable)
                 .set({ last_checkpoint_message_id: endMessageID as MessageID })
-                .where(eq(SessionTable.id, input.sessionID))
+                // Monotonic: a non-blocking rebuild or a concurrent writer must
+                // never move the watermark backwards below an already-committed range.
+                .where(
+                  and(
+                    eq(SessionTable.id, input.sessionID),
+                    or(
+                      isNull(SessionTable.last_checkpoint_message_id),
+                      lt(SessionTable.last_checkpoint_message_id, endMessageID as MessageID),
+                    ),
+                  ),
+                )
                 .run(),
             ),
           )
+          yield* bus.publish(File.Event.Edited, { file: checkpointPath(input.sessionID) }).pipe(Effect.ignore)
         } else if (outcome.status === "success") {
           log.warn(
             "checkpoint writer reported success with no publish record — leaving watermark unchanged so the delta is re-covered",
@@ -1542,7 +1566,7 @@ export const layer: Layer.Layer<
         // F44: aggregate writer slice tokens and emit cache-perf metric so
         // prefix-cache reuse is empirically observable. Degrades to zeros if
         // aggregation fails (e.g. session messages unavailable post-shutdown).
-        const stats = yield* aggregateWriterCacheMetrics(session, input.sessionID, result.actorID).pipe(
+        const stats = yield* aggregateWriterCacheMetrics(session, writerChildSession.id, result.actorID).pipe(
           Effect.catch(() =>
             Effect.succeed({
               total_input_tokens: 0,
@@ -2491,3 +2515,4 @@ export * as SessionCheckpoint from "./checkpoint"
 // Test-only re-export so test code can call composeWriterPrompt without
 // triggering the full SessionCheckpoint Service stack.
 export { composeWriterPrompt as composeWriterPromptForTest }
+export { renderActiveIntent as renderActiveIntentForTest }
