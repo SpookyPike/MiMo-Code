@@ -277,7 +277,7 @@ const InfoSchema = Schema.Struct({
       }),
       writer_patch_max_batches: Schema.optional(PositiveInt).annotate({
         description:
-          "Ceiling on distinct sections a checkpoint_patch attempt may change. Resending a section the attempt already recorded replaces it and does not consume the ceiling. Exceeding it falls back to the legacy in-place writer for that attempt, and the fallback is counted in WriterCachePerf. Default: 3.",
+          "Ceiling on distinct sections a checkpoint_patch attempt may change. Resending a section the attempt already recorded replaces it and does not consume the ceiling. Exceeding it falls back to the legacy in-place writer for that attempt, and the fallback is counted in WriterCachePerf. Default: 11.",
       }),
       writer_patch_max_corrective_rounds: Schema.optional(NonNegativeInt).annotate({
         description:
