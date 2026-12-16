@@ -57,6 +57,44 @@ describe("CheckpointContext", () => {
     expect(CheckpointContext.get(sid, aid)).toBeUndefined()
   })
 
+  test("remove with a stale writerSessionID leaves a successor writer's context in the slot", () => {
+    const sid = tmpSessionID()
+    const childA = tmpSessionID()
+    const childB = tmpSessionID()
+    CheckpointContext.set(sid, "checkpoint-writer-1", {
+      priorTitles: new Map(),
+      expectedRevisions: [],
+      writerSessionID: childA,
+    })
+    CheckpointContext.set(sid, "checkpoint-writer-1", {
+      priorTitles: new Map(),
+      expectedRevisions: [],
+      writerSessionID: childB,
+    })
+
+    // The settling (stale) writer must not evict the successor.
+    CheckpointContext.remove(sid, "checkpoint-writer-1", childA)
+    expect(CheckpointContext.get(sid, "checkpoint-writer-1")?.writerSessionID).toBe(childB)
+
+    // The current writer's own removal still clears the slot.
+    CheckpointContext.remove(sid, "checkpoint-writer-1", childB)
+    expect(CheckpointContext.get(sid, "checkpoint-writer-1")).toBeUndefined()
+  })
+
+  test("set clears a previous writer's publish record for the reused slot", () => {
+    const sid = tmpSessionID()
+    const aid = "checkpoint-writer-1"
+    CheckpointContext.recordPublish(sid, aid, { checkpointChanged: true })
+    expect(CheckpointContext.getPublish(sid, aid)).toBeDefined()
+
+    CheckpointContext.set(sid, aid, {
+      priorTitles: new Map(),
+      expectedRevisions: [],
+      writerSessionID: tmpSessionID(),
+    })
+    expect(CheckpointContext.getPublish(sid, aid)).toBeUndefined()
+  })
+
   test("get on missing entry returns undefined", () => {
     expect(CheckpointContext.get(tmpSessionID(), "act_never_set")).toBeUndefined()
   })

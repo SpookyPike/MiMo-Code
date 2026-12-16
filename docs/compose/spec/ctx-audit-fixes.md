@@ -62,7 +62,13 @@ run (so a valid final patch/legacy edit can still publish).
   in its CHILD session while the attempt context is stored under the parent session + actor
   id, and actorIDs collide across sessions (each fire spawns a fresh child session, so the
   id is always `checkpoint-writer-1`) — the attempt records `writerSessionID` at spawn and
-  `findByActor` / `markMemoryWrite` / the `checkpoint_patch` tool match on it. In patch
+  `findByActor` / `markMemoryWrite` / the `checkpoint_patch` tool match on it.
+  `CheckpointContext.remove(sessionID, actorID, writerSessionID)` is generation-guarded so
+  a settling writer cannot evict a queued successor that reused the slot, and `set()`
+  clears the slot's stale publish record; the writer's own removal runs before the pending
+  writer is drained and again in the settlement `Effect.ensuring`. The project id is
+  resolved from the session row (`sessionInfo.projectID`) / `InstanceState.context`, never
+  the raw `Instance.current` ALS (absent on detached fibers). In patch
   mode a MEMORY-only fire sends no batch and still publishes (the empty-batch gate applies
   only when the memory hash did not move). A MEMORY-only publish skips the no-op rename, records the publish
   and does NOT reset notes (notes reset only when checkpoint.md itself changed); neither
@@ -214,6 +220,17 @@ run (so a valid final patch/legacy edit can still publish).
   instead of titles alone. Medium: MEMORY.md change attribution; Minor: leftover debug
   line, settle-watcher event location, subagent threshold-overflow still fatal. All fixed
   (spec updated above) before re-review.
+- **2026-12-16** — agy review round 4 (`gemini-4-carbon-high`, commit `feb6546f`):
+  NOT READY — 1 Major, 1 Medium, 1 Minor. Major: writer actorIDs repeat across fires, so
+  the settling writer's `Effect.ensuring` `CheckpointContext.remove(parent, actorID)`
+  evicted a queued successor's context (and its publish record) — fixed by a
+  generation-guarded `remove(..., writerSessionID)` + `set()` clearing stale publish
+  records + removing the writer's own entry before draining the pending writer. Medium:
+  `assertWriteAllowed` resolved `projectID` from the raw ALS (`Instance.current`), which
+  on a detached/foreign-ALS fiber did not match the memory path and silently dropped
+  MEMORY.md attribution — fixed to use `InstanceState.context` (and
+  `sessionInfo.projectID` in `tryStartCheckpointWriter`). Minor: `ActorWaiter`'s fallback
+  `finalText` extraction ignored `!synthetic` — fixed.
 - **2026-12-16** — agy review round 3 (`gemini-4-carbon-high`, commit `cc35e27f`; opus
   5h limit was exhausted): NOT READY — 2 Major, 1 Medium, 1 Minor. Major 1: a patch-mode
   MEMORY-only fire sends zero batches, but `runPatchMode` rejected `batches.length === 0`

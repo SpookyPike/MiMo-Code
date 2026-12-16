@@ -1036,13 +1036,10 @@ export const layer: Layer.Layer<
 
       // v5 paths: single checkpoint.md per session, single memory.md per
       // project (carries across sessions in the same repo), task narrative
-      // under <sid>/tasks/<id>/. Resolve projectID once HERE — Instance.current
-      // is ALS-bound and lost once the writer subagent fiber detaches.
-      const projectID =
-        (yield* Effect.try({
-          try: () => Instance.current?.project?.id as ProjectID | undefined,
-          catch: () => undefined,
-        }).pipe(Effect.orElseSucceed(() => undefined))) ?? ProjectID.global
+      // under <sid>/tasks/<id>/. The session row already carries its project —
+      // raw Instance.current is ALS-bound and can be absent (or another
+      // project's) on a detached fiber.
+      const projectID = (sessionInfo.projectID as ProjectID | undefined) ?? ProjectID.global
       const sessMemDir = metaDir(input.sessionID)
       const projectMemDir = path.join(Global.Path.data, "memory", "projects", projectID)
       const checkpointFile = checkpointPath(input.sessionID)
@@ -1569,6 +1566,9 @@ export const layer: Layer.Layer<
         // (held while writer1 was running) can fire as a fresh writer.
         const pending = writers.get(input.sessionID)?.pending
         writers.delete(input.sessionID)
+        // Drop this writer's bookkeeping BEFORE a queued successor can reuse the
+        // slot (writer actorIDs repeat: `checkpoint-writer-1`).
+        CheckpointContext.remove(input.sessionID, actorID, writerChildSession.id)
 
         // F44: aggregate writer slice tokens and emit cache-perf metric so
         // prefix-cache reuse is empirically observable. Degrades to zeros if
@@ -1614,7 +1614,7 @@ export const layer: Layer.Layer<
         }
       }).pipe(
         Effect.ensuring(
-          Effect.sync(() => CheckpointContext.remove(input.sessionID, actorID)),
+          Effect.sync(() => CheckpointContext.remove(input.sessionID, actorID, writerChildSession.id)),
         ),
         Effect.forkIn(scope),
       )

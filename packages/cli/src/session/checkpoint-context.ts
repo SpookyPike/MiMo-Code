@@ -119,6 +119,9 @@ function key(sessionID: SessionID, actorID: string): string {
 }
 
 export function set(sessionID: SessionID, actorID: string, ctx: CheckpointContext): void {
+  // Writer actorIDs repeat across fires (`checkpoint-writer-1`): a new attempt
+  // taking this slot must not see the previous writer's publish record.
+  publishRecords.delete(key(sessionID, actorID))
   store.set(key(sessionID, actorID), ctx)
 }
 
@@ -182,9 +185,19 @@ export function getPublish(sessionID: SessionID, actorID: string): PublishRecord
   return publishRecords.get(key(sessionID, actorID))
 }
 
-export function remove(sessionID: SessionID, actorID: string): void {
-  store.delete(key(sessionID, actorID))
-  publishRecords.delete(key(sessionID, actorID))
+/**
+ * Drop an attempt's entries. With `writerSessionID`, a slot that already holds
+ * a DIFFERENT writer's context (a queued successor reused the same actorID) is
+ * left alone — the settling writer must not evict it.
+ */
+export function remove(sessionID: SessionID, actorID: string, writerSessionID?: SessionID): void {
+  const k = key(sessionID, actorID)
+  if (writerSessionID !== undefined) {
+    const current = store.get(k)
+    if (current && current.writerSessionID !== undefined && current.writerSessionID !== writerSessionID) return
+  }
+  store.delete(k)
+  publishRecords.delete(k)
 }
 
 /** Test-only escape hatch. Resets store between tests. */

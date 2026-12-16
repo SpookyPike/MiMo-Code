@@ -129,18 +129,16 @@ export const assertWriteAllowed = Effect.fn("Tool.assertWriteAllowed")(function*
   yield* assertExternalDirectoryEffect(ctx, target, options)
   if (!target) return
 
-  // Instance.current is a getter that THROWS when no instance is ALS-bound
-  // (detached fibers, tests without a project fixture). The optional chain runs
-  // only after the getter returns, so it cannot save us — the try/catch is
-  // load-bearing, not defensive dead code. Fall back to ProjectID.global so the
-  // guard can still resolve a canonical memory path. Mirrors session/checkpoint.ts.
-  const projectID = (() => {
-    try {
-      return (Instance.current?.project?.id as ProjectID | undefined) ?? ProjectID.global
-    } catch {
-      return ProjectID.global
-    }
-  })()
+  // Resolve the project from the fiber's instance context, not the raw ALS:
+  // a resumed/background fiber can run without ALS or under another project's
+  // ALS, which would silently mismatch the memory path (and drop attribution).
+  // Fall back to ProjectID.global so the guard can still resolve a canonical
+  // memory path.
+  const projectID =
+    (yield* InstanceState.context.pipe(
+      Effect.map((ctx) => ctx.project.id as ProjectID),
+      Effect.orElseSucceed(() => undefined),
+    )) ?? ProjectID.global
 
   // System-agent write sandbox: checkpoint-writer is memory-only, while
   // dream/distill may also write <worktree>/.mimocode.
