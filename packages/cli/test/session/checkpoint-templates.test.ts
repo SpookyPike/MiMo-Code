@@ -1,7 +1,22 @@
 import { describe, expect, test } from "bun:test"
 import { CHECKPOINT_TEMPLATE, CHECKPOINT_SECTION_BUDGETS, NOTES_TEMPLATE } from "../../src/session/checkpoint-templates"
+import { validateLearning, validateSnapshot } from "../../src/session/checkpoint-validator"
 
 describe("Checkpoint templates v8.1", () => {
+  test("CHECKPOINT_TEMPLATE seeds every validation marker", () => {
+    expect(CHECKPOINT_TEMPLATE).toContain("Topic: (initial session checkpoint)")
+    expect(CHECKPOINT_TEMPLATE).toContain("### Discovered\n(none)")
+    expect(CHECKPOINT_TEMPLATE).toContain("### Dead ends\n(none)")
+    expect(CHECKPOINT_TEMPLATE).toContain("### Execution context\n(none)")
+    expect(CHECKPOINT_TEMPLATE).toContain("### Live resources\n(none)")
+    expect(CHECKPOINT_TEMPLATE).toContain("### Session metadata\n(none)")
+    const errors = [
+      ...validateSnapshot(CHECKPOINT_TEMPLATE, "checkpoint.md"),
+      ...validateLearning(CHECKPOINT_TEMPLATE, "checkpoint.md", new Set()),
+    ].filter((v) => v.severity === "error")
+    expect(errors).toEqual([])
+  })
+
   test("CHECKPOINT_TEMPLATE includes §10 Design decisions (F13)", () => {
     expect(CHECKPOINT_TEMPLATE).toContain("## §10 Design decisions and discussion outcomes")
     expect(CHECKPOINT_TEMPLATE).toMatch(/§10[\s\S]*Decisions reached through discussion/)

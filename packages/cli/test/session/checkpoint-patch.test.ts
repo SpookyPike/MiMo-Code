@@ -57,7 +57,7 @@ describe("indexSections / resolveSection", () => {
     expect(sections.length).toBe(11)
     expect(sections[0].title).toBe("§1 Active intent")
     // body starts after the heading AND the italic _instruction_ line
-    expect(CHECKPOINT_TEMPLATE.slice(sections[0].headEnd)).toMatch(/^\n\(none yet\)/)
+    expect(CHECKPOINT_TEMPLATE.slice(sections[0].headEnd)).toMatch(/^\nTopic: \(initial session checkpoint\)\n\n\(none yet\)/)
   })
 
   test("bare section number resolves, and §1 does not swallow §10", () => {
