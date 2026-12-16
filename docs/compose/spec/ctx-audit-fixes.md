@@ -54,9 +54,13 @@ run (so a valid final patch/legacy edit can still publish).
 ### [S2.4] Watermark is monotonic and a MEMORY-only fire counts as progress
 - `CheckpointContext` gains `memoryHashAtStart`. Both publish paths (patch mode in
   `runPatchMode`, legacy in `recordLegacyPublish`) accept the fire as changed when
-  `checkpointChanged || memoryChanged`; a MEMORY-only change skips the no-op rename and
-  calls `CheckpointContext.recordPublish` directly; neither changed → no publish, no notes
-  reset, `checkpoint.publish.no_change` telemetry. A bare notes drain alone is not enough.
+  `checkpointChanged || memoryChanged`, where `memoryChanged` counts only when the memory
+  write guard attributed a checkpoint-writer edit to this attempt AND the file hash moved
+  (a project-shared MEMORY.md edited by the main agent or another session's writer is not
+  this fire's progress). A MEMORY-only publish skips the no-op rename, records the publish
+  and does NOT reset notes (notes reset only when checkpoint.md itself changed); neither
+  changed → no publish, no notes reset, `checkpoint.publish.no_change` telemetry. A bare
+  notes drain alone is not enough.
 - `tryStartCheckpointWriter` "no new covered range" check uses `endMessageID <=
   lastCheckpointMessageID` instead of `===`.
 - The watermark DB write is guarded monotonic: set only when the column is NULL or `<
@@ -75,9 +79,14 @@ run (so a valid final patch/legacy edit can still publish).
 - `CheckpointContext.set` runs synchronously via `actor.spawn({ onActorID })` before the
   writer's first turn (prior titles loaded before spawn, base snapshot already captured).
 - `checkpoint-validator.ts extractDiscoveredEntries` matches `### Discovered` anywhere in
-  the document (multiline anchor; still stops at the next `### ` heading).
-- `checkpoint-retry.ts publishCheckpoint` publishes `File.Event.Edited` for
-  `checkpointPath(sessionID)` after the rename.
+  the document (multiline anchor; stops at the next `## ` or `### ` heading). The
+  duplicate-title rule flags only genuinely duplicated entries: a carried-forward entry
+  whose block is byte-identical to the prior document is not a duplicate, while a new entry
+  reusing an existing title (different block) or a title repeated in the candidate still
+  errors.
+- `File.Event.Edited` for `checkpointPath(sessionID)` is published from the checkpoint
+  settle watcher (where `Bus.Service` is in scope) only when checkpoint.md itself changed
+  (`PublishRecord.checkpointChanged`); a MEMORY-only publish is silent.
 - Prompt wording: the writer prompt's tool list includes `checkpoint_patch` for patch-mode
   fires; `renderActiveIntent` keeps the verbatim instruction consistent with Rule 1.5
   (quote only when it is the commitment-style request being written into §1, and skip
@@ -93,9 +102,11 @@ run (so a valid final patch/legacy edit can still publish).
   - main `threshold-overflow`: rebuild → continue; else if `!noProgress` compact anyway
     (existing); else never compact and never fail a successful step — return `"continue"`
     only when `classification.type === "continue"`, else `"break"`.
-  - `provider-overflow` / subagent compaction fallback: `stopOnNoProgressOverflow` runs
-    only on this hard path, and now persists `handle.message.error = error.toObject()`
-    before publishing the error event, so the actor is reported failed rather than success.
+  - `stopOnNoProgressOverflow` runs only on the hard `provider-overflow` path (main and
+    subagents alike) and persists `handle.message.error = error.toObject()` before
+    publishing the error event, so the actor is reported failed rather than success. A
+    subagent `threshold-overflow` with no progress never compacts and never fails a
+    successful step — it follows `classification.type` like main.
   - pre-call threshold check: `noProgress` gates only the compaction fallback, not the main
     rebuild path.
 - MCP allowlist gate: separate `agentMcpOpen = agentToolAllowlist?.has("mcp:*")` from
@@ -117,10 +128,12 @@ run (so a valid final patch/legacy edit can still publish).
 - `provider.ts`: `DEFAULT_REQUEST_TIMEOUT = 1_800_000` (30m total wall-clock from fetch
   start to stream EOF); explicit `timeout` number wins, `false`/0 disables. Schema
   descriptions in `config/provider.ts` updated.
-- `llm.ts`: `DEFAULT_STREAM_IDLE_TIMEOUT = 480_000` (inherits the provider's
-  `options.chunkTimeout` when it is a positive number and set) bounds the gap between
-  emitted `fullStream` events (`Stream.timeoutFail` style, aborting the attempt
-  controller); the failure carries `code: "ETIMEDOUT"` so `fromLiveError` maps it to a
+- `llm.ts`: `DEFAULT_STREAM_IDLE_TIMEOUT = 480_000` bounds the gap between emitted
+  `fullStream` events while no tool call is outstanding — the deadline is paused/reset
+  while any tool call has been emitted and its result/error has not arrived (a long tool
+  step must not trip the bound), and the provider's `chunkTimeout` is not inherited (it
+  remains the HTTP body stall detector). On a genuine idle gap the attempt controller is
+  aborted and the failure carries `code: "ETIMEDOUT"` so `fromLiveError` maps it to a
   retryable `APIError` and `SessionRetry` retries it.
 - Codex-proxy: `provider.ts` only forces `@ai-sdk/openai` when `options.useResponsesApi !==
   false`; `llm.ts` sends the per-actor `session-id` header only for non-ephemeral requests.
@@ -182,6 +195,15 @@ run (so a valid final patch/legacy edit can still publish).
   exit). All rulings are folded into S2.
 - **2026-12-16** — main-build backport is out of scope by project policy (harness changes
   stay on the experimental build); recorded in S3.
+- **2026-12-16** — agy review round 1 (`claude-opus-5-5-medium`, commit `0f6f4856`):
+  NOT READY — 2 Major, 1 Medium, 3 Minor. Major 1: the stream idle bound counted tool
+  execution time (a tool gap of 8 min trips ETIMEDOUT and retries the tool) — fixed by
+  pausing the deadline while tool calls are outstanding and dropping `chunkTimeout`
+  inheritance. Major 2: the re-activated `### Discovered` parse made the duplicate-title
+  rule reject carried-forward §7 entries — fixed by comparing carried-forward blocks
+  instead of titles alone. Medium: MEMORY.md change attribution; Minor: leftover debug
+  line, settle-watcher event location, subagent threshold-overflow still fatal. All fixed
+  (spec updated above) before re-review.
 - **2026-12-16** — after merging W-A/W-B/W-C the tree hung `test/actor/spawn.test.ts`
   (`Instance.disposeAll` timeouts in afterEach). Debugged by codex `gpt-6.2-sol` (medium):
   the async-generator idle wrapper in `llm.ts` (from `ace0d018`) left Effect finalizers
