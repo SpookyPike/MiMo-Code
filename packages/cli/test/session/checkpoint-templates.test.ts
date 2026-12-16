@@ -62,5 +62,33 @@ describe("Checkpoint templates v8.1", () => {
     }
     // Placeholder must be substituted out
     expect(out).not.toContain("{{SECTION_BUDGETS}}")
+    expect(out).not.toContain("{{TOOL_LIST}}")
+    expect(out).toContain("Available tools (runtime-enforced whitelist): read, write, edit, apply_patch, glob, grep, task.")
+    expect(out).not.toContain("checkpoint_patch")
+  })
+
+  test("composeWriterPrompt lists checkpoint_patch in the writer tool list only for patch-mode fires", async () => {
+    const { composeWriterPromptForTest } = await import("../../src/session/checkpoint")
+    const out = composeWriterPromptForTest({
+      checkpointFile: "/tmp/test/checkpoint.md",
+      memoryFile: "/tmp/test/memory.md",
+      taskMemDir: "/tmp/test/tasks",
+      notesFile: "/tmp/test/notes.md",
+      rangeDesc: "test range",
+      progressDiff: "",
+      patch: {
+        baseHash: "hash",
+        maxBatches: 11,
+        maxCorrectiveRounds: 1,
+        tokenCeiling: 50_000,
+        headings: ["§1 Active intent"],
+        taskLedger: "(no tasks registered)",
+        activeIntent: "ACTIVE_INTENT_MESSAGE_ID = m1",
+      },
+    })
+    expect(out).toContain(
+      "Available tools (runtime-enforced whitelist): read, write, edit, apply_patch, glob, grep, task, checkpoint_patch.",
+    )
+    expect(out).not.toContain("{{TOOL_LIST}}")
   })
 })

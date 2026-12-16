@@ -510,6 +510,12 @@ function composeWriterPrompt(input: {
   }
 }): string {
   const patch = input.patch
+  const toolList = patch
+    ? "read, write, edit, apply_patch, glob, grep, task, checkpoint_patch"
+    : "read, write, edit, apply_patch, glob, grep, task"
+  const availableTools = patch
+    ? "read, write, edit, apply_patch, glob, grep, task and checkpoint_patch"
+    : "read, write, edit, apply_patch, glob, grep and task"
   const notesReset = patch
     ? [
         "For notes.md: do NOT write NOTES_PATH. The harness resets notes.md to its template AFTER the checkpoint is published, so a crash between a model-driven reset and publication cannot lose the entries. Anything in notes.md you want kept must reach checkpoint §9 (or §3/§7/§11) through a checkpoint_patch batch in this fire.",
@@ -523,7 +529,7 @@ function composeWriterPrompt(input: {
       ].join("\n")
   return [
     "<system-reminder>",
-    "You are now operating in checkpoint-writer mode. Ignore the general coding-assistant framing in the system prompt above. The read, write, edit, glob, grep, and task tools are available; do not invoke others.",
+    `You are now operating in checkpoint-writer mode. Ignore the general coding-assistant framing in the system prompt above. The ${availableTools} tools are available; do not invoke others.`,
     "",
     "========================================================================",
     "ABSOLUTE PATHS — USE THESE VERBATIM. NEVER COMPUTE, INFER, OR MODIFY.",
@@ -595,10 +601,9 @@ function composeWriterPrompt(input: {
           "",
         ].join("\n")
       : "",
-    PROMPT_CHECKPOINT_WRITER.replace("{{SECTION_BUDGETS}}", renderSectionBudgets(CHECKPOINT_SECTION_BUDGETS)).replace(
-      "{{NOTES_RESET}}",
-      notesReset,
-    ),
+    PROMPT_CHECKPOINT_WRITER.replace("{{SECTION_BUDGETS}}", renderSectionBudgets(CHECKPOINT_SECTION_BUDGETS))
+      .replace("{{NOTES_RESET}}", notesReset)
+      .replace("{{TOOL_LIST}}", toolList),
     "</system-reminder>",
     "",
     `Write the next checkpoint for this session.`,
@@ -669,12 +674,15 @@ function renderActiveIntent(
       const msg = msgs[i]
       if (msg.info.role !== "user") continue
       if (isBoundaryUser(msg)) continue
+      // Hook/agent/machine-injected turns are not the user's own words. A
+      // synthetic-only user message already yields empty text via userMsgText.
+      if (msg.info.provenance) continue
       const text = userMsgText(msg.parts as Array<{ type: string; text?: string; synthetic?: boolean }>)
       if (!text.trim()) continue
       const messageID = msg.info.id
       return [
         `ACTIVE_INTENT_MESSAGE_ID = ${messageID}`,
-        "Exact user text of that message (quote it verbatim in §1; SECRET EXCLUSION still applies):",
+        "Latest real user message at/below the watermark. Per §1 Rule 1.5, update §1 and quote this text verbatim ONLY when it is the commitment-style active intent being written into §1; keep an existing §1 unchanged for inspection-style prompts (SECRET EXCLUSION still applies):",
         "",
         truncateVerbatimUserMsg(text, 500, messageID),
       ].join("\n")
