@@ -567,6 +567,37 @@ describe("session.message-v2.toModelMessage", () => {
     expect(converted.at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: "answer" }] })
   })
 
+  test("projects tailUserReminder assistant parts as a trailing user message", async () => {
+    const input: MessageV2.WithParts[] = [
+      {
+        info: userInfo("m-tail-user"),
+        parts: [{ ...basePart("m-tail-user", "u1"), type: "text", text: "inspect the failure" }] as MessageV2.Part[],
+      },
+      {
+        info: assistantInfo("m-tail-assistant", "m-tail-user"),
+        parts: [
+          { ...basePart("m-tail-assistant", "a1"), type: "text", text: "tool output answer" },
+          {
+            ...basePart("m-tail-assistant", "a2"),
+            type: "text",
+            text: "Repeated tool failure pattern: retry later",
+            synthetic: true,
+            metadata: {
+              tailUserReminder: true,
+              untrusted: true,
+              reminder: { key: "semantic-failure", rev: "sig" },
+            },
+          },
+        ] as MessageV2.Part[],
+      },
+    ]
+    const converted = await MessageV2.toModelMessages(input, model)
+    expect(converted.map((message) => message.role)).toEqual(["user", "assistant", "user"])
+    expect(JSON.stringify(converted[1])).toContain("tool output answer")
+    expect(JSON.stringify(converted[1])).not.toContain("Repeated tool failure pattern")
+    expect(JSON.stringify(converted[2])).toContain("Repeated tool failure pattern")
+  })
+
   test("filters out messages with only ignored parts", async () => {
     const messageID = "m-user"
 
