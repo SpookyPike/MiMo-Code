@@ -46,15 +46,18 @@ const log = Log.create({ service: "llm" })
 
 export const DEFAULT_STREAM_IDLE_TIMEOUT = 480_000
 
-/** Provider `chunkTimeout` when positive, otherwise the 8-minute default. */
-export function resolveStreamIdleTimeout(chunkTimeout: unknown): number {
-  return typeof chunkTimeout === "number" && chunkTimeout > 0 ? chunkTimeout : DEFAULT_STREAM_IDLE_TIMEOUT
+function eventType(value: unknown): string | undefined {
+  if (typeof value !== "object" || value === null || !("type" in value)) return undefined
+  const type = (value as { type?: unknown }).type
+  return typeof type === "string" ? type : undefined
 }
 
 /**
  * Fail a stream whose upstream emits no element for `ms` (a keep-alive comment
  * does not reset it). The error carries ETIMEDOUT so `fromLiveError` classifies
- * it as a retryable network failure, and `onTimeout` aborts the attempt.
+ * it as a retryable network failure, and `onTimeout` aborts the attempt. A gap
+ * while a tool call is outstanding is tool execution, not a provider stall, so
+ * the bound is paused until its result/error arrives.
  */
 export function withStreamIdleTimeout<T>(
   source: AsyncIterable<T>,
@@ -66,27 +69,36 @@ export function withStreamIdleTimeout<T>(
       const iterator = source[Symbol.asyncIterator]()
       let done = false
       let timedOut = false
+      let pendingToolCalls = 0
       try {
         while (true) {
-          let timer: ReturnType<typeof setTimeout> | undefined
-          const idle = new Promise<never>((_, reject) => {
-            timer = setTimeout(() => {
-              const error = Object.assign(new Error(`Stream idle for more than ${ms}ms`), { code: "ETIMEDOUT" })
-              timedOut = true
-              reject(error)
-              onTimeout(error)
-            }, ms)
-          })
           let next: IteratorResult<T>
-          try {
-            next = await Promise.race([iterator.next(), idle])
-          } finally {
-            clearTimeout(timer)
+          if (pendingToolCalls > 0) {
+            next = await iterator.next()
+          } else {
+            let timer: ReturnType<typeof setTimeout> | undefined
+            const idle = new Promise<never>((_, reject) => {
+              timer = setTimeout(() => {
+                const error = Object.assign(new Error(`Stream idle for more than ${ms}ms`), { code: "ETIMEDOUT" })
+                timedOut = true
+                reject(error)
+                onTimeout(error)
+              }, ms)
+            })
+            try {
+              next = await Promise.race([iterator.next(), idle])
+            } finally {
+              clearTimeout(timer)
+            }
           }
           if (next.done) {
             done = true
             return
           }
+          const type = eventType(next.value)
+          if (type === "tool-call") pendingToolCalls += 1
+          else if (type === "tool-result" || type === "tool-error" || type === "tool-output-denied")
+            pendingToolCalls = Math.max(0, pendingToolCalls - 1)
           yield next.value
         }
       } finally {
@@ -520,7 +532,6 @@ const live: Layer.Layer<
         mergeDeep(input.agent.options),
         mergeDeep(variant),
       )
-      const streamIdleTimeout = resolveStreamIdleTimeout(options["chunkTimeout"] ?? item.options?.["chunkTimeout"])
       const isWorkflow = language instanceof GitLabWorkflowLanguageModel
       // Workflow connectors mutate shared session/tool-executor state and may
       // ask permissions. They have no safe isolated title adapter.
@@ -1000,7 +1011,7 @@ const actorID = input.agentID ?? input.user.agentID
           },
         },
       })
-      return { result, streamIdleTimeout }
+      return { result }
     })
 
     const stream: Interface["stream"] = (input) => {
@@ -1015,12 +1026,12 @@ const actorID = input.agentID ?? input.user.agentID
                 Effect.sync(() => new AbortController()),
                 (ctrl) => Effect.sync(() => ctrl.abort()),
               )
-              const { result, streamIdleTimeout } = yield* run({ ...input, abort: ctrl.signal, dropAssistantPrefill })
+              const result = yield* run({ ...input, abort: ctrl.signal, dropAssistantPrefill })
 
               // Restore canonical tool IDs before session processing and persistence.
               // The reactive prefill retry remains scoped to request failures.
               const rawStream = Stream.fromAsyncIterable(
-                withStreamIdleTimeout(result.fullStream, streamIdleTimeout, (error) => ctrl.abort(error)),
+                withStreamIdleTimeout(result.result.fullStream, DEFAULT_STREAM_IDLE_TIMEOUT, (error) => ctrl.abort(error)),
                 (e) => inheritHostError(e, { providerID: input.model.providerID }),
               )
               let hasProviderOutput = false
