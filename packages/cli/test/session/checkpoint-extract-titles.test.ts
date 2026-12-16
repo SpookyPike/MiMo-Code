@@ -1,7 +1,44 @@
 import { describe, test, expect } from "bun:test"
-import { extractTitlesFromLearning } from "../../src/session/checkpoint-validator"
+import { extractTitlesFromLearning, validateLearning } from "../../src/session/checkpoint-validator"
 
 describe("extractTitlesFromLearning", () => {
+  test("finds `### Discovered` inside §7 anywhere in the document", () => {
+    const body = `Topic: full checkpoint layout
+
+## §1 Active intent
+Topic: full checkpoint layout
+
+(none yet)
+
+## §5 Current work
+some body
+
+## §7 Discovered knowledge (cross-task)
+_instr_
+
+### Discovered
+- found inside section seven
+  Why: because
+  How to apply: here
+
+### Dead ends
+(none)
+
+## §9 Live resources
+### Execution context
+(none)
+
+### Live resources
+(none)
+
+### Session metadata
+(none)
+`
+    expect(extractTitlesFromLearning(body)).toEqual(["found inside section seven"])
+    const violations = validateLearning(body, "checkpoint.md", new Set(["found inside section seven"]))
+    expect(violations).toContainEqual(expect.objectContaining({ rule: "discovered-duplicate-title" }))
+  })
+
   test("returns titles from a body that opens with `### Discovered` (legacy shape)", () => {
     const body = `### Discovered
 
