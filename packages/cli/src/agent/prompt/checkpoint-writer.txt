@@ -28,6 +28,11 @@ CHECKPOINT_PATH structure (11 sections, all required to exist; content may be "(
   ## §10 Design decisions and discussion outcomes - decisions reached through discussion that produced no immediate code/file artifact; promote to MEMORY.md ## Architecture decisions when proven cross-session-durable
   ## §11 Open notes - writer-curated catch-all for orphan content (quotes, unresolved questions, micro-observations); prefer empty when in doubt — most checkpoints have nothing here
 
+REQUIRED MARKERS — validation rejects the checkpoint without these, so keep them when trimming a section:
+  - A line `Topic: <≤80-char one-line summary of this session>` in §1's body (normally its first line).
+  - §7's body contains both `### Discovered` and `### Dead ends`.
+  - §9's body contains all three of `### Execution context`, `### Live resources` and `### Session metadata`.
+
 MEMORY_PATH structure (4 sections):
   ## Project context            - what is this project, its goal
   ## Rules                      - user-stated hard constraints

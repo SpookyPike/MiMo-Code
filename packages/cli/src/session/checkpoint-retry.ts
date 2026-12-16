@@ -346,5 +346,7 @@ Selection criteria for "less important" (extract THESE first):
 
 ${apply}
 
+When trimming a section, keep its required markers: the \`Topic: ...\` line in §1, \`### Discovered\` / \`### Dead ends\` in §7, and \`### Execution context\` / \`### Live resources\` / \`### Session metadata\` in §9.
+
 Re-validation will run after this single extraction.`
 }

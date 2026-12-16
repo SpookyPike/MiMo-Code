@@ -217,6 +217,19 @@ export function redactConfig(input: unknown): unknown {
           ),
         ]
       }
+      // `compaction.max_context` is a map of model refs ("provider/model") to token
+      // quantities. Its keys are ids, not field names, so the credential-name
+      // sweep must not see them: a provider called *-token-plan masked every
+      // budget to `<redacted: set>`, which the TUI read as an unparseable budget
+      // and replaced with the model window.
+      if (isRecord(value) && name === "maxcontext") {
+        return [
+          key,
+          Object.fromEntries(
+            Object.entries(value).map(([k, v]) => [k, typeof v === "string" ? redactString(v) : v]),
+          ),
+        ]
+      }
       if (typeof value === "string" && name === "baseurl") return [key, redactBaseURL(value)]
       if (Array.isArray(value) && name === "env" && value.every((item) => typeof item === "string"))
         return [key, [...value]]

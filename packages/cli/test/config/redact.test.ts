@@ -327,3 +327,12 @@ test("masks every URL query value, including signed-URL parameters, and keeps th
     path: "https://example.test/v1/api_key/<redacted: set>",
   })
 })
+
+test("keeps compaction.max_context budgets whose model ref contains a credential word", () => {
+  const max_context = {
+    "bailian-token-plan-openai/deepseek-v4.1-flash-1214": "1M",
+    "bailian-token-plan/qwen3.8-flash": "750K",
+    "openai/gpt-5": 500_000,
+  }
+  expect(redactConfig({ compaction: { max_context } })).toEqual({ compaction: { max_context } })
+})
