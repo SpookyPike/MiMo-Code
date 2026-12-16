@@ -166,6 +166,8 @@ describe("checkpoint patch-mode write gate (T14)", () => {
     CheckpointContext.set(PARENT, ACTOR, {
       priorTitles: new Map<string, string>(),
       expectedRevisions: [],
+      // The writer tool context runs in its child session; the attempt records it.
+      writerSessionID: "ses_child" as SessionID,
       patch: {
         base: "base",
         baseHash: "hash",

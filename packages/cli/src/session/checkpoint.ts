@@ -586,8 +586,8 @@ function composeWriterPrompt(input: {
           "========================================================================",
           "",
           "§1 ACTIVE INTENT — exact user text, bound to the message that carries it.",
-          "Quote it verbatim (SECRET EXCLUSION still applies). Do not substitute your",
-          "own recollection of the request.",
+          "When updating §1 per Rule 1.5, quote it verbatim (SECRET EXCLUSION still",
+          "applies). Do not substitute your own recollection of the request.",
           "",
           patch.activeIntent,
           "",
@@ -1385,6 +1385,10 @@ export const layer: Layer.Layer<
         parentID: input.sessionID,
         title: `checkpoint-writer: ${rangeDesc}`,
       })
+      // Writer actorIDs collide across sessions (fresh child session per fire →
+      // always `checkpoint-writer-1`), so the attempt records its child session
+      // for the actor lookups the write guard and checkpoint_patch tool perform.
+      attemptContext.writerSessionID = writerChildSession.id
 
       // Estimate delta tokens for observability. forkCtx.inheritedMessages is
       // ModelMessage[]; an exact count requires the tokenizer, but a rough

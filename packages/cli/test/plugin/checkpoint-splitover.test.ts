@@ -1026,6 +1026,40 @@ describe("CheckpointSplitoverPlugin — round 2 regressions", () => {
     expect(await Bun.file(notesPath(sessionID)).text()).toContain("keep me")
   })
 
+  test("A1c: a MEMORY-only patch-mode fire that sends no batch publishes (no corrective round)", async () => {
+    const sessionID = tmpSessionID()
+    const projectID = tmpProjectID()
+    const actorID = "act_patch_memory_only_empty"
+    await setupSession(sessionID, projectID)
+    await fs.writeFile(checkpointPath(sessionID), PATCH_BASE)
+    await fs.writeFile(notesPath(sessionID), "# Session notes\n\n## [turn 1] keep me\n")
+
+    const memoryAfter = CLEAN_MEMORY + "- new project rule\n"
+    await fs.writeFile(memoryPath(projectID), memoryAfter)
+
+    // A prompt-compliant MEMORY-only fire sends zero batches.
+    CheckpointContext.set(sessionID, actorID, {
+      priorTitles: new Map(),
+      expectedRevisions: [],
+      checkpointHashAtStart: hashContent(PATCH_BASE),
+      memoryHashAtStart: hashContent(CLEAN_MEMORY),
+      memoryTouchedByWriter: true,
+      patch: patchState(PATCH_BASE, []),
+    })
+
+    const hooks = await CheckpointSplitoverPlugin(fakeInput(projectID))
+    const reg = hooks["actor.preStop"]
+    if (!reg || typeof reg === "function") throw new Error("expected registration object")
+
+    const output: ActorStopOutput = {}
+    await reg.run({ ...fakeStopInput(sessionID), actorID }, output)
+
+    expect(output.continue).toBeUndefined()
+    expect(CheckpointContext.getPublish(sessionID, actorID)?.checkpointChanged).toBe(false)
+    expect(await Bun.file(checkpointPath(sessionID)).text()).toBe(PATCH_BASE)
+    expect(await Bun.file(notesPath(sessionID)).text()).toContain("keep me")
+  })
+
   test("A2: a fallback fire still resets notes.md (the model was forbidden from doing it)", async () => {
     const sessionID = tmpSessionID()
     const projectID = tmpProjectID()

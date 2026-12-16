@@ -22,7 +22,7 @@ import { HistoryFtsTable } from "../../src/history/fts.sql"
 import { MemoryFtsTable } from "../../src/memory/fts.sql"
 import { MessageTable, PartTable, SessionTable } from "../../src/session/session.sql"
 import { tmpdir } from "../fixture/fixture"
-import { startScriptedLLMServer, textStopResponse, toolCallResponse, toolCallsResponse } from "../lib/scripted-llm-server"
+import { startScriptedLLMServer, textStopResponse, textToolCallsStopResponse, toolCallResponse, toolCallsResponse } from "../lib/scripted-llm-server"
 
 const keys = ["MIMOCODE_SEMANTIC_ENABLED", "MIMOCODE_SEMANTIC_INJECT", "MIMOCODE_SEMANTIC_FAILURE", "MIMOCODE_SEMINDEX_HELPER", "MIMOCODE_FAILURE_MARKER", "MIMOCODE_CONTEXT_MARKER"] as const
 const original = new Map(keys.map((key) => [key, process.env[key]]))
@@ -398,6 +398,98 @@ describe("semantic context selection", () => {
       expect(thirdStep.match(/Repeated tool failure pattern/g)).toHaveLength(1)
       expect(await Bun.file(marker).text()).toBe("x")
       expect(fixture).toBeDefined()
+    } finally {
+      await server.stop()
+      if (fixture) Database.use((db) => {
+        db.delete(HistoryFtsTable).where(eq(HistoryFtsTable.part_id, fixture!.partID)).run()
+        db.delete(PartTable).where(eq(PartTable.id, fixture!.partID as never)).run()
+        db.delete(MessageTable).where(eq(MessageTable.id, fixture!.messageID as never)).run()
+        db.delete(SessionTable).where(eq(SessionTable.id, fixture!.sessionID as never)).run()
+      })
+    }
+  }, 30_000)
+
+  test("a terminal step is not given a failure-recall tail reminder", async () => {
+    process.env.MIMOCODE_SEMANTIC_ENABLED = "true"
+    process.env.MIMOCODE_SEMANTIC_INJECT = "false"
+    process.env.MIMOCODE_SEMANTIC_FAILURE = "true"
+    const failed = (id: string) => ({ id, name: "read", args: JSON.stringify({ file_path: "missing.txt" }) })
+    const deliverable = "**Status**: failed\n**Summary**: both reads missed their target file"
+    const server = startScriptedLLMServer([
+      { lines: textToolCallsStopResponse(deliverable, [failed("call_a"), failed("call_b")]) },
+      { lines: textStopResponse("unexpected extra step") },
+    ])
+    await using tmp = await tmpdir({ git: true })
+    const marker = path.join(tmp.path, "failure-terminal.marker")
+    let fixture: { sessionID: string; messageID: string; partID: string } | undefined
+    try {
+      await Bun.write(path.join(tmp.path, "mimocode.json"), JSON.stringify({
+        $schema: "https://opencode.ai/config.json",
+        enabled_providers: ["alibaba"],
+        provider: { alibaba: { options: { apiKey: "test-key", baseURL: `${server.origin}/v1` } } },
+        agent: { build: { model: "alibaba/qwen-plus" } },
+      }))
+      process.env.MIMOCODE_FAILURE_MARKER = marker
+      process.env.MIMOCODE_SEMINDEX_HELPER = path.join(tmp.path, "semantic-terminal-helper.py")
+      await Instance.provide({
+        directory: tmp.path,
+        fn: async () => {
+          const layer = SessionPrompt.defaultLayer.pipe(Layer.provideMerge(Layer.mergeAll(Memory.defaultLayer, History.defaultLayer)))
+          await Effect.runPromise(Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const prompt = yield* SessionPrompt.Service
+            const current = yield* sessions.create({ title: "terminal failure fixture" })
+            const projectID = Instance.current.project.id
+            const sessionID = SessionID.descending()
+            const messageID = MessageID.ascending()
+            const partID = PartID.ascending()
+            const time = Date.now() - 60_000
+            const evidence = "Do not repeat registry calls after timeout; inspect error code before retrying."
+            fixture = { sessionID, messageID, partID }
+            Database.use((db) => {
+              db.insert(SessionTable).values({
+                id: sessionID, project_id: projectID, slug: "semantic-terminal-fixture", directory: tmp.path,
+                title: "Prior failure", version: "1", time_created: time, time_updated: time,
+              }).run()
+              db.insert(MessageTable).values({ id: messageID, session_id: sessionID, agent_id: "main", data: { role: "assistant" } as never, time_created: time, time_updated: time }).run()
+              db.insert(PartTable).values({ id: partID, session_id: sessionID, message_id: messageID, data: { type: "text", text: evidence } as never, time_created: time, time_updated: time }).run()
+              db.insert(HistoryFtsTable).values({ part_id: partID, session_id: sessionID, message_id: messageID, project_id: projectID, kind: "assistant_text", tool_name: null, body: evidence, body_idx: evidence, time_created: time }).run()
+            })
+            const helper = path.join(tmp.path, "semantic-terminal-helper.py")
+            const candidate = {
+              source: partID,
+              text: evidence,
+              signature: createHash("sha1").update(evidence, "utf8").digest("hex").slice(0, 12),
+              rank: 1,
+              sessionID,
+              messageID,
+              partID,
+              time,
+              kind: "assistant_text",
+            }
+            yield* Effect.promise(() => Bun.write(helper, `import json,os,sys\nr=json.load(sys.stdin)\nopen(os.environ["MIMOCODE_FAILURE_MARKER"],"a").write("x")\nhits=${JSON.stringify([candidate])}\nprint(json.dumps([h for h in hits if h["source"] in r["allowed"]]))\n`))
+            yield* prompt.prompt({
+              sessionID: current.id,
+              agent: "build",
+              parts: [{ type: "text", text: "Please investigate why the reader fails" }],
+            })
+            const currentMessages = yield* sessions.messages({ sessionID: current.id })
+            const reminders = currentMessages.flatMap((message) =>
+              message.parts.filter(
+                (part) => part.type === "text" && part.metadata?.reminder?.key === "semantic-failure",
+              ),
+            )
+            expect(reminders).toHaveLength(0)
+            const lastAssistant = currentMessages.findLast((message) => message.info.role === "assistant")
+            const delivered = lastAssistant?.parts.findLast(
+              (part) => part.type === "text" && !part.synthetic,
+            )
+            expect(delivered?.type === "text" ? delivered.text : undefined).toBe(deliverable)
+            yield* sessions.remove(current.id)
+          }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(layer, Session.defaultLayer))))
+        },
+      })
+      expect(server.captures).toHaveLength(1)
     } finally {
       await server.stop()
       if (fixture) Database.use((db) => {

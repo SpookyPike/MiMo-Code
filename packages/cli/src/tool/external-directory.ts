@@ -168,7 +168,7 @@ export const assertWriteAllowed = Effect.fn("Tool.assertWriteAllowed")(function*
   //    the config read are skipped for every other agent, so the main agent's
   //    write path pays nothing for this check.
   if (ctx.agent === "checkpoint-writer") {
-    const attempt = ctx.actorID ? CheckpointContext.findByActor(ctx.actorID) : undefined
+    const attempt = ctx.actorID ? CheckpointContext.findByActor(ctx.actorID, ctx.sessionID) : undefined
     assertCheckpointPatchWriteAllowed({
       target,
       agentName: ctx.agent,

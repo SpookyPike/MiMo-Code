@@ -219,7 +219,11 @@ async function runPatchMode(
     Telemetry.record("checkpoint.patch.abandoned", { session_id: sessionID, writer_actor_id: actorID, kind })
   }
 
-  if (patch.batches.length === 0) {
+  // A MEMORY.md-only fire under patch mode sends no batch: the writer only
+  // edited the attributed project memory, so an empty batch list is legitimate
+  // when the memory hash moved.
+  const memoryChanged = await memoryChangedSinceStart(projectID, ctx)
+  if (patch.batches.length === 0 && !memoryChanged) {
     return corrective(
       "No checkpoint_patch batch was received, so nothing would be published. Send one batch per CHANGED section through `checkpoint_patch` with the BASE_HASH from your prompt, then reply CHECKPOINT_COMPLETE.",
       "no-batches",
@@ -304,7 +308,6 @@ async function runPatchMode(
   // batch whose assembled document round-trips to the base changed nothing, and
   // a bare notes drain is not progress either.
   const checkpointChanged = hashContent(assembled.content) !== patch.baseHash
-  const memoryChanged = await memoryChangedSinceStart(projectID, ctx)
   if (!checkpointChanged && !memoryChanged) {
     log.warn("assembled checkpoint and MEMORY.md are identical to the pre-fire documents — not publishing", {
       sessionID,

@@ -356,7 +356,7 @@ export const layer = Layer.effect(
         structured !== undefined
           ? undefined
           : (result as MessageV2.WithParts | undefined)?.parts.findLast(
-              (p): p is Extract<MessageV2.Part, { type: "text" }> => p.type === "text",
+              (p): p is Extract<MessageV2.Part, { type: "text" }> => p.type === "text" && !p.synthetic,
             )?.text
       return { finalText, structured }
     })

@@ -219,7 +219,7 @@ export const CheckpointPatchTool = Tool.define(
       }),
       execute: (params: { base_hash: string; batches: PatchBatch[] }, ctx: Tool.Context) =>
         Effect.gen(function* () {
-          const found = ctx.actorID ? CheckpointContext.findByActor(ctx.actorID) : undefined
+          const found = ctx.actorID ? CheckpointContext.findByActor(ctx.actorID, ctx.sessionID) : undefined
           const patch = found?.ctx.patch
           if (!found || !patch) {
             return yield* Effect.fail(

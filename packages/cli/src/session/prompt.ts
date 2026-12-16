@@ -5687,30 +5687,6 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             (msg) => msg.info.role === "assistant" && msg.info.id === lastAssistant?.id,
           )
 
-          // Failure recall runs only at later model-step boundaries, after tool
-          // results have entered this actor's slice. It never executes tools.
-          // The recall rides on the assistant step as a tail reminder (projected
-          // as a trailing user turn by message-v2) so `lastUser` — the cached
-          // prefix tail — is never rewritten mid-turn.
-          if (step > 0 && eligibleSemanticActor && semanticFailureEnabled) {
-            const repeated = findRepeatedFailure(msgs)
-            if (repeated && !injectedFailureSignatures.has(repeated.signature)) {
-              injectedFailureSignatures.add(repeated.signature)
-              const failure = historyService._tag === "Some"
-                ? yield* retrieveFailure({ history: historyService.value, messages: msgs, sessionID })
-                : undefined
-              if (failure && lastAssistantMsg) yield* ensurePersistedSynthetic({
-                message: lastAssistantMsg,
-                reminder: { key: "semantic-failure", rev: failure.signature },
-                text: failure.text,
-                metadata: {
-                  tailUserReminder: true,
-                  retrievalOrigin: failure.semanticEvidence ? "history.hybridSearch" : "history.lexicalFailure",
-                  untrusted: true,
-                },
-              })
-            }
-          }
           // Some providers return "stop" even when the assistant message contains tool calls.
           // Keep the loop running so tool results can be sent back to the model.
           // Skip provider-executed tool parts — those were fully handled within the
@@ -5771,6 +5747,32 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                 yield* clearTurnRetryRecords(sessionID, resolvedAgentID, runFirstUserID)
               yield* slog.info("exiting loop", { classification: classification.type })
               break
+            }
+          }
+
+          // Failure recall runs only at later model-step boundaries, after tool
+          // results have entered this actor's slice, and only once the step is
+          // known to continue (never on a terminal step that is exiting). It
+          // never executes tools. The recall rides on the assistant step as a
+          // tail reminder (projected as a trailing user turn by message-v2) so
+          // `lastUser` — the cached prefix tail — is never rewritten mid-turn.
+          if (step > 0 && eligibleSemanticActor && semanticFailureEnabled) {
+            const repeated = findRepeatedFailure(msgs)
+            if (repeated && !injectedFailureSignatures.has(repeated.signature)) {
+              injectedFailureSignatures.add(repeated.signature)
+              const failure = historyService._tag === "Some"
+                ? yield* retrieveFailure({ history: historyService.value, messages: msgs, sessionID })
+                : undefined
+              if (failure && lastAssistantMsg) yield* ensurePersistedSynthetic({
+                message: lastAssistantMsg,
+                reminder: { key: "semantic-failure", rev: failure.signature },
+                text: failure.text,
+                metadata: {
+                  tailUserReminder: true,
+                  retrievalOrigin: failure.semanticEvidence ? "history.hybridSearch" : "history.lexicalFailure",
+                  untrusted: true,
+                },
+              })
             }
           }
 

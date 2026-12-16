@@ -279,9 +279,10 @@ export function assertMemoryWriteAllowed(input: {
     }
     // Attribute a project-MEMORY.md write to this writer's attempt so the
     // publish gate can tell it apart from another agent's concurrent edit.
-    // Attribution is by ACTOR: ctx.sessionID here is the writer's child session.
+    // Attribution is by (ACTOR, writer child session): ctx.sessionID here is
+    // that child session, and actorIDs collide across sessions.
     if (path.resolve(target) === path.resolve(memoryFile) && input.actorID) {
-      CheckpointContext.markMemoryWrite(input.actorID)
+      CheckpointContext.markMemoryWrite(input.actorID, sessionID)
     }
     return
   }

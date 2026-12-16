@@ -57,9 +57,14 @@ run (so a valid final patch/legacy edit can still publish).
   `checkpointChanged || memoryChanged`, where `memoryChanged` counts only when the memory
   write guard attributed a checkpoint-writer edit to this attempt AND the file hash moved
   (a project-shared MEMORY.md edited by the main agent or another session's writer is not
-  this fire's progress). Attribution is keyed by ACTOR (`markMemoryWrite(actorID)` via
-  `findByActor`): the writer's tools run in its CHILD session while the attempt context is
-  stored under the parent session + actor id. A MEMORY-only publish skips the no-op rename, records the publish
+  this fire's progress). Attribution is keyed by ACTOR + writer child session
+  (`markMemoryWrite(actorID, writerSessionID)` via `findByActor`): the writer's tools run
+  in its CHILD session while the attempt context is stored under the parent session + actor
+  id, and actorIDs collide across sessions (each fire spawns a fresh child session, so the
+  id is always `checkpoint-writer-1`) — the attempt records `writerSessionID` at spawn and
+  `findByActor` / `markMemoryWrite` / the `checkpoint_patch` tool match on it. In patch
+  mode a MEMORY-only fire sends no batch and still publishes (the empty-batch gate applies
+  only when the memory hash did not move). A MEMORY-only publish skips the no-op rename, records the publish
   and does NOT reset notes (notes reset only when checkpoint.md itself changed); neither
   changed → no publish, no notes reset, `checkpoint.publish.no_change` telemetry. A bare
   notes drain alone is not enough.
@@ -120,7 +125,10 @@ run (so a valid final patch/legacy edit can still publish).
   (reminder marker dedupe preserved, untrusted metadata preserved), and `message-v2.ts`
   projects such parts as a trailing synthetic `role:"user"` message after that assistant
   message (same seam as `syntheticGroups`); the part is skipped from
-  `assistantMessage.parts`.
+  `assistantMessage.parts`. The block runs only after the terminal-step classification
+  (`classifyAssistantStep`) lets the step continue — never on a step that is exiting — and
+  actor `finalText` readers (`actor/spawn.ts`, `actor/group.ts`) ignore `synthetic` text
+  parts, so a peer's deliverable/return header is never replaced by the recall.
 
 ### [S2.7] Provider timeouts and stream idle bound
 - `provider.ts`: `DEFAULT_HEADER_TIMEOUT = 300_000` applies to every provider via
@@ -206,6 +214,20 @@ run (so a valid final patch/legacy edit can still publish).
   instead of titles alone. Medium: MEMORY.md change attribution; Minor: leftover debug
   line, settle-watcher event location, subagent threshold-overflow still fatal. All fixed
   (spec updated above) before re-review.
+- **2026-12-16** — agy review round 3 (`gemini-4-carbon-high`, commit `cc35e27f`; opus
+  5h limit was exhausted): NOT READY — 2 Major, 1 Medium, 1 Minor. Major 1: a patch-mode
+  MEMORY-only fire sends zero batches, but `runPatchMode` rejected `batches.length === 0`
+  before checking `memoryChangedSinceStart` — fixed by gating the no-batches corrective on
+  `!memoryChanged`. Major 2: every checkpoint writer gets actorID `checkpoint-writer-1`
+  (fresh child session per fire), so `findByActor`/`markMemoryWrite(actorID)` collided
+  across concurrent sessions — fixed by recording `writerSessionID` on the attempt context
+  and matching on it in `findByActor`, `markMemoryWrite` and the `checkpoint_patch` tool.
+  Medium: failure-recall injection ran before `classifyAssistantStep`, so a terminal step
+  could receive a synthetic reminder that peer actors read as their `finalText` — fixed by
+  moving the block after classification and ignoring `synthetic` text parts in
+  `actor/spawn.ts` and `actor/group.ts`. Minor: patch-mode §1 header contradicted Rule 1.5.
+  All fixed with tests (incl. a mutation-checked terminal-step test and a cross-session
+  actor-collision test) before re-review.
 - **2026-12-16** — agy review round 2 (`claude-opus-5-5-medium`, commit `90dee226`):
   NOT READY — 1 Major, 1 Medium. Major: MEMORY.md attribution was keyed on the writer's
   child session, so the attempt context (keyed on parent + actor) was never marked and the

@@ -92,6 +92,12 @@ export type CheckpointContext = {
    * attribution too.
    */
   memoryTouchedByWriter?: boolean
+  /**
+   * Child session this writer runs in. Writers spawn in a fresh child session
+   * per fire, so their actorIDs collide across sessions (`checkpoint-writer-1`)
+   * — the actor lookup disambiguates on this id.
+   */
+  writerSessionID?: SessionID
   patch?: PatchState
 }
 
@@ -136,14 +142,22 @@ export function peek(sessionID: SessionID, actorID: string): CheckpointContext |
  * Resolve the entry for an actor whose parent session is not in hand. The
  * `checkpoint_patch` tool runs in the writer's CHILD session but the entry is
  * keyed on the PARENT (the writer writes the parent's artifacts), and the tool
- * context carries no parentSessionID. Actor IDs are unique per spawn, and the
- * store holds one entry per running writer, so a scan is both correct and
- * cheap — an index would just be state to keep in sync on remove().
+ * context carries no parentSessionID.
+ *
+ * Writer actorIDs are NOT unique across sessions: every writer spawns in a
+ * fresh child session, so `allocateActorID(childSession, "checkpoint-writer")`
+ * always yields `checkpoint-writer-1`. Callers that know their own child
+ * session (`ctx.sessionID`) pass it to disambiguate; without it the first
+ * matching entry wins (tests / legacy callers).
  */
-export function findByActor(actorID: string): { sessionID: SessionID; ctx: CheckpointContext } | undefined {
+export function findByActor(
+  actorID: string,
+  writerSessionID?: SessionID,
+): { sessionID: SessionID; ctx: CheckpointContext } | undefined {
   const suffix = `:${actorID}`
   for (const [k, ctx] of store) {
     if (!k.endsWith(suffix)) continue
+    if (writerSessionID !== undefined && ctx.writerSessionID !== writerSessionID) continue
     return { sessionID: k.slice(0, k.length - suffix.length) as SessionID, ctx }
   }
   return undefined
@@ -155,11 +169,12 @@ export function recordPublish(sessionID: SessionID, actorID: string, record: Pub
 
 /**
  * Attribute a project-MEMORY.md write to the checkpoint attempt that owns the
- * writer. Keyed by ACTOR: the writer's tool calls run in its CHILD session
- * while the attempt context is stored under (parent session, actor id).
+ * writer. Keyed by (ACTOR, writer child session): the writer's tool calls run in
+ * its CHILD session while the attempt context is stored under the PARENT +
+ * actor id, and actorIDs collide across sessions.
  */
-export function markMemoryWrite(actorID: string): void {
-  const entry = findByActor(actorID)
+export function markMemoryWrite(actorID: string, writerSessionID?: SessionID): void {
+  const entry = findByActor(actorID, writerSessionID)
   if (entry) entry.ctx.memoryTouchedByWriter = true
 }
 

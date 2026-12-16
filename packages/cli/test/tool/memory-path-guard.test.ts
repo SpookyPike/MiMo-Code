@@ -848,12 +848,13 @@ describe("memory write attribution", () => {
   // while the writer's tool calls run in the CHILD session.
   const CHILD_SESSION_ID = "ses_child_writer" as typeof SESSION_ID
 
-  test("a checkpoint-writer MEMORY.md write marks its attempt by actor", () => {
+  test("a checkpoint-writer MEMORY.md write marks its attempt by actor and child session", () => {
     CheckpointContext._reset()
     try {
       CheckpointContext.set(SESSION_ID, "act_writer", {
         priorTitles: new Map(),
         expectedRevisions: [],
+        writerSessionID: CHILD_SESSION_ID,
       })
       assertMemoryWriteAllowed({
         target: path.join(MEMORY_ROOT, "projects", PROJECT_ID, "MEMORY.md"),
@@ -875,6 +876,7 @@ describe("memory write attribution", () => {
       CheckpointContext.set(SESSION_ID, "act_writer", {
         priorTitles: new Map(),
         expectedRevisions: [],
+        writerSessionID: CHILD_SESSION_ID,
       })
       assertMemoryWriteAllowed({
         target: path.join(MEMORY_ROOT, "projects", PROJECT_ID, "MEMORY.md"),
@@ -890,12 +892,43 @@ describe("memory write attribution", () => {
     }
   })
 
+  test("writer actorID collision across sessions marks only the matching child session", () => {
+    const OTHER_SESSION = "ses_other_parent" as typeof SESSION_ID
+    const OTHER_CHILD = "ses_other_child" as typeof SESSION_ID
+    CheckpointContext._reset()
+    try {
+      CheckpointContext.set(SESSION_ID, "checkpoint-writer-1", {
+        priorTitles: new Map(),
+        expectedRevisions: [],
+        writerSessionID: CHILD_SESSION_ID,
+      })
+      CheckpointContext.set(OTHER_SESSION, "checkpoint-writer-1", {
+        priorTitles: new Map(),
+        expectedRevisions: [],
+        writerSessionID: OTHER_CHILD,
+      })
+      assertMemoryWriteAllowed({
+        target: path.join(MEMORY_ROOT, "projects", PROJECT_ID, "MEMORY.md"),
+        agentName: "checkpoint-writer",
+        memoryRoot: MEMORY_ROOT,
+        projectID: PROJECT_ID,
+        sessionID: OTHER_CHILD,
+        actorID: "checkpoint-writer-1",
+      })
+      expect(CheckpointContext.peek(OTHER_SESSION, "checkpoint-writer-1")?.memoryTouchedByWriter).toBe(true)
+      expect(CheckpointContext.peek(SESSION_ID, "checkpoint-writer-1")?.memoryTouchedByWriter).toBeUndefined()
+    } finally {
+      CheckpointContext._reset()
+    }
+  })
+
   test("a checkpoint-writer notes.md write does not attribute a MEMORY change", () => {
     CheckpointContext._reset()
     try {
       CheckpointContext.set(SESSION_ID, "act_writer", {
         priorTitles: new Map(),
         expectedRevisions: [],
+        writerSessionID: CHILD_SESSION_ID,
       })
       assertMemoryWriteAllowed({
         target: path.join(MEMORY_ROOT, "sessions", SESSION_ID, "notes.md"),

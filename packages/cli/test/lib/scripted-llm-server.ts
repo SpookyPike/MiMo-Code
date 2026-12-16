@@ -219,6 +219,29 @@ export function toolCallLengthResponse(params: { id: string; name: string; args:
  * to exercise the classifier's core guarantee: any finish + pending client
  * tool part => continue.
  */
+/**
+ * Build SSE lines for a step that emits final text AND tool calls, then
+ * finishes with `finish_reason: "stop"` — a terminal step whose tool results
+ * are error-state (so the classifier reads it as delivered, not pending).
+ */
+export function textToolCallsStopResponse(
+  text: string,
+  calls: { id: string; name: string; args: string }[],
+): string[] {
+  return [
+    sseChunk({ role: "assistant" }),
+    sseChunk({ content: text }),
+    ...calls.flatMap((call, index) => [
+      sseChunk({
+        tool_calls: [{ index, id: call.id, type: "function", function: { name: call.name, arguments: "" } }],
+      }),
+      sseChunk({ tool_calls: [{ index, function: { arguments: call.args } }] }),
+    ]),
+    sseChunk({}, "stop"),
+    "data: [DONE]\n\n",
+  ]
+}
+
 export function toolCallStopResponse(params: { id: string; name: string; args: string }): string[] {
   return [
     sseChunk({ role: "assistant" }),
