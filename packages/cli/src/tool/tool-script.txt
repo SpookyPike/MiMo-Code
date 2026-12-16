@@ -44,7 +44,7 @@ The script environment provides JavaScript built-ins plus `tools`, `files`, and 
 - Return a small JSON-serializable aggregate. Circular values, BigInt, and throwing getters fail execution.
 - Use `console.log` only for debugging; logs are included in the result.
 - Tool permissions are enforced for every nested call.
-- State does not persist between executions. For temporary cross-execution data, use `files.writeText` and `files.readText` under the OS temp directory.
+- State does not persist between executions. For temporary cross-execution data, use the `scratch` tool (when available: `put`/`get`, bounded, scoped to this worktree, session and actor, in plugin RAM) or `files.writeText` and `files.readText` under the OS temp directory; re-read the live source when freshness matters.
 - `tools.bash(...)` remains accepted for backward compatibility, but `exec_command` is the code-mode interface exposed in the declarations and `ALL_TOOLS` catalog.
 - Declared conversation-control tools such as `question`, `task`, `actor`, `skill`, `plan_exit`, and `cron` are available through the same `tools` object. Recursive `session` and `workflow` orchestration are excluded.
 

@@ -8,6 +8,7 @@ import type { Tool as AiTool } from "ai"
 import { EffectBridge, InstanceState } from "@/effect"
 import { Log, Filesystem, Token, ToolCompat } from "@/util"
 import { Agent, MCP_TOOL_ALLOWLIST_SENTINEL } from "@/agent/agent"
+import { Plugin } from "../plugin"
 import type { ModelID, ProviderID } from "../provider/schema"
 import { MessageV2 } from "../session/message-v2"
 import { evalScript, type HostFn } from "../workflow/sandbox"
@@ -507,6 +508,7 @@ export const ToolScriptTool = Tool.define(
   Effect.gen(function* () {
     const truncate = yield* Truncate.Service
     const agents = yield* Agent.Service
+    const plugin = yield* Plugin.Service
     return {
       description: DESCRIPTION,
       parameters: z.object({
@@ -942,17 +944,41 @@ export const ToolScriptTool = Tool.define(
                   }
                 }),
               )
+            // Builtin nested calls go through the same plugin before/after hooks
+            // as a direct call, so a hook that cancels or rewrites a command
+            // (`pkill -f`, commit-message gate, `cd X && cmd`) applies here too.
             const executeBuiltin = def
-              ? def.execute(toolArgs, subCtx).pipe(
-                  Effect.map((result): ExecNestedResult => ({
-                    title: result.title,
-                    output: result.output,
-                    metadata: result.metadata,
+              ? Effect.gen(function* () {
+                  const beforeOutput: { args: any; cancel?: boolean; cancelReason?: string } = { args: toolArgs }
+                  yield* plugin.trigger(
+                    "tool.execute.before",
+                    { tool: def.id, sessionID: ctx.sessionID, callID: subCtx.callID },
+                    beforeOutput,
+                  )
+                  subPart.state.input = beforeOutput.args
+                  if (beforeOutput.cancel) {
+                    return {
+                      title: "Cancelled",
+                      output: beforeOutput.cancelReason || "Tool call cancelled by hook",
+                      metadata: { cancelled: true },
+                    } satisfies ExecNestedResult
+                  }
+                  const result = yield* def.execute(beforeOutput.args, subCtx)
+                  const after = { title: result.title, output: result.output, metadata: result.metadata }
+                  yield* plugin.trigger(
+                    "tool.execute.after",
+                    { tool: def.id, sessionID: ctx.sessionID, callID: subCtx.callID, args: beforeOutput.args },
+                    after,
+                  )
+                  return {
+                    title: after.title,
+                    output: after.output,
+                    metadata: after.metadata,
                     attachments: normalizeAttachments(result.attachments),
                     providerOutput: (result as { providerOutput?: unknown }).providerOutput,
                     providerMetadata: (result as { providerMetadata?: Record<string, unknown> }).providerMetadata,
-                  })),
-                )
+                  } satisfies ExecNestedResult
+                })
               : executeMcp(mcpDef!)
             return withSlot(() => {
               if (closing || abort.aborted) throw new Error("exec tool admission is closed")
