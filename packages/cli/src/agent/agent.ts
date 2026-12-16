@@ -320,6 +320,7 @@ export const layer = Layer.effect(
             // are only known per turn, so an explicit list would hide them).
             toolAllowlist: [
               MCP_TOOL_ALLOWLIST_SENTINEL,
+              "mcp_tool_search",
               "bash",
               "exec",
               "read",
