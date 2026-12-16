@@ -183,7 +183,7 @@ describe("classifyAssistantStep", () => {
     ).toEqual({ type: "continue" })
   })
 
-  test("no finish => continue", () => {
+  test("no finish + partial text => continue", () => {
     expect(
       classifyAssistantStep({
         phase: "after-process",
@@ -192,6 +192,17 @@ describe("classifyAssistantStep", () => {
         parts: [textPart("m-2", "partial")],
       }),
     ).toEqual({ type: "continue" })
+  })
+
+  test("no finish + empty parts => invalid (prevents an empty-step spin)", () => {
+    expect(
+      classifyAssistantStep({
+        phase: "after-process",
+        lastUser,
+        assistant: assistantInfo("m-2"),
+        parts: [],
+      }),
+    ).toEqual({ type: "invalid", reason: "empty output" })
   })
 
   test("provider-executed tool part only + stop + text => final (provider-executed isn't a client tool)", () => {

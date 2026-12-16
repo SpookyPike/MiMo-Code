@@ -21,7 +21,10 @@ export type StepClassification =
  * closed before the provider sent a finish frame. The step did not finish.
  */
 export function isStreamIncomplete(assistant: Pick<MessageV2.Assistant, "finish" | "rawFinish">): boolean {
-  return assistant.finish === "other" && !assistant.rawFinish
+  // A stream that closed without ANY finish frame can leave `finish` unset
+  // (e.g. a provider returning an empty stream), whereas the AI SDK usually
+  // reports raw-less "other". Both mean the step did not finish.
+  return assistant.finish === undefined || (assistant.finish === "other" && !assistant.rawFinish)
 }
 
 /**
@@ -87,8 +90,19 @@ export function classifyAssistantStep(input: {
       return { type: "continue" }
   }
 
-  // 2. Nothing finalized yet.
-  if (!assistant.finish) return { type: "continue" }
+  // 2. Nothing finalized yet. A step with no finish AND no substantive output is
+  // an empty output (not a reason to spin the loop); one that already produced
+  // text/tool/reasoning is still in progress.
+  if (!assistant.finish) {
+    const hasSubstantive = input.parts.some(
+      (part) =>
+        (part.type === "text" && !part.synthetic && !part.ignored && part.text.trim().length > 0) ||
+        (part.type === "reasoning" && part.text.trim().length > 0) ||
+        part.type === "tool",
+    )
+    if (!hasSubstantive) return { type: "invalid", reason: "empty output" }
+    return { type: "continue" }
+  }
 
   // 3a. Text-form tool call: the model serialized a tool call as PROSE TEXT
   // instead of emitting a structured tool_use. Signature: finish "tool-calls"

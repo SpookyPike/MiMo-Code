@@ -37,6 +37,7 @@ import {
   contentFilterResponse,
   otherFinishResponse,
   unterminatedResponse,
+  emptyStreamResponse,
 } from "../lib/scripted-llm-server"
 import { MessageV2 } from "../../src/session/message-v2"
 import { GlobalBus } from "../../src/bus/global"
@@ -410,6 +411,39 @@ describe("classifier routing — integration", () => {
               expect(stub.captures.length).toBe(2)
               expect(result.info.role).toBe("assistant")
               if (result.info.role === "assistant") expect(result.info.error?.name).toBe("StreamIncompleteError")
+            }),
+          ),
+      })
+    } finally {
+      await stub.stop()
+    }
+  })
+
+  test("completely empty stream (no chunks, no finish) is retried and ends with StreamIncompleteError, not an empty-step spin", async () => {
+    await using tmp = await tmpdir({ git: true })
+    const stub = startScriptedLLMServer([{ lines: emptyStreamResponse() }])
+    try {
+      await writeConfig(tmp.path, stub.origin, { maxRetries: 1 })
+      await Instance.provide({
+        directory: tmp.path,
+        fn: () =>
+          run(
+            Effect.gen(function* () {
+              const sessions = yield* Session.Service
+              const prompt = yield* SessionPrompt.Service
+              const session = yield* sessions.create({ title: "classify-empty-stream" })
+              const result = yield* prompt.prompt({
+                sessionID: session.id,
+                agent: "build",
+                parts: [{ type: "text", text: "Answer please." }],
+              })
+              // Initial attempt + one retry under the bounded stream budget.
+              expect(stub.captures.length).toBe(2)
+              expect(result.info.role).toBe("assistant")
+              if (result.info.role === "assistant") expect(result.info.error?.name).toBe("StreamIncompleteError")
+              // No runaway empty assistant rows accumulated across the retries.
+              const msgs = yield* sessions.messages({ sessionID: session.id, agentID: "main" })
+              expect(msgs.filter((m) => m.info.role === "assistant").length).toBe(1)
             }),
           ),
       })
