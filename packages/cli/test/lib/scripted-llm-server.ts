@@ -113,6 +113,11 @@ export function contentFilterResponse(text = ""): string[] {
   ]
 }
 
+/** Build SSE lines for a stream that emits no chunks at all and just closes. */
+export function emptyStreamResponse(): string[] {
+  return ["data: [DONE]\n\n"]
+}
+
 /**
  * Build SSE lines for a step that emits usable text but finishes with an
  * unrecognized `finish_reason`. The openai-compatible provider maps any unknown
