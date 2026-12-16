@@ -13,6 +13,7 @@ import { ToolScriptTool, renderToolScriptDeclarations, viewExecSubtools, type Ex
 import { RecoverableError } from "../../src/tool/recoverable"
 import { toolScriptRegistry, TOOL_SCRIPT_EXCLUDED } from "../../src/tool/tool-script-ref"
 import { Instance } from "../../src/project/instance"
+import { Plugin } from "../../src/plugin"
 
 describe("sandbox non-deterministic mode", () => {
   test("deterministic:false keeps Date and Math.random", async () => {
@@ -87,7 +88,33 @@ describe("sandbox non-deterministic mode", () => {
   }
 })
 
-const runtime = ManagedRuntime.make(Layer.mergeAll(Truncate.defaultLayer, Agent.defaultLayer))
+// Nested builtin calls inside exec fire the same plugin before/after hooks as a
+// direct call; these handlers let a test cancel, rewrite or decorate a call.
+const hookHandlers: {
+  before?: (input: { tool: string }, output: { args: any; cancel?: boolean; cancelReason?: string }) => void
+  after?: (input: { tool: string; args: any }, output: { title: string; output: string; metadata: any }) => void
+} = {}
+
+const fakePlugin = Layer.succeed(
+  Plugin.Service,
+  Plugin.Service.of({
+    trigger: ((name: string, input: any, output: any) =>
+      Effect.sync(() => {
+        if (name === "tool.execute.before") hookHandlers.before?.(input, output)
+        if (name === "tool.execute.after") hookHandlers.after?.(input, output)
+        return output
+      })) as any,
+    list: () => Effect.succeed([]),
+    init: () => Effect.void,
+    reloadFileHooks: () => Effect.void,
+    triggerActorPreStop: () =>
+      Effect.succeed({ continue: false, contributingPluginNames: [], contributingHookIDs: [] }),
+    triggerActorPostStop: () =>
+      Effect.succeed({ continue: false, contributingPluginNames: [], contributingHookIDs: [] }),
+  }),
+)
+
+const runtime = ManagedRuntime.make(Layer.mergeAll(Truncate.defaultLayer, Agent.defaultLayer, fakePlugin))
 
 // A spool that cannot be written: the fallback path must still be bounded.
 const failingTruncate = Layer.effect(
@@ -106,7 +133,7 @@ const failingTruncate = Layer.effect(
     usage: () => Effect.succeed({ files: 0, bytes: 0, pinned: 0, pinnedBytes: 0 }),
   }),
 )
-const failingRuntime = ManagedRuntime.make(Layer.mergeAll(failingTruncate, Agent.defaultLayer))
+const failingRuntime = ManagedRuntime.make(Layer.mergeAll(failingTruncate, Agent.defaultLayer, fakePlugin))
 
 const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "mimocode-test-toolscript-"))
 const tmp = path.join(tmpRoot, "project")
@@ -1299,5 +1326,72 @@ describe("exec MCP dispatch", () => {
       toolWhitelist: ["exec", "mcp:*"],
     })
     expect(result.output).toContain("reached")
+  })
+})
+
+
+describe("exec nested builtin plugin hooks", () => {
+  test("tool.execute.before can cancel a nested builtin call", async () => {
+    let executed = false
+    hookHandlers.before = (input, output) => {
+      if (input.tool !== "echo") return
+      output.cancel = true
+      output.cancelReason = "blocked by test hook"
+    }
+    try {
+      const result = await runToolScript(
+        `return await tools.echo({ value: "x" })`,
+        [
+          fakeDef("echo", async () => {
+            executed = true
+            return "echo:ran"
+          }),
+        ],
+      )
+      expect(executed).toBe(false)
+      expect(result.output).toContain("blocked by test hook")
+      expect(result.output).not.toContain("echo:ran")
+    } finally {
+      delete hookHandlers.before
+    }
+  })
+
+  test("tool.execute.before receives the nested call and its arg rewrites reach execute", async () => {
+    const seen: Array<{ tool: string; value?: string }> = []
+    hookHandlers.before = (input, output) => {
+      if (input.tool !== "echo") return
+      seen.push({ tool: input.tool, value: output.args.value })
+      output.args.value = "rewritten"
+    }
+    try {
+      const result = await runToolScript(
+        `return await tools.echo({ value: "original" })`,
+        [fakeDef("echo", async (args) => `echo:${args.value}`)],
+      )
+      expect(seen).toEqual([{ tool: "echo", value: "original" }])
+      expect(result.output).toContain("echo:rewritten")
+    } finally {
+      delete hookHandlers.before
+    }
+  })
+
+  test("tool.execute.after can decorate the nested result text", async () => {
+    const seen: Array<{ tool: string; command?: string }> = []
+    hookHandlers.after = (input, output) => {
+      if (input.tool !== "echo") return
+      seen.push({ tool: input.tool, command: input.args?.value })
+      output.output = `${output.output}\n[after-hook]`
+    }
+    try {
+      const result = await runToolScript(
+        `return await tools.echo({ value: "original" })`,
+        [fakeDef("echo", async () => "echo:ran")],
+      )
+      expect(seen).toEqual([{ tool: "echo", command: "original" }])
+      expect(result.output).toContain("echo:ran")
+      expect(result.output).toContain("[after-hook]")
+    } finally {
+      delete hookHandlers.after
+    }
   })
 })
