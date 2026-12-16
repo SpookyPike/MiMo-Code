@@ -20,7 +20,7 @@ import * as Telemetry from "../session/telemetry"
 const log = Log.create({ service: "plugin.checkpoint-splitover" })
 
 const EMPTY_CTX: CheckpointContext.CheckpointContext = {
-  priorTitles: new Set<string>(),
+  priorTitles: new Map<string, string>(),
   expectedRevisions: [],
 }
 
@@ -324,17 +324,15 @@ async function runPatchMode(
       Telemetry.record("checkpoint.publish.failed", { session_id: sessionID, writer_actor_id: actorID })
       return
     }
+    // Notes reset, HARNESS-side and strictly after publication. Only a real
+    // checkpoint.md change drains notes; a MEMORY-only publish did not
+    // reconcile them.
+    await resetNotes(sessionID, actorID)
   } else {
     // MEMORY-only change: checkpoint.md is byte-identical to the snapshot, so
     // skip the no-op rename and record the publication directly.
-    CheckpointContext.recordPublish(sessionID, actorID)
+    CheckpointContext.recordPublish(sessionID, actorID, { checkpointChanged: false })
   }
-
-  // Notes reset, HARNESS-side and strictly after publication. The model used to
-  // do this as its last tool call; a crash between that reset and the rename
-  // lost every entry it had just cleared. Here the entries are already in the
-  // published checkpoint, so the reset can only ever be redundant.
-  await resetNotes(sessionID, actorID)
 }
 
 /**
@@ -367,16 +365,21 @@ async function recordLegacyPublish(
     Telemetry.record("checkpoint.publish.no_change", { session_id: sessionID, writer_actor_id: actorID })
     return
   }
-  CheckpointContext.recordPublish(sessionID, actorID)
+  CheckpointContext.recordPublish(sessionID, actorID, { checkpointChanged })
   // A fire that began in patch mode never had the model-driven reset, so the
-  // harness still owns it. A pure legacy fire keeps the model-driven reset.
-  if (ctx.patch) return resetNotes(sessionID, actorID)
+  // harness still owns it — but only a real checkpoint.md change drains notes.
+  // A pure legacy fire keeps the model-driven reset.
+  if (ctx.patch && checkpointChanged) return resetNotes(sessionID, actorID)
 }
 
 async function memoryChangedSinceStart(
   projectID: ProjectID,
   ctx: CheckpointContext.CheckpointContext,
 ): Promise<boolean> {
+  // Requires BOTH attribution (the memory guard allowed THIS writer to touch
+  // MEMORY.md) and a hash difference; another session or the main agent editing
+  // project memory is not this writer's progress.
+  if (!ctx.memoryTouchedByWriter) return false
   if (ctx.memoryHashAtStart === undefined) return false
   const onDisk = await Bun.file(memoryPath(projectID))
     .text()

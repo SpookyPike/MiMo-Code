@@ -59,10 +59,13 @@ export type PatchState = {
 export type PublishRecord = {
   /** Message the published content covers, for observability only. */
   endMessageID?: MessageID
+  /** False for a MEMORY-only publish (checkpoint.md itself did not change). */
+  checkpointChanged?: boolean
 }
 
 export type CheckpointContext = {
-  priorTitles: Set<string>
+  /** Prior Discovered entries: title -> normalized block (identity for carry-forward). */
+  priorTitles: Map<string, string>
   expectedRevisions: { id: string; expectedText: string }[]
   /**
    * sha256 of `checkpoint.md` as it stood when this fire started.
@@ -82,6 +85,13 @@ export type CheckpointContext = {
    * absent means "unknown" (not proven, same as checkpointHashAtStart).
    */
   memoryHashAtStart?: string
+  /**
+   * Set by the memory write guard when this writer is allowed to edit the
+   * project MEMORY.md. A MEMORY.md hash change alone can come from the main
+   * agent or another session, so a MEMORY-only publish requires THIS
+   * attribution too.
+   */
+  memoryTouchedByWriter?: boolean
   patch?: PatchState
 }
 
@@ -140,7 +150,19 @@ export function findByActor(actorID: string): { sessionID: SessionID; ctx: Check
 }
 
 export function recordPublish(sessionID: SessionID, actorID: string, record: PublishRecord = {}): void {
-  publishRecords.set(key(sessionID, actorID), record)
+  publishRecords.set(key(sessionID, actorID), { checkpointChanged: true, ...record })
+}
+
+/**
+ * Attribute a project-MEMORY.md write to the session's checkpoint attempt.
+ * Keyed by session rather than actor because the memory write guard does not
+ * receive the actor id; the writers map allows one active writer per session.
+ */
+export function markMemoryWrite(sessionID: SessionID): void {
+  const prefix = `${sessionID}:`
+  for (const [k, ctx] of store) {
+    if (k.startsWith(prefix)) ctx.memoryTouchedByWriter = true
+  }
 }
 
 export function getPublish(sessionID: SessionID, actorID: string): PublishRecord | undefined {

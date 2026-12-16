@@ -13,6 +13,7 @@ import {
   notesPath,
 } from "../../src/session/checkpoint-paths"
 import { Global } from "../../src/global"
+import * as CheckpointContext from "../../src/session/checkpoint-context"
 
 const MEMORY_ROOT = "/data/memory"
 const PROJECT_ID = ProjectID.make("p_test")
@@ -839,6 +840,48 @@ describe("assertMemoryWriteAllowed — memory write switch", () => {
     }
     expect(message).toContain("memory.disable_write")
     expect(message).toContain("Do NOT retry with another memory path")
+  })
+})
+
+describe("memory write attribution", () => {
+  test("a checkpoint-writer MEMORY.md write marks the session's attempt", () => {
+    CheckpointContext._reset()
+    try {
+      CheckpointContext.set(SESSION_ID, "act_writer", {
+        priorTitles: new Map(),
+        expectedRevisions: [],
+      })
+      assertMemoryWriteAllowed({
+        target: path.join(MEMORY_ROOT, "projects", PROJECT_ID, "MEMORY.md"),
+        agentName: "checkpoint-writer",
+        memoryRoot: MEMORY_ROOT,
+        projectID: PROJECT_ID,
+        sessionID: SESSION_ID,
+      })
+      expect(CheckpointContext.peek(SESSION_ID, "act_writer")?.memoryTouchedByWriter).toBe(true)
+    } finally {
+      CheckpointContext._reset()
+    }
+  })
+
+  test("a checkpoint-writer notes.md write does not attribute a MEMORY change", () => {
+    CheckpointContext._reset()
+    try {
+      CheckpointContext.set(SESSION_ID, "act_writer", {
+        priorTitles: new Map(),
+        expectedRevisions: [],
+      })
+      assertMemoryWriteAllowed({
+        target: path.join(MEMORY_ROOT, "sessions", SESSION_ID, "notes.md"),
+        agentName: "checkpoint-writer",
+        memoryRoot: MEMORY_ROOT,
+        projectID: PROJECT_ID,
+        sessionID: SESSION_ID,
+      })
+      expect(CheckpointContext.peek(SESSION_ID, "act_writer")?.memoryTouchedByWriter).toBeUndefined()
+    } finally {
+      CheckpointContext._reset()
+    }
   })
 })
 

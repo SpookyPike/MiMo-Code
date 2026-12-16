@@ -164,7 +164,7 @@ describe("checkpoint patch-mode write gate (T14)", () => {
 
   function registerPatch(fallback: boolean) {
     CheckpointContext.set(PARENT, ACTOR, {
-      priorTitles: new Set<string>(),
+      priorTitles: new Map<string, string>(),
       expectedRevisions: [],
       patch: {
         base: "base",

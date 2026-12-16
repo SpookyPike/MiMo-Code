@@ -1467,7 +1467,8 @@ export const layer: Layer.Layer<
         // AND the rename landed — that is the only thing that may move the
         // watermark.
         const attempt = CheckpointContext.get(input.sessionID, result.actorID)
-        const published = CheckpointContext.getPublish(input.sessionID, result.actorID) !== undefined
+        const publishRecord = CheckpointContext.getPublish(input.sessionID, result.actorID)
+        const published = publishRecord !== undefined
         if (outcome.status === "success" && published) {
           yield* Effect.sync(() =>
             Database.use((d) =>
@@ -1487,7 +1488,9 @@ export const layer: Layer.Layer<
                 .run(),
             ),
           )
-          yield* bus.publish(File.Event.Edited, { file: checkpointPath(input.sessionID) }).pipe(Effect.ignore)
+          if (publishRecord.checkpointChanged !== false) {
+            yield* bus.publish(File.Event.Edited, { file: checkpointPath(input.sessionID) }).pipe(Effect.ignore)
+          }
         } else if (outcome.status === "success") {
           log.warn(
             "checkpoint writer reported success with no publish record — leaving watermark unchanged so the delta is re-covered",

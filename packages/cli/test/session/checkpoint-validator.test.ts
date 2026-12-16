@@ -76,20 +76,60 @@ describe("validateLearning", () => {
 `
 
   test("valid passes with empty priorTitles", () => {
-    expect(validateLearning(valid, "learning-001.md", new Set())).toEqual([])
+    expect(validateLearning(valid, "learning-001.md", new Map())).toEqual([])
   })
 
-  test("duplicate Discovered title vs prior errors", () => {
-    const prior = new Set(["forward declarations are inert until resolved"])
+  test("a carried-forward unchanged Discovered entry is not a duplicate", () => {
+    const entryBlock = `- forward declarations are inert until resolved
+  Why: parser emits placeholder TokenKind.Forward
+  How to apply: when seeing TokenKind.Forward, look up the resolved sibling`
+    const prior = new Map([["forward declarations are inert until resolved", entryBlock]])
+    expect(validateLearning(valid, "checkpoint.md", prior)).toEqual([])
+  })
+
+  test("new entry reusing a prior title with different content errors", () => {
+    const prior = new Map([
+      [
+        "forward declarations are inert until resolved",
+        `- forward declarations are inert until resolved
+  Why: old reason
+  How to apply: old approach`,
+      ],
+    ])
     const v = validateLearning(valid, "learning-005.md", prior)
     expect(v).toContainEqual(
       expect.objectContaining({ rule: "discovered-duplicate-title", severity: "error" }),
     )
   })
 
+  test("a title repeated within the candidate errors", () => {
+    const body = `Topic: dupes
+
+### Discovered
+- repeated title
+  Why: a
+  How to apply: b
+
+- repeated title
+  Why: c
+  How to apply: d
+
+### Dead ends
+(none)
+`
+    const v = validateLearning(body, "checkpoint.md", new Map())
+    expect(v).toContainEqual(
+      expect.objectContaining({
+        rule: "discovered-duplicate-title",
+        severity: "error",
+        detail: expect.stringContaining("appears more than once"),
+      }),
+    )
+  })
+
   test("Discovered missing Why warns", () => {
     const body = valid.replace(/  Why:.*\n/, "")
-    const v = validateLearning(body, "learning-001.md", new Set())
+    const v = validateLearning(body, "learning-001.md", new Map())
     expect(v).toContainEqual(
       expect.objectContaining({ rule: "discovered-missing-why", severity: "warn" }),
     )
@@ -97,7 +137,7 @@ describe("validateLearning", () => {
 
   test("Discovered missing How to apply warns", () => {
     const body = valid.replace(/  How to apply:.*\n/, "")
-    const v = validateLearning(body, "learning-001.md", new Set())
+    const v = validateLearning(body, "learning-001.md", new Map())
     expect(v).toContainEqual(
       expect.objectContaining({ rule: "discovered-missing-how-to-apply", severity: "warn" }),
     )
@@ -105,13 +145,13 @@ describe("validateLearning", () => {
 
   test("missing Topic + missing sections still flagged", () => {
     const body = `### Discovered\n- foo\n  Why: x\n  How to apply: y\n\n### Dead ends\n(none)\n`
-    const v = validateLearning(body, "learning-001.md", new Set())
+    const v = validateLearning(body, "learning-001.md", new Map())
     expect(v).toContainEqual(expect.objectContaining({ rule: "topic-missing" }))
   })
 
   test("Discovered with (none) placeholder yields no entry violations", () => {
     const body = `Topic: ok\n\n### Discovered\n(none)\n\n### Dead ends\n(none)\n`
-    expect(validateLearning(body, "learning-001.md", new Set())).toEqual([])
+    expect(validateLearning(body, "learning-001.md", new Map())).toEqual([])
   })
 })
 

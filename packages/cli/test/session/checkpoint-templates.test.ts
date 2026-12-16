@@ -12,7 +12,7 @@ describe("Checkpoint templates v8.1", () => {
     expect(CHECKPOINT_TEMPLATE).toContain("### Session metadata\n(none)")
     const errors = [
       ...validateSnapshot(CHECKPOINT_TEMPLATE, "checkpoint.md"),
-      ...validateLearning(CHECKPOINT_TEMPLATE, "checkpoint.md", new Set()),
+      ...validateLearning(CHECKPOINT_TEMPLATE, "checkpoint.md", new Map()),
     ].filter((v) => v.severity === "error")
     expect(errors).toEqual([])
   })
