@@ -1079,7 +1079,7 @@ export const layer: Layer.Layer<
       const progressItems = yield* Effect.promise(() =>
         buildProgressDiffItems(input.sessionID).catch(() => [] as ProgressDiffItem[]),
       )
-      const boundaryUnchanged = lastCheckpointMessageID !== undefined && lastCheckpointMessageID === endMessageID
+      const boundaryUnchanged = lastCheckpointMessageID !== undefined && endMessageID <= lastCheckpointMessageID
       if (boundaryUnchanged && progressItems.length === 0) {
         const unreconciledNotes = yield* Effect.promise(() => hasUnreconciledNotes(input.sessionID))
         if (!unreconciledNotes) {
@@ -1428,37 +1428,10 @@ export const layer: Layer.Layer<
         },
         background: true,
         forkContext: forkCtx,
+        onActorID: (id) => CheckpointContext.set(input.sessionID, id, attemptContext),
       })
 
       const actorID = result.actorID
-
-      // Capture priorTitles (from checkpoint.md as it stood at the watermark)
-      // and register the per-actor context entry BEFORE the writer's first
-      // turn so the splitover plugin's preStop hook can read it. The set
-      // runs in microseconds; the writer's first LLM round-trip takes
-      // seconds — no race in practice. See spec §6.1.
-      const priorTitles = yield* Effect.promise(() => loadPriorDiscoveredTitles(input.sessionID))
-      CheckpointContext.set(input.sessionID, actorID, {
-        priorTitles,
-        expectedRevisions: [],
-        // Patch mode: the base snapshot captured before the spawn, the CAS
-        // token derived from it, and the per-attempt budget counters. Absent
-        // in legacy mode, which is what makes the splitover hook validate the
-        // file on disk instead of an assembled document.
-        checkpointHashAtStart: hashContent(baseSnapshot),
-        patch: patchMode
-          ? {
-                base: baseSnapshot,
-                baseHash: hashContent(baseSnapshot),
-                batches: [],
-                resnapshots: 0,
-                fallback: false,
-                correctiveRounds: 0,
-                maxCorrectiveRounds: cfg.checkpoint?.writer_patch_max_corrective_rounds ?? 1,
-                patchTokens: 0,
-              }
-          : undefined,
-      })
 
       writers.set(input.sessionID, { writing: result.outcome })
 
