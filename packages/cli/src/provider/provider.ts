@@ -44,6 +44,16 @@ const warnedContextDefaults = new Set<string>()
 const warnedStaleDefaultModels = new Set<string>()
 
 export const DEFAULT_OPENAI_HEADER_TIMEOUT = 300_000
+// Documented default for `provider.<id>.options.timeout` in config/provider.ts.
+// Without a bound, a connection that stalls before response headers (or a
+// stream kept alive by keep-alive pings) leaves the step pending forever — no
+// error, no retry, actor wedged until a new input or cancel interrupts it.
+export const DEFAULT_REQUEST_TIMEOUT = 300_000
+export function resolveRequestTimeout(timeout: unknown): number | undefined {
+  if (timeout === false) return undefined
+  if (typeof timeout === "number") return timeout > 0 ? timeout : undefined
+  return DEFAULT_REQUEST_TIMEOUT
+}
 export const DEFAULT_CHUNK_TIMEOUT = 480_000 // 8 minutes — bounds single-attempt SSE stall.
 // Tuned for mimo-v2.5-pro on MiMo Router whose cold-path TTFT after context
 // rebuild can dip to ~5 minutes silent. Reasoning models with multi-minute
@@ -1802,10 +1812,11 @@ const layer: Layer.Layer<
           const chunkAbortCtl = typeof chunkTimeout === "number" && chunkTimeout > 0 ? new AbortController() : undefined
           const headerTimeoutMs = headerTimeout === false ? undefined : headerTimeout
           const headerTimeoutCtl = typeof headerTimeoutMs === "number" ? timeoutController(headerTimeoutMs) : undefined
+          const requestTimeoutMs = resolveRequestTimeout(options["timeout"])
           const requestTimeoutCtl =
-            typeof options["timeout"] === "number" && options["timeout"] > 0
-              ? timeoutController(options["timeout"], `Request timed out after ${options["timeout"]}ms`)
-              : undefined
+            requestTimeoutMs === undefined
+              ? undefined
+              : timeoutController(requestTimeoutMs, `Request timed out after ${requestTimeoutMs}ms`)
           const tracked = trackAbortSource(
             callerSignal,
             [headerTimeoutCtl?.signal, requestTimeoutCtl?.signal].filter((signal) => signal !== undefined),

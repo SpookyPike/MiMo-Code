@@ -1,5 +1,25 @@
 import { describe, expect, test } from "bun:test"
-import { normalizeTimeoutError, requestSignal, trackAbortSource, wrapRequestTimeout } from "../../src/provider/provider"
+import {
+  DEFAULT_REQUEST_TIMEOUT,
+  normalizeTimeoutError,
+  requestSignal,
+  resolveRequestTimeout,
+  trackAbortSource,
+  wrapRequestTimeout,
+} from "../../src/provider/provider"
+
+describe("default request timeout", () => {
+  test("an unconfigured provider gets the documented 5-minute default", () => {
+    expect(DEFAULT_REQUEST_TIMEOUT).toBe(300_000)
+    expect(resolveRequestTimeout(undefined)).toBe(DEFAULT_REQUEST_TIMEOUT)
+  })
+
+  test("explicit timeout wins, false/0 disables", () => {
+    expect(resolveRequestTimeout(61_000)).toBe(61_000)
+    expect(resolveRequestTimeout(false)).toBeUndefined()
+    expect(resolveRequestTimeout(0)).toBeUndefined()
+  })
+})
 
 describe("provider timeout errors", () => {
   test("turns an internal timeout abort into a retryable connection error", () => {
