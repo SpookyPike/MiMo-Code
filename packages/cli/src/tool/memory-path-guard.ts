@@ -1,6 +1,7 @@
 import * as path from "path"
 import type { ProjectID } from "../project/schema"
 import type { SessionID } from "../session/schema"
+import * as CheckpointContext from "../session/checkpoint-context"
 
 const VALID_SCOPES = ["global", "projects", "sessions"] as const
 
@@ -272,6 +273,11 @@ export function assertMemoryWriteAllowed(input: {
           `  ${taskMemDir}/<task_id>/*.md            — per-task narratives (any .md filename)\n` +
           `You attempted: ${target}.`,
       )
+    }
+    // Attribute a project-MEMORY.md write to this session's writer attempt so
+    // the publish gate can tell it apart from another agent's concurrent edit.
+    if (path.resolve(target) === path.resolve(memoryFile)) {
+      CheckpointContext.markMemoryWrite(sessionID)
     }
     return
   }

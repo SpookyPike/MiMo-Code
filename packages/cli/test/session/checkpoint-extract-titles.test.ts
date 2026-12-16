@@ -35,8 +35,28 @@ _instr_
 (none)
 `
     expect(extractTitlesFromLearning(body)).toEqual(["found inside section seven"])
-    const violations = validateLearning(body, "checkpoint.md", new Set(["found inside section seven"]))
+    const violations = validateLearning(
+      body,
+      "checkpoint.md",
+      new Map([["found inside section seven", "- found inside section seven\n  Why: different\n  How to apply: different"]]),
+    )
     expect(violations).toContainEqual(expect.objectContaining({ rule: "discovered-duplicate-title" }))
+  })
+
+  test("the Discovered capture stops at the next `##` heading", () => {
+    const body = `## §7 Discovered knowledge (cross-task)
+
+### Discovered
+- inside section seven
+  Why: a
+  How to apply: b
+
+## §8 Errors and fixes
+
+### Notes
+- outside section seven
+`
+    expect(extractTitlesFromLearning(body)).toEqual(["inside section seven"])
   })
 
   test("returns titles from a body that opens with `### Discovered` (legacy shape)", () => {

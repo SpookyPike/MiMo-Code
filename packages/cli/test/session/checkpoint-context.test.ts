@@ -16,14 +16,14 @@ describe("CheckpointContext", () => {
     const sid = tmpSessionID()
     const aid = "act_1"
     const ctx: CheckpointContext.CheckpointContext = {
-      priorTitles: new Set(["Foo", "Bar"]),
+      priorTitles: new Map([["Foo", "foo-block"], ["Bar", "bar-block"]]),
       expectedRevisions: [{ id: "r1", expectedText: "hello" }],
     }
     CheckpointContext.set(sid, aid, ctx)
 
     const got = CheckpointContext.get(sid, aid)
     expect(got).toBeDefined()
-    expect(got!.priorTitles).toEqual(new Set(["Foo", "Bar"]))
+    expect(got!.priorTitles).toEqual(new Map([["Foo", "foo-block"], ["Bar", "bar-block"]]))
     expect(got!.expectedRevisions).toEqual([{ id: "r1", expectedText: "hello" }])
   })
 
@@ -31,16 +31,16 @@ describe("CheckpointContext", () => {
     const sid = tmpSessionID()
     const aid = "act_clone"
     CheckpointContext.set(sid, aid, {
-      priorTitles: new Set(["Foo"]),
+      priorTitles: new Map([["Foo", "foo-block"]]),
       expectedRevisions: [{ id: "r1", expectedText: "original" }],
     })
 
     const first = CheckpointContext.get(sid, aid)!
-    first.priorTitles.add("Bar")
+    first.priorTitles.set("Bar", "bar-block")
     first.expectedRevisions.push({ id: "r2", expectedText: "added" })
 
     const second = CheckpointContext.get(sid, aid)!
-    expect(second.priorTitles).toEqual(new Set(["Foo"]))
+    expect(second.priorTitles).toEqual(new Map([["Foo", "foo-block"]]))
     expect(second.expectedRevisions).toEqual([{ id: "r1", expectedText: "original" }])
   })
 
@@ -48,7 +48,7 @@ describe("CheckpointContext", () => {
     const sid = tmpSessionID()
     const aid = "act_remove"
     CheckpointContext.set(sid, aid, {
-      priorTitles: new Set(["Foo"]),
+      priorTitles: new Map([["Foo", "foo-block"]]),
       expectedRevisions: [],
     })
     expect(CheckpointContext.get(sid, aid)).toBeDefined()
@@ -65,23 +65,23 @@ describe("CheckpointContext", () => {
     const sidA = tmpSessionID()
     const sidB = tmpSessionID()
     CheckpointContext.set(sidA, "act_X", {
-      priorTitles: new Set(["FromA"]),
+      priorTitles: new Map([["FromA", "a-block"]]),
       expectedRevisions: [],
     })
     CheckpointContext.set(sidB, "act_X", {
-      priorTitles: new Set(["FromB"]),
+      priorTitles: new Map([["FromB", "b-block"]]),
       expectedRevisions: [],
     })
 
-    expect(CheckpointContext.get(sidA, "act_X")!.priorTitles).toEqual(new Set(["FromA"]))
-    expect(CheckpointContext.get(sidB, "act_X")!.priorTitles).toEqual(new Set(["FromB"]))
+    expect(CheckpointContext.get(sidA, "act_X")!.priorTitles).toEqual(new Map([["FromA", "a-block"]]))
+    expect(CheckpointContext.get(sidB, "act_X")!.priorTitles).toEqual(new Map([["FromB", "b-block"]]))
     expect(CheckpointContext.get(sidA, "act_Y")).toBeUndefined()
   })
 
   test("_reset clears all entries", () => {
     const sid = tmpSessionID()
-    CheckpointContext.set(sid, "act_a", { priorTitles: new Set(), expectedRevisions: [] })
-    CheckpointContext.set(sid, "act_b", { priorTitles: new Set(), expectedRevisions: [] })
+    CheckpointContext.set(sid, "act_a", { priorTitles: new Map(), expectedRevisions: [] })
+    CheckpointContext.set(sid, "act_b", { priorTitles: new Map(), expectedRevisions: [] })
     expect(CheckpointContext.get(sid, "act_a")).toBeDefined()
     expect(CheckpointContext.get(sid, "act_b")).toBeDefined()
 
@@ -95,7 +95,7 @@ describe("CheckpointContext", () => {
     const sid = tmpSessionID()
     const aid = "act_failure_path"
     CheckpointContext.set(sid, aid, {
-      priorTitles: new Set(["Foo"]),
+      priorTitles: new Map([["Foo", "foo-block"]]),
       expectedRevisions: [],
     })
     expect(CheckpointContext.get(sid, aid)).toBeDefined()
@@ -120,7 +120,7 @@ describe("CheckpointContext", () => {
     const sid = tmpSessionID()
     const aid = "act_interrupt_path"
     CheckpointContext.set(sid, aid, {
-      priorTitles: new Set(),
+      priorTitles: new Map(),
       expectedRevisions: [],
     })
 

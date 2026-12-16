@@ -220,6 +220,34 @@ describe("checkpoint watermark is transactional (advances only on writer success
   )
 
   it.live(
+    "a MEMORY-only publish record does not emit File.Event.Edited for checkpoint.md",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const svc = yield* SessionCheckpoint.Service
+        const bus = yield* Bus.Service
+        const edited: string[] = []
+        yield* bus.subscribeCallback(File.Event.Edited, (evt) => {
+          edited.push(evt.properties.file)
+        })
+        const { info, outcome, actorID } = yield* seedAndStartWriter()
+
+        CheckpointContext.recordPublish(info.id, actorID, { checkpointChanged: false })
+        yield* Deferred.succeed(outcome, { status: "success" } as AgentOutcome)
+
+        let wm: MessageID | undefined
+        for (let i = 0; i < 40; i++) {
+          wm = yield* svc.lastBoundary(info.id).pipe(Effect.catch(() => Effect.succeed(undefined)))
+          if (wm) break
+          yield* Effect.sleep("50 millis")
+        }
+        expect(wm).toBeTruthy()
+        yield* Effect.sleep("100 millis")
+        expect(edited).not.toContain(checkpointPath(info.id))
+      }),
+    ),
+  )
+
+  it.live(
     "writer SUCCESS with NO publish record → watermark does NOT advance (preStop gave up after MAX_PRE_REACT)",
     provideTmpdirInstance(() =>
       Effect.gen(function* () {
