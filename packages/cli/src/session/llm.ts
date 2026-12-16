@@ -44,6 +44,59 @@ import * as Telemetry from "./telemetry"
 
 const log = Log.create({ service: "llm" })
 
+export const DEFAULT_STREAM_IDLE_TIMEOUT = 480_000
+
+/** Provider `chunkTimeout` when positive, otherwise the 8-minute default. */
+export function resolveStreamIdleTimeout(chunkTimeout: unknown): number {
+  return typeof chunkTimeout === "number" && chunkTimeout > 0 ? chunkTimeout : DEFAULT_STREAM_IDLE_TIMEOUT
+}
+
+/**
+ * Fail a stream whose upstream emits no element for `ms` (a keep-alive comment
+ * does not reset it). The error carries ETIMEDOUT so `fromLiveError` classifies
+ * it as a retryable network failure, and `onTimeout` aborts the attempt.
+ */
+export function withStreamIdleTimeout<T>(
+  source: AsyncIterable<T>,
+  ms: number,
+  onTimeout: (error: Error) => void,
+): AsyncIterable<T> {
+  return {
+    async *[Symbol.asyncIterator]() {
+      const iterator = source[Symbol.asyncIterator]()
+      let done = false
+      let timedOut = false
+      try {
+        while (true) {
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const idle = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              const error = Object.assign(new Error(`Stream idle for more than ${ms}ms`), { code: "ETIMEDOUT" })
+              timedOut = true
+              reject(error)
+              onTimeout(error)
+            }, ms)
+          })
+          let next: IteratorResult<T>
+          try {
+            next = await Promise.race([iterator.next(), idle])
+          } finally {
+            clearTimeout(timer)
+          }
+          if (next.done) {
+            done = true
+            return
+          }
+          yield next.value
+        }
+      } finally {
+        if (!done && timedOut) void Promise.resolve(iterator.return?.()).catch(() => undefined)
+        else if (!done) await iterator.return?.()
+      }
+    },
+  }
+}
+
 const RECOVERY_DUMP_HEADERS = [
   "Summary of previous conversation from checkpoint files:",
   "Summary of previous conversation:",
@@ -467,6 +520,7 @@ const live: Layer.Layer<
         mergeDeep(input.agent.options),
         mergeDeep(variant),
       )
+      const streamIdleTimeout = resolveStreamIdleTimeout(options["chunkTimeout"] ?? item.options?.["chunkTimeout"])
       const isWorkflow = language instanceof GitLabWorkflowLanguageModel
       // Workflow connectors mutate shared session/tool-executor state and may
       // ask permissions. They have no safe isolated title adapter.
@@ -826,7 +880,8 @@ const actorID = input.agentID ?? input.user.agentID
           ...openCodeGoSessionHeaders(input.model, input.sessionID, item.options),
           // Actors share a storage session but have independent histories.
           // codex-proxy uses this identity for affinity and forwards it upstream.
-          ...(input.model.api.npm === "@ai-sdk/openai" &&
+          ...(!input.ephemeral &&
+          input.model.api.npm === "@ai-sdk/openai" &&
           ProviderTransform.isCodexProxyCacheable(input.model.providerID, input.model.api.id)
             ? {
                 "session-id": actorID && actorID !== "main"
@@ -945,7 +1000,7 @@ const actorID = input.agentID ?? input.user.agentID
           },
         },
       })
-      return { result }
+      return { result, streamIdleTimeout }
     })
 
     const stream: Interface["stream"] = (input) => {
@@ -960,12 +1015,13 @@ const actorID = input.agentID ?? input.user.agentID
                 Effect.sync(() => new AbortController()),
                 (ctrl) => Effect.sync(() => ctrl.abort()),
               )
-              const result = yield* run({ ...input, abort: ctrl.signal, dropAssistantPrefill })
+              const { result, streamIdleTimeout } = yield* run({ ...input, abort: ctrl.signal, dropAssistantPrefill })
 
               // Restore canonical tool IDs before session processing and persistence.
               // The reactive prefill retry remains scoped to request failures.
-              const rawStream = Stream.fromAsyncIterable(result.result.fullStream, (e) =>
-                inheritHostError(e, { providerID: input.model.providerID }),
+              const rawStream = Stream.fromAsyncIterable(
+                withStreamIdleTimeout(result.fullStream, streamIdleTimeout, (error) => ctrl.abort(error)),
+                (e) => inheritHostError(e, { providerID: input.model.providerID }),
               )
               let hasProviderOutput = false
               return rawStream.pipe(

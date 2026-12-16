@@ -23,6 +23,47 @@ async function getLanguage(providerID: string, modelID: string) {
 // for the bundled copilot SDK it is chat completions — the route that rewrites a
 // system prompt into the uncacheable top-level `instructions`. `useResponsesApi`
 // is the opt-in that selects the Responses factory regardless of the SDK default.
+test("codex-proxy keeps the configured SDK when useResponsesApi is false", async () => {
+  await using tmp = await tmpdir({
+    init: async (dir) => {
+      await Bun.write(
+        path.join(dir, "mimocode.json"),
+        JSON.stringify({
+          $schema: "https://opencode.ai/config.json",
+          enabled_providers: ["codex-proxy"],
+          provider: {
+            "codex-proxy": {
+              name: "Codex proxy",
+              npm: "@ai-sdk/openai-compatible",
+              env: [],
+              options: {
+                apiKey: "test-key",
+                baseURL: "https://example.test/v1",
+                useResponsesApi: false,
+              },
+              models: { "gpt-6.2-sol": { tool_call: true, limit: { context: 8192, output: 2048 } } },
+            },
+          },
+        }),
+      )
+    },
+  })
+  await Instance.provide({
+    directory: tmp.path,
+    fn: async () => {
+      const language = await getLanguage("codex-proxy", "gpt-6.2-sol")
+      expect(String(language.provider)).toEndWith(".chat")
+      const model = await AppRuntime.runPromise(
+        Effect.gen(function* () {
+          const provider = yield* Provider.Service
+          return yield* provider.getModel(ProviderID.make("codex-proxy"), ModelID.make("gpt-6.2-sol"))
+        }),
+      )
+      expect(model.api.npm).toBe("@ai-sdk/openai-compatible")
+    },
+  })
+})
+
 test("useResponsesApi selects the Responses factory for a config-defined provider", async () => {
   await using tmp = await tmpdir({
     init: async (dir) => {

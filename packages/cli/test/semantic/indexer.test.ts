@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { args, chunks, contained, enabled, MAX_TARGETS, memoryRoot, memorySource, plan, type Job } from "../../src/semantic/indexer"
+import { args, appendStderrTail, chunks, contained, enabled, MAX_TARGETS, memoryRoot, memorySource, plan, run, type Job } from "../../src/semantic/indexer"
+import { Log } from "../../src/util"
 
 const keys = ["MIMOCODE_SEMANTIC_ENABLED", "MIMOCODE_SEMANTIC_INDEX", "MIMOCODE_SEMINDEX_UPDATER"] as const
 const original = Object.fromEntries(keys.map((key) => [key, process.env[key]]))
@@ -113,5 +114,58 @@ describe("semantic indexer memory scope", () => {
   test("the memory source keeps the lexical path and rejects other files", () => {
     expect(memorySource(join(memoryRoot(), "notes.txt"))).toBeUndefined()
     expect(memorySource("/tmp/example/note.md")).toBeUndefined()
+  })
+})
+
+describe("semantic indexer updater stderr", () => {
+  test("keeps only the trailing bytes of stderr", () => {
+    const limit = 8
+    let tail: Buffer = Buffer.alloc(0)
+    tail = appendStderrTail(tail, Buffer.from("abcdef"), limit)
+    expect(tail.toString()).toBe("abcdef")
+    tail = appendStderrTail(tail, Buffer.from("ghijkl"), limit)
+    expect(tail.toString()).toBe("efghijkl")
+    expect(tail.length).toBe(limit)
+  })
+
+  test("logs a bounded stderr tail when the updater fails", async () => {
+    const root = await mkdtemp(join(tmpdir(), "semantic-updater-"))
+    const script = join(root, "updater.sh")
+    try {
+      await writeFile(
+        script,
+        [
+          "printf 'HEAD-MARKER' >&2",
+          "i=0",
+          "while [ $i -lt 250 ]; do printf '0123456789abcdef' >&2; i=$((i+1)); done",
+          "printf 'TAIL-MARKER' >&2",
+          "exit 7",
+          "",
+        ].join("\n"),
+      )
+      const previousUpdater = process.env.MIMOCODE_SEMINDEX_UPDATER
+      const previousPython = process.env.PYTHON
+      process.env.MIMOCODE_SEMINDEX_UPDATER = script
+      process.env.PYTHON = "/bin/sh"
+      const warn = spyOn(Log.create({ service: "semantic.indexer" }), "warn")
+      try {
+        expect(await run(["update", "memory"])).toBe(false)
+        expect(warn).toHaveBeenCalledTimes(1)
+        const [message, extra] = warn.mock.calls[0]!
+        expect(message).toBe("semantic updater failed")
+        const stderr = String(extra?.stderr ?? "")
+        expect(stderr.length).toBeLessThanOrEqual(2048)
+        expect(stderr).toContain("TAIL-MARKER")
+        expect(stderr).not.toContain("HEAD-MARKER")
+      } finally {
+        warn.mockRestore()
+        if (previousUpdater === undefined) delete process.env.MIMOCODE_SEMINDEX_UPDATER
+        else process.env.MIMOCODE_SEMINDEX_UPDATER = previousUpdater
+        if (previousPython === undefined) delete process.env.PYTHON
+        else process.env.PYTHON = previousPython
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })

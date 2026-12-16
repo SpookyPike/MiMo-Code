@@ -43,12 +43,20 @@ const warnedContextDefaults = new Set<string>()
 // defaultModel() runs per cheap task; warn once per stale cfg.model, not every call
 const warnedStaleDefaultModels = new Set<string>()
 
-export const DEFAULT_OPENAI_HEADER_TIMEOUT = 300_000
+export const DEFAULT_HEADER_TIMEOUT = 300_000
+export const DEFAULT_OPENAI_HEADER_TIMEOUT = DEFAULT_HEADER_TIMEOUT
+// Every provider waits for response headers under this bound; a connection that
+// stalls before them leaves the step pending forever with no error to retry.
+export function resolveHeaderTimeout(headerTimeout: unknown): number | undefined {
+  if (headerTimeout === false) return undefined
+  if (typeof headerTimeout === "number") return headerTimeout > 0 ? headerTimeout : undefined
+  return DEFAULT_HEADER_TIMEOUT
+}
 // Documented default for `provider.<id>.options.timeout` in config/provider.ts.
-// Without a bound, a connection that stalls before response headers (or a
-// stream kept alive by keep-alive pings) leaves the step pending forever — no
-// error, no retry, actor wedged until a new input or cancel interrupts it.
-export const DEFAULT_REQUEST_TIMEOUT = 300_000
+// Without a bound, a stream kept alive by keep-alive pings leaves the step
+// pending forever — no error, no retry, actor wedged until a new input or
+// cancel interrupts it.
+export const DEFAULT_REQUEST_TIMEOUT = 1_800_000
 export function resolveRequestTimeout(timeout: unknown): number | undefined {
   if (timeout === false) return undefined
   if (typeof timeout === "number") return timeout > 0 ? timeout : undefined
@@ -341,7 +349,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
         async getModel(sdk: any, modelID: string, _options?: Record<string, any>) {
           return sdk.responses(modelID)
         },
-        options: { headerTimeout: DEFAULT_OPENAI_HEADER_TIMEOUT },
+        options: {},
       }),
     xai: () =>
       Effect.succeed({
@@ -1449,7 +1457,13 @@ const layer: Layer.Layer<
             // The proxy hoists Chat system and developer messages into Responses
             // instructions, which GPT-6.2 excludes from the reusable prefix.
             const codexProxyCacheable = ProviderTransform.isCodexProxyCacheable(providerID, apiID)
-            if (codexProxyCacheable && configuredNpm === OPENAI_COMPATIBLE_NPM && effectiveBaseURL({ api }, parsed.options)) {
+            const useResponsesApi = model.options?.["useResponsesApi"] ?? parsed.options["useResponsesApi"]
+            if (
+              codexProxyCacheable &&
+              configuredNpm === OPENAI_COMPATIBLE_NPM &&
+              useResponsesApi !== false &&
+              effectiveBaseURL({ api }, parsed.options)
+            ) {
               api.npm = "@ai-sdk/openai"
             }
             const name = iife(() => {
@@ -1810,8 +1824,8 @@ const layer: Layer.Layer<
           const opts = init ?? {}
           const callerSignal = requestSignal(input, opts)
           const chunkAbortCtl = typeof chunkTimeout === "number" && chunkTimeout > 0 ? new AbortController() : undefined
-          const headerTimeoutMs = headerTimeout === false ? undefined : headerTimeout
-          const headerTimeoutCtl = typeof headerTimeoutMs === "number" ? timeoutController(headerTimeoutMs) : undefined
+          const headerTimeoutMs = resolveHeaderTimeout(headerTimeout)
+          const headerTimeoutCtl = headerTimeoutMs === undefined ? undefined : timeoutController(headerTimeoutMs)
           const requestTimeoutMs = resolveRequestTimeout(options["timeout"])
           const requestTimeoutCtl =
             requestTimeoutMs === undefined
