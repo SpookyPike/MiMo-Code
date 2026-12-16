@@ -158,6 +158,7 @@ export const assertWriteAllowed = Effect.fn("Tool.assertWriteAllowed")(function*
     projectID,
     sessionID: ctx.sessionID,
     taskId: ctx.taskId,
+    actorID: ctx.actorID,
     writeEnabled: yield* memoryWriteEnabled,
   })
 

@@ -844,7 +844,11 @@ describe("assertMemoryWriteAllowed — memory write switch", () => {
 })
 
 describe("memory write attribution", () => {
-  test("a checkpoint-writer MEMORY.md write marks the session's attempt", () => {
+  // Production shape: the attempt context is keyed on the PARENT session + actor id,
+  // while the writer's tool calls run in the CHILD session.
+  const CHILD_SESSION_ID = "ses_child_writer" as typeof SESSION_ID
+
+  test("a checkpoint-writer MEMORY.md write marks its attempt by actor", () => {
     CheckpointContext._reset()
     try {
       CheckpointContext.set(SESSION_ID, "act_writer", {
@@ -856,9 +860,31 @@ describe("memory write attribution", () => {
         agentName: "checkpoint-writer",
         memoryRoot: MEMORY_ROOT,
         projectID: PROJECT_ID,
-        sessionID: SESSION_ID,
+        sessionID: CHILD_SESSION_ID,
+        actorID: "act_writer",
       })
       expect(CheckpointContext.peek(SESSION_ID, "act_writer")?.memoryTouchedByWriter).toBe(true)
+    } finally {
+      CheckpointContext._reset()
+    }
+  })
+
+  test("a write without a matching actor id does not attribute a MEMORY change", () => {
+    CheckpointContext._reset()
+    try {
+      CheckpointContext.set(SESSION_ID, "act_writer", {
+        priorTitles: new Map(),
+        expectedRevisions: [],
+      })
+      assertMemoryWriteAllowed({
+        target: path.join(MEMORY_ROOT, "projects", PROJECT_ID, "MEMORY.md"),
+        agentName: "checkpoint-writer",
+        memoryRoot: MEMORY_ROOT,
+        projectID: PROJECT_ID,
+        sessionID: CHILD_SESSION_ID,
+        actorID: "act_other",
+      })
+      expect(CheckpointContext.peek(SESSION_ID, "act_writer")?.memoryTouchedByWriter).toBeUndefined()
     } finally {
       CheckpointContext._reset()
     }
@@ -876,7 +902,8 @@ describe("memory write attribution", () => {
         agentName: "checkpoint-writer",
         memoryRoot: MEMORY_ROOT,
         projectID: PROJECT_ID,
-        sessionID: SESSION_ID,
+        sessionID: CHILD_SESSION_ID,
+        actorID: "act_writer",
       })
       expect(CheckpointContext.peek(SESSION_ID, "act_writer")?.memoryTouchedByWriter).toBeUndefined()
     } finally {

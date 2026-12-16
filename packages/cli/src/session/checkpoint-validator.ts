@@ -179,11 +179,14 @@ export function validateLearning(
         detail: `Discovered title "${entry.title}" appears more than once in this checkpoint. Keep a single entry or rephrase.`,
       })
     } else if (priorBlock !== undefined && normalizeDiscoveredBlock(priorBlock) !== normalizeDiscoveredBlock(entry.block)) {
+      // A prior title with an edited block is an in-place refinement (the writer
+      // prompt asks for updated conditions on an entry), so warn only: it must
+      // not block the publish or push the writer to delete knowledge.
       violations.push({
         file: filename,
         rule: "discovered-duplicate-title",
-        severity: "error",
-        detail: `Discovered title "${entry.title}" duplicates a prior checkpoint's title verbatim. Remove this entry or rephrase.`,
+        severity: "warn",
+        detail: `Discovered title "${entry.title}" changed from the prior checkpoint's entry of the same title. Keep a single entry per title and update it in place.`,
       })
     }
     seenTitles.add(entry.title)

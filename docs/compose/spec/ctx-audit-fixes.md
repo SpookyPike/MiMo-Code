@@ -57,7 +57,9 @@ run (so a valid final patch/legacy edit can still publish).
   `checkpointChanged || memoryChanged`, where `memoryChanged` counts only when the memory
   write guard attributed a checkpoint-writer edit to this attempt AND the file hash moved
   (a project-shared MEMORY.md edited by the main agent or another session's writer is not
-  this fire's progress). A MEMORY-only publish skips the no-op rename, records the publish
+  this fire's progress). Attribution is keyed by ACTOR (`markMemoryWrite(actorID)` via
+  `findByActor`): the writer's tools run in its CHILD session while the attempt context is
+  stored under the parent session + actor id. A MEMORY-only publish skips the no-op rename, records the publish
   and does NOT reset notes (notes reset only when checkpoint.md itself changed); neither
   changed → no publish, no notes reset, `checkpoint.publish.no_change` telemetry. A bare
   notes drain alone is not enough.
@@ -81,9 +83,9 @@ run (so a valid final patch/legacy edit can still publish).
 - `checkpoint-validator.ts extractDiscoveredEntries` matches `### Discovered` anywhere in
   the document (multiline anchor; stops at the next `## ` or `### ` heading). The
   duplicate-title rule flags only genuinely duplicated entries: a carried-forward entry
-  whose block is byte-identical to the prior document is not a duplicate, while a new entry
-  reusing an existing title (different block) or a title repeated in the candidate still
-  errors.
+  whose block is byte-identical to the prior document is not a duplicate, and an entry of a
+  prior title refined in place (edited block) is only a `warn` (never blocks the publish);
+  a title repeated within the candidate still errors.
 - `File.Event.Edited` for `checkpointPath(sessionID)` is published from the checkpoint
   settle watcher (where `Bus.Service` is in scope) only when checkpoint.md itself changed
   (`PublishRecord.checkpointChanged`); a MEMORY-only publish is silent.
@@ -204,6 +206,14 @@ run (so a valid final patch/legacy edit can still publish).
   instead of titles alone. Medium: MEMORY.md change attribution; Minor: leftover debug
   line, settle-watcher event location, subagent threshold-overflow still fatal. All fixed
   (spec updated above) before re-review.
+- **2026-12-16** — agy review round 2 (`claude-opus-5-5-medium`, commit `90dee226`):
+  NOT READY — 1 Major, 1 Medium. Major: MEMORY.md attribution was keyed on the writer's
+  child session, so the attempt context (keyed on parent + actor) was never marked and the
+  MEMORY-only publish path was dead — fixed by attributing by actor id (`markMemoryWrite`
+  via `findByActor`, guard takes `ctx.actorID`). Medium: refining a carried-forward
+  Discovered entry (same title, edited block) was a hard error whose reflection told the
+  writer to delete the entry — fixed by downgrading that case to a `warn` (only a title
+  repeated in the candidate stays an error). Both covered by updated/new tests.
 - **2026-12-16** — after merging W-A/W-B/W-C the tree hung `test/actor/spawn.test.ts`
   (`Instance.disposeAll` timeouts in afterEach). Debugged by codex `gpt-6.2-sol` (medium):
   the async-generator idle wrapper in `llm.ts` (from `ace0d018`) left Effect finalizers

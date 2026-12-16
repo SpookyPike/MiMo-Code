@@ -260,35 +260,41 @@ describe("CheckpointSplitoverPlugin", () => {
     expect(matchesActor(matcher, { mode: "subagent", agentType: "custom" })).toBe(false)
   })
 
-  test("CheckpointContext entry with priorTitles → validateLearning catches duplicate-title", async () => {
+  test("refining a carried-forward Discovered entry in place publishes (warn only)", async () => {
     const sessionID = tmpSessionID()
     const projectID = tmpProjectID()
-    const actorID = "act_dup"
+    const actorID = "act_refine"
     await setupSession(sessionID, projectID)
     // Pre-populate CheckpointContext so the splitover hook sees a non-empty
     // priorTitles when it runs validateLearning.
     CheckpointContext.set(sessionID, actorID, {
       priorTitles: new Map([["Reuse Bun.file() not fs.readFile", "- Reuse Bun.file() not fs.readFile\n  Why: older reason\n  How to apply: older approach"]]),
       expectedRevisions: [],
+      checkpointHashAtStart: hashContent(""),
     })
-    // Writer's new checkpoint duplicates the prior title in Discovered section.
-    // Fixture matches validator's `valid` shape (Topic → Discovered → Dead ends)
-    // because extractDiscoveredEntries' regex anchors at start-of-body and
-    // doesn't accept intervening snapshot sections. Missing snapshot sections
-    // will also emit subsection-missing errors that ride alongside the
-    // duplicate-title error into the same `<system-reminder>` envelope — fine
-    // for what this test exercises (the priorTitles wire-through).
-    const dupCheckpoint = `Topic: writer-output
+    // Writer refined the prior entry: the same title with an added condition
+    // must not be rejected (it used to error and push the writer to delete it).
+    const refinedCheckpoint = `Topic: writer-output
+
+### Execution context
+(none)
+
+### Live resources
+(none)
+
+### Session metadata
+(none)
 
 ### Discovered
 - Reuse Bun.file() not fs.readFile
   Why: faster
   How to apply: replace fs.readFile sites
+  Holds on bun >= 1.3
 
 ### Dead ends
 (none)
 `
-    await fs.writeFile(checkpointPath(sessionID), dupCheckpoint)
+    await fs.writeFile(checkpointPath(sessionID), refinedCheckpoint)
     await fs.writeFile(memoryPath(projectID), "## Rules\nx\n")
 
     const hooks = await CheckpointSplitoverPlugin(fakeInput(projectID))
@@ -299,14 +305,9 @@ describe("CheckpointSplitoverPlugin", () => {
     const input: ActorPreStopInput = { ...fakeStopInput(sessionID), actorID }
     await reg.run(input, output)
 
-    expect(output.continue).toBe(true)
-    // The duplicate-title violation goes through the error branch
-    // (validateLearning emits severity:"error" rule "discovered-duplicate-title"),
-    // so the reason starts with the system-reminder envelope and includes the
-    // violation detail (which embeds the duplicated title verbatim).
-    expect(output.reason).toContain("<system-reminder>")
-    expect(output.reason).toContain("duplicates a prior checkpoint")
-    expect(output.reason).toContain("Reuse Bun.file() not fs.readFile")
+    expect(output.continue).toBeUndefined()
+    expect(output.reason).toBeUndefined()
+    expect(CheckpointContext.getPublish(sessionID, actorID)).toBeDefined()
   })
 
   test("a carried-forward unchanged Discovered entry is not a duplicate", async () => {
@@ -481,32 +482,22 @@ describe("CheckpointSplitoverPlugin", () => {
       expect(output.reason).toBeUndefined()
     })
 
-    test("CheckpointContext is also keyed on parent: child-only lookup misses", async () => {
+    test("CheckpointContext lookup uses the parent session: the parent-keyed patch attempt publishes", async () => {
       const parentID = tmpSessionID()
       const childID = tmpSessionID()
       const projectID = tmpProjectID()
-      const actorID = "act_dup_child"
+      const actorID = "act_patch_child"
       await setupSession(parentID, projectID)
-      // Producer (tryStartCheckpointWriter) seeds CheckpointContext keyed on
-      // the PARENT session. The plugin must look up by parent too — otherwise
-      // priorTitles is always empty and validateLearning never catches dupes.
-      CheckpointContext.set(parentID, actorID, {
-        priorTitles: new Map([["Reuse Bun.file() not fs.readFile", "- Reuse Bun.file() not fs.readFile\n  Why: older reason\n  How to apply: older approach"]]),
-        expectedRevisions: [],
-      })
-      // Writer's new checkpoint duplicates the prior title in Discovered.
-      const dupCheckpoint = `Topic: writer-output
-
-### Discovered
-- Reuse Bun.file() not fs.readFile
-  Why: faster
-  How to apply: replace fs.readFile sites
-
-### Dead ends
-(none)
-`
-      await fs.writeFile(checkpointPath(parentID), dupCheckpoint)
       await fs.writeFile(memoryPath(projectID), CLEAN_MEMORY)
+      await fs.writeFile(checkpointPath(parentID), "")
+      // Producer (tryStartCheckpointWriter) seeds CheckpointContext keyed on
+      // the PARENT session while the writer's input carries the CHILD session.
+      // A child-only lookup would miss the attempt and publish nothing.
+      CheckpointContext.set(parentID, actorID, {
+        priorTitles: new Map(),
+        expectedRevisions: [],
+        patch: patchState(PATCH_BASE, [{ section: "§5", body: "patched via child", source_message_ids: [] }]),
+      })
 
       const hooks = await CheckpointSplitoverPlugin(fakeInput(projectID))
       const reg = hooks["actor.preStop"]
@@ -520,11 +511,9 @@ describe("CheckpointSplitoverPlugin", () => {
       const output: ActorStopOutput = {}
       await reg.run(input, output)
 
-      // Duplicate-title violation must fire — proves both file path AND
-      // CheckpointContext use the parent's session.
-      expect(output.continue).toBe(true)
-      expect(output.reason).toContain("duplicates a prior checkpoint")
-      expect(output.reason).toContain("Reuse Bun.file() not fs.readFile")
+      expect(output.continue).toBeUndefined()
+      expect(CheckpointContext.getPublish(parentID, actorID)).toBeDefined()
+      expect(await Bun.file(checkpointPath(parentID)).text()).toContain("patched via child")
     })
 
     test("dream/distill shape (no parentSessionID) still works via fallback", async () => {

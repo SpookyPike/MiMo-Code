@@ -154,15 +154,13 @@ export function recordPublish(sessionID: SessionID, actorID: string, record: Pub
 }
 
 /**
- * Attribute a project-MEMORY.md write to the session's checkpoint attempt.
- * Keyed by session rather than actor because the memory write guard does not
- * receive the actor id; the writers map allows one active writer per session.
+ * Attribute a project-MEMORY.md write to the checkpoint attempt that owns the
+ * writer. Keyed by ACTOR: the writer's tool calls run in its CHILD session
+ * while the attempt context is stored under (parent session, actor id).
  */
-export function markMemoryWrite(sessionID: SessionID): void {
-  const prefix = `${sessionID}:`
-  for (const [k, ctx] of store) {
-    if (k.startsWith(prefix)) ctx.memoryTouchedByWriter = true
-  }
+export function markMemoryWrite(actorID: string): void {
+  const entry = findByActor(actorID)
+  if (entry) entry.ctx.memoryTouchedByWriter = true
 }
 
 export function getPublish(sessionID: SessionID, actorID: string): PublishRecord | undefined {

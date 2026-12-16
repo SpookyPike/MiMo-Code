@@ -221,6 +221,9 @@ export function assertMemoryWriteAllowed(input: {
   projectID: ProjectID
   sessionID: SessionID
   taskId?: string
+  /** Caller's actor id — the checkpoint writer runs in a child session while its
+   *  attempt context is keyed on the parent session + actor id. */
+  actorID?: string
   /** Whether memory writing is enabled. Omitted → enabled (the default). */
   writeEnabled?: boolean
 }): void {
@@ -274,10 +277,11 @@ export function assertMemoryWriteAllowed(input: {
           `You attempted: ${target}.`,
       )
     }
-    // Attribute a project-MEMORY.md write to this session's writer attempt so
-    // the publish gate can tell it apart from another agent's concurrent edit.
-    if (path.resolve(target) === path.resolve(memoryFile)) {
-      CheckpointContext.markMemoryWrite(sessionID)
+    // Attribute a project-MEMORY.md write to this writer's attempt so the
+    // publish gate can tell it apart from another agent's concurrent edit.
+    // Attribution is by ACTOR: ctx.sessionID here is the writer's child session.
+    if (path.resolve(target) === path.resolve(memoryFile) && input.actorID) {
+      CheckpointContext.markMemoryWrite(input.actorID)
     }
     return
   }

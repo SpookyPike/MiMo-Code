@@ -87,7 +87,7 @@ describe("validateLearning", () => {
     expect(validateLearning(valid, "checkpoint.md", prior)).toEqual([])
   })
 
-  test("new entry reusing a prior title with different content errors", () => {
+  test("refining a carried-forward entry (same title, edited block) warns but does not error", () => {
     const prior = new Map([
       [
         "forward declarations are inert until resolved",
@@ -98,8 +98,13 @@ describe("validateLearning", () => {
     ])
     const v = validateLearning(valid, "learning-005.md", prior)
     expect(v).toContainEqual(
-      expect.objectContaining({ rule: "discovered-duplicate-title", severity: "error" }),
+      expect.objectContaining({
+        rule: "discovered-duplicate-title",
+        severity: "warn",
+        detail: expect.stringContaining("update it in place"),
+      }),
     )
+    expect(v.some((violation) => violation.severity === "error")).toBe(false)
   })
 
   test("a title repeated within the candidate errors", () => {
