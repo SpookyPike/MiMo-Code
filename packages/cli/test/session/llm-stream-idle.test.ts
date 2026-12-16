@@ -31,17 +31,13 @@ describe("stream idle timeout", () => {
 
   test("fails with ETIMEDOUT and aborts the attempt when no event arrives", async () => {
     let aborted: unknown
-    async function* idle(): AsyncGenerator<string> {
-      await new Promise<never>(() => {})
-      yield "late"
-    }
-    const iterator = withStreamIdleTimeout(idle(), 20, (error) => {
+    const stream = withStreamIdleTimeout(Stream.never, 20, (error) => {
       aborted = error
-    })[Symbol.asyncIterator]()
-    const error = await iterator.next().catch((caught) => caught)
+    })
+    const error = await Effect.runPromise(Effect.flip(Stream.runDrain(stream)))
 
     expect(error).toBeInstanceOf(Error)
-    expect((error as Error & { code?: string }).code).toBe("ETIMEDOUT")
+    expect(error).toMatchObject({ code: "ETIMEDOUT" })
     expect(aborted).toBe(error)
 
     const normalized = MessageV2.fromLiveError(error, { providerID: ProviderID.make("test") })
@@ -58,13 +54,46 @@ describe("stream idle timeout", () => {
         yield index
       }
     }
-    const values: number[] = []
-    for await (const value of withStreamIdleTimeout(paced(), 60, () => {
+    const stream = withStreamIdleTimeout(Stream.fromAsyncIterable(paced(), (error) => error), 60, () => {
       throw new Error("must not time out")
-    })) {
-      values.push(value)
-    }
+    })
+    const values = await Effect.runPromise(Stream.runCollect(stream))
     expect(values).toEqual([0, 1, 2, 3])
+  })
+
+  test("interrupts a pending read without waiting for the idle timeout", async () => {
+    const reading = Promise.withResolvers<void>()
+    const pending = Promise.withResolvers<IteratorResult<string>>()
+    const end = { done: true, value: undefined } as const
+    let returned = false
+    const source: AsyncIterable<string> = {
+      [Symbol.asyncIterator]: () => ({
+        next: () => {
+          reading.resolve()
+          return pending.promise
+        },
+        return: async () => {
+          returned = true
+          pending.resolve(end)
+          return end
+        },
+      }),
+    }
+    const controller = new AbortController()
+    const stream = withStreamIdleTimeout(
+      Stream.fromAsyncIterable(source, (error) => error),
+      DEFAULT_STREAM_IDLE_TIMEOUT,
+      () => {},
+    )
+    const completion = Effect.runPromiseExit(Stream.runDrain(stream), { signal: controller.signal })
+    try {
+      await reading.promise
+      controller.abort()
+      expect(await Promise.race([completion.then(() => returned), Bun.sleep(500).then(() => false)])).toBe(true)
+    } finally {
+      pending.resolve(end)
+      await completion
+    }
   })
 })
 

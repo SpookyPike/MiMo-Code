@@ -56,45 +56,25 @@ export function resolveStreamIdleTimeout(chunkTimeout: unknown): number {
  * does not reset it). The error carries ETIMEDOUT so `fromLiveError` classifies
  * it as a retryable network failure, and `onTimeout` aborts the attempt.
  */
-export function withStreamIdleTimeout<T>(
-  source: AsyncIterable<T>,
+export function withStreamIdleTimeout<T, E, R>(
+  source: Stream.Stream<T, E, R>,
   ms: number,
   onTimeout: (error: Error) => void,
-): AsyncIterable<T> {
-  return {
-    async *[Symbol.asyncIterator]() {
-      const iterator = source[Symbol.asyncIterator]()
-      let done = false
-      let timedOut = false
-      try {
-        while (true) {
-          let timer: ReturnType<typeof setTimeout> | undefined
-          const idle = new Promise<never>((_, reject) => {
-            timer = setTimeout(() => {
-              const error = Object.assign(new Error(`Stream idle for more than ${ms}ms`), { code: "ETIMEDOUT" })
-              timedOut = true
-              reject(error)
-              onTimeout(error)
-            }, ms)
-          })
-          let next: IteratorResult<T>
-          try {
-            next = await Promise.race([iterator.next(), idle])
-          } finally {
-            clearTimeout(timer)
-          }
-          if (next.done) {
-            done = true
-            return
-          }
-          yield next.value
-        }
-      } finally {
-        if (!done && timedOut) void Promise.resolve(iterator.return?.()).catch(() => undefined)
-        else if (!done) await iterator.return?.()
-      }
-    },
-  }
+) {
+  // Keep the original iterator's return() reachable while a read is pending.
+  return Stream.transformPull(source, (pull) =>
+    Effect.succeed(
+      Effect.timeoutOrElse(pull, {
+        duration: ms,
+        orElse: () =>
+          Effect.suspend(() => {
+            const error = Object.assign(new Error(`Stream idle for more than ${ms}ms`), { code: "ETIMEDOUT" })
+            onTimeout(error)
+            return Effect.fail(error)
+          }),
+      }),
+    ),
+  )
 }
 
 const RECOVERY_DUMP_HEADERS = [
@@ -1019,9 +999,12 @@ const actorID = input.agentID ?? input.user.agentID
 
               // Restore canonical tool IDs before session processing and persistence.
               // The reactive prefill retry remains scoped to request failures.
-              const rawStream = Stream.fromAsyncIterable(
-                withStreamIdleTimeout(result.fullStream, streamIdleTimeout, (error) => ctrl.abort(error)),
-                (e) => inheritHostError(e, { providerID: input.model.providerID }),
+              const rawStream = withStreamIdleTimeout(
+                Stream.fromAsyncIterable(result.fullStream, (e) =>
+                  inheritHostError(e, { providerID: input.model.providerID }),
+                ),
+                streamIdleTimeout,
+                (error) => ctrl.abort(error),
               )
               let hasProviderOutput = false
               return rawStream.pipe(
