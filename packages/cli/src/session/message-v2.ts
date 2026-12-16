@@ -1297,13 +1297,21 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
         role: "assistant",
         parts: [],
       }
+      const tailReminders: Array<{ type: "text"; text: string }> = []
       for (const part of msg.parts) {
-        if (part.type === "text")
+        if (part.type === "text") {
+          // Reminders bound for the user tail are projected after this
+          // assistant message instead of inside it (semantic-failure at step > 0).
+          if (part.metadata?.tailUserReminder) {
+            tailReminders.push({ type: "text", text: part.text })
+            continue
+          }
           assistantMessage.parts.push({
             type: "text",
             text: part.text,
             ...(differentModel ? {} : { providerMetadata: part.metadata }),
           })
+        }
         if (part.type === "step-start")
           assistantMessage.parts.push({
             type: "step-start",
@@ -1422,6 +1430,13 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
                 ...group.parts,
               ]),
             ],
+          })
+        }
+        if (tailReminders.length > 0) {
+          result.push({
+            id: MessageID.ascending(),
+            role: "user",
+            parts: tailReminders,
           })
         }
       }

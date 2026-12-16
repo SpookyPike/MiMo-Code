@@ -602,7 +602,7 @@ export const layer: Layer.Layer<
 
       let outcome = result
       let fallbackSummary: string | undefined
-      if (outcome === "overflow") {
+      if (outcome === "provider-overflow" || outcome === "threshold-overflow") {
         if (!compactionPart) {
           processor.message.error = new MessageV2.ContextOverflowError({
             message: input.overflow

@@ -364,6 +364,27 @@ describe("semantic context selection", () => {
             ))
             expect(terminalErrors.length).toBeGreaterThanOrEqual(2)
             expect(terminalErrors.every((part) => part.type === "tool" && part.state.status === "error" && part.state.inputComplete === true)).toBe(true)
+            const lastUserMessage = currentMessages.findLast((message) => message.info.role === "user")
+            expect(
+              lastUserMessage?.parts.some(
+                (part) => part.type === "text" && part.metadata?.reminder?.key === "semantic-failure",
+              ),
+            ).toBe(false)
+            const tailParts = currentMessages.flatMap((message) =>
+              message.parts.filter(
+                (part): part is MessageV2.TextPart =>
+                  part.type === "text" && part.metadata?.tailUserReminder === true,
+              ),
+            )
+            expect(tailParts).toHaveLength(1)
+            const tailOwner = currentMessages.find((message) => message.parts.includes(tailParts[0]!))
+            expect(tailOwner?.info.role).toBe("assistant")
+            expect(tailParts[0]?.synthetic).toBe(true)
+            expect(tailParts[0]?.text).toContain("Repeated tool failure pattern")
+            expect(tailParts[0]?.metadata?.untrusted).toBe(true)
+            expect(tailParts[0]?.metadata?.retrievalOrigin).toBe("history.hybridSearch")
+            expect(tailParts[0]?.metadata?.reminder).toMatchObject({ key: "semantic-failure" })
+            expect(typeof tailParts[0]?.metadata?.reminder?.rev).toBe("string")
             yield* sessions.remove(current.id)
           }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(layer, Session.defaultLayer))))
         },

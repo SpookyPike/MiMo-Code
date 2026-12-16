@@ -1131,7 +1131,16 @@ export const layer = Layer.effect(
       //    unchecked cast), so `!== undefined` was true for EVERY session with a
       //    file on disk and this guard degenerated into the bare
       //    `hasCheckpoint` check it was written to replace.
-      if (hasCP && boundary) return "insert-failed" as const
+      if (hasCP && boundary) {
+        // TOCTOU: the writer may have committed between rebuildFromCheckpoint's
+        // probe and these reads. Retry the rebuild once instead of reporting a
+        // spurious insert-failed.
+        if (yield* rebuildFromCheckpoint(input).pipe(Effect.catch(() => Effect.succeed(false)))) {
+          nonblockingWriterAttempts.delete(input.sessionID)
+          return "rebuilt" as const
+        }
+        return "insert-failed" as const
+      }
 
       // 3. No checkpoint → produce one on the spot. Reentrancy: the
       //    isWriterRunning probe skips a redundant request, and
@@ -1375,6 +1384,8 @@ export const layer = Layer.effect(
       agentID?: string
       model: Pick<Provider.Model, "providerID" | "id" | "limit">
       tokens?: MessageV2.Assistant["tokens"]
+      /** The overflowing step; its persisted error makes the actor report failure. */
+      assistant: MessageV2.Assistant
     }) {
       if (!(yield* overflowMadeNoProgress(input))) return false
       const error = new MessageV2.ContextOverflowError({
@@ -1383,6 +1394,8 @@ export const layer = Layer.effect(
           "compacting the same span again would rebuild the same context. Narrow the task, start a new session, " +
           "or raise the model's context window.",
       })
+      input.assistant.error = error.toObject()
+      yield* sessions.updateMessage(input.assistant)
       yield* bus.publish(Session.Event.Error, { sessionID: input.sessionID, error: error.toObject() })
       return true
     })
@@ -1619,12 +1632,12 @@ export const layer = Layer.effect(
       return stripped.length > 120 ? stripped.substring(0, 117) + "..." : stripped
     })
 
-    // Persist user-side synthetic reminders once. runLoop reloads `msgs` from
-    // the DB every step — without updatePart the inject vanishes and is
-    // re-pushed after later insertReminders parts, flipping the last-user tail
-    // order and busting provider prompt cache mid-turn. Marker dedupe keeps
-    // multi-step turns from stacking copies (same contract as plan/skill reminders).
-    const ensurePersistedUserSynthetic = Effect.fn("SessionPrompt.ensurePersistedUserSynthetic")(function* (input: {
+    // Persist synthetic reminders once. runLoop reloads `msgs` from the DB
+    // every step — without updatePart the inject vanishes and is re-pushed after
+    // later insertReminders parts, flipping the last-user tail order and busting
+    // provider prompt cache mid-turn. Marker dedupe keeps multi-step turns from
+    // stacking copies (same contract as plan/skill reminders).
+    const ensurePersistedSynthetic = Effect.fn("SessionPrompt.ensurePersistedSynthetic")(function* (input: {
       message: MessageV2.WithParts
       reminder: SessionReminder.Tag
       text: string
@@ -2203,13 +2216,13 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         ? yield* mcp.readiness()
         : { configured: false, servers: [] }
       const agentToolAllowlist = input.agent.toolAllowlist ? new Set(input.agent.toolAllowlist) : undefined
-      // `mcp:*` in the agent allowlist — or in the actor whitelist it becomes —
-      // opens the whole MCP surface. MCP tool names are only known per turn, so
-      // no explicit allowlist entry can name them; without this sentinel an
-      // allowlisted agent (general/explore) would lose every MCP tool.
-      const mcpAllowlistOpen =
-        (agentToolAllowlist?.has(MCP_TOOL_ALLOWLIST_SENTINEL) ?? false) ||
-        (whitelist?.has(MCP_TOOL_ALLOWLIST_SENTINEL) ?? false)
+      // `mcp:*` opens the whole MCP surface: MCP tool names are only known per
+      // turn, so no explicit allowlist entry can name them; without this sentinel
+      // an allowlisted agent (general/explore) would lose every MCP tool. The
+      // agent sentinel governs availability only — an explicit restricted actor
+      // whitelist is not widened by its agent's sentinel.
+      const agentMcpOpen = agentToolAllowlist?.has(MCP_TOOL_ALLOWLIST_SENTINEL) ?? false
+      const actorMcpOpen = whitelist?.has(MCP_TOOL_ALLOWLIST_SENTINEL) ?? false
       const disabledMcpTools = Permission.disabled(
         mcpTools.map(([key]) => key),
         Agent.runtimePermission(input.agent, input.session.permission),
@@ -2233,8 +2246,8 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         const available =
           input.tools?.[key] !== false &&
           !disabledMcpTools.has(key) &&
-          (!agentToolAllowlist || agentToolAllowlist.has(key) || mcpAllowlistOpen)
-        const searchable = available && (!whitelist || whitelist.has(key) || mcpAllowlistOpen)
+          (!agentToolAllowlist || agentToolAllowlist.has(key) || agentMcpOpen)
+        const searchable = available && (!whitelist || whitelist.has(key) || actorMcpOpen)
         // Config-declared always-direct tools skip the deferred catalog; they
         // join activeTools below instead of mcp_tool_use.
         const alwaysDirect = alwaysDirectKeys.has(key)
@@ -2266,10 +2279,9 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                   new RecoverableError(`The MCP tool "${key}" is unavailable for this request.`),
                 )
               }
-              // The actor whitelist is the agent allowlist copied verbatim, so the
-              // sentinel has to open execution too — otherwise an allowlisted
-              // actor keeps its MCP tools advertised but every call is rejected.
-              if (whitelist && !whitelist.has(key) && !mcpAllowlistOpen) {
+              // Execution follows the actor's own whitelist (or its own `mcp:*`
+              // sentinel); the agent's sentinel does not widen it.
+              if (whitelist && !whitelist.has(key) && !actorMcpOpen) {
                 const rejection = rejectionFor(key)
                 if (batch) gate.fail(batch)
                 const output = {
@@ -2599,7 +2611,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
       })
       const change = diffSkillCatalog({ announced, current })
       if (!change) return
-      yield* ensurePersistedUserSynthetic({
+      yield* ensurePersistedSynthetic({
         message: input.messages[userIndex],
         reminder: { key: SKILL_REMINDER_KEY, rev: skillReminderRev(change.meta) },
         text: renderSkillCatalogReminder(change),
@@ -2653,7 +2665,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
       ) {
         const text = renderMcpEntryReminder(serverNames, remaining)
         if (text) {
-          yield* ensurePersistedUserSynthetic({
+          yield* ensurePersistedSynthetic({
             message: userMessage,
             reminder: { key: "mcp", rev: mcpReminderMarker(entryMeta) },
             text,
@@ -2691,7 +2703,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         // Share one budget across all outcomes, including boilerplate and retractions.
         const text = renderMcpServerReminder(server, Math.floor(remaining / (changed.length - index)), previous)
         if (!text) continue
-        yield* ensurePersistedUserSynthetic({
+        yield* ensurePersistedSynthetic({
           message: userMessage,
           reminder: { key: "mcp", rev: mcpReminderMarker(meta) },
           text,
@@ -5602,7 +5614,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             const reminder = { key: "session-env", rev: ctx.directory }
             const target = SessionReminder.windowTarget({ msgs, sessionID, reminder })
             if (target) {
-              yield* ensurePersistedUserSynthetic({
+              yield* ensurePersistedSynthetic({
                 message: target,
                 reminder,
                 text: buildSessionEnvReminderText({
@@ -5618,7 +5630,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             const reminder = { key: "memory-paths", rev: sessionMemoryDir }
             const target = SessionReminder.windowTarget({ msgs, sessionID, reminder })
             if (target) {
-              yield* ensurePersistedUserSynthetic({
+              yield* ensurePersistedSynthetic({
                 message: target,
                 reminder,
                 text: buildMemoryPathsReminderText({
@@ -5661,7 +5673,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                 const evidence = memoryService._tag === "Some"
                   ? yield* retrieveContext({ memory: memoryService.value, query, projectID: ctx.project.id, sessionID, existingContext })
                   : undefined
-                if (evidence) yield* ensurePersistedUserSynthetic({
+                if (evidence) yield* ensurePersistedSynthetic({
                   message: target,
                   reminder,
                   text: evidence,
@@ -5671,8 +5683,15 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             }
           }
 
+          const lastAssistantMsg = turnMsgs.findLast(
+            (msg) => msg.info.role === "assistant" && msg.info.id === lastAssistant?.id,
+          )
+
           // Failure recall runs only at later model-step boundaries, after tool
           // results have entered this actor's slice. It never executes tools.
+          // The recall rides on the assistant step as a tail reminder (projected
+          // as a trailing user turn by message-v2) so `lastUser` — the cached
+          // prefix tail — is never rewritten mid-turn.
           if (step > 0 && eligibleSemanticActor && semanticFailureEnabled) {
             const repeated = findRepeatedFailure(msgs)
             if (repeated && !injectedFailureSignatures.has(repeated.signature)) {
@@ -5680,24 +5699,18 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               const failure = historyService._tag === "Some"
                 ? yield* retrieveFailure({ history: historyService.value, messages: msgs, sessionID })
                 : undefined
-              if (failure) {
-                const target = msgs.findLast((msg) => msg.info.role === "user" && msg.info.id === lastUser!.id)
-                if (target) yield* ensurePersistedUserSynthetic({
-                  message: target,
-                  reminder: { key: "semantic-failure", rev: failure.signature },
-                  text: failure.text,
-                  metadata: {
-                    retrievalOrigin: failure.semanticEvidence ? "history.hybridSearch" : "history.lexicalFailure",
-                    untrusted: true,
-                  },
-                })
-              }
+              if (failure && lastAssistantMsg) yield* ensurePersistedSynthetic({
+                message: lastAssistantMsg,
+                reminder: { key: "semantic-failure", rev: failure.signature },
+                text: failure.text,
+                metadata: {
+                  tailUserReminder: true,
+                  retrievalOrigin: failure.semanticEvidence ? "history.hybridSearch" : "history.lexicalFailure",
+                  untrusted: true,
+                },
+              })
             }
           }
-
-          const lastAssistantMsg = turnMsgs.findLast(
-            (msg) => msg.info.role === "assistant" && msg.info.id === lastAssistant?.id,
-          )
           // Some providers return "stop" even when the assistant message contains tool calls.
           // Keep the loop running so tool results can be sent back to the model.
           // Skip provider-executed tool parts — those were fully handled within the
@@ -5869,7 +5882,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             if (repeating) {
               const lastUserMsg = msgs.findLast((m) => m.info.role === "user")
               if (lastUserMsg) {
-                yield* ensurePersistedUserSynthetic({
+                yield* ensurePersistedSynthetic({
                   message: lastUserMsg,
                   reminder: { key: "loop-streak" },
                   text: buildLoopStreakReminderText(REPEATED_STEP_THRESHOLD),
@@ -5907,8 +5920,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           // above the trigger, compacting this span again is a fixed point — the
           // 219-marker loop the probe measured. Do not compact, and do NOT
           // `continue` into an identical overflow check: fall through and let the
-          // model call proceed on the unchanged context, exactly like the
-          // "insert-failed" branch below. Nothing is truncated.
+          // model call proceed on the unchanged context. Nothing is truncated.
           const noProgress =
             overflowed &&
             (yield* overflowMadeNoProgress({
@@ -5919,7 +5931,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               tokens: lastFinished?.tokens,
             }))
 
-          if (overflowed && !noProgress) {
+          if (overflowed) {
             // Subagent overflow → per-actor compaction (lossy LLM summarization
             // scoped to the actor's (sessionID, agent_id) slice). Subagents
             // don't have checkpoints, so checkpoint+discard does not apply.
@@ -5928,101 +5940,110 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             // main to this subagent path and skip the checkpoint rebuild
             // below. See checkpoint.ts:715 for the matching gate.
             if (lastUser.agentID && lastUser.agentID !== "main") {
-              yield* compaction
-                .create({
-                  sessionID,
-                  agent: lastUser.agent,
-                  model: { providerID: model.providerID, modelID: model.id },
-                  auto: true,
-                  agentID: lastUser.agentID,
-                })
-                .pipe(Effect.ignore)
-              // After inserting the boundary, the actor's filterCompactedEffect
-              // slice begins at the boundary marker — context is freed for the
-              // next iteration's stream. Skip the next overflow check so the
-              // model can respond on the trimmed context.
-              skipOverflowCheck = true
-              continue
-            }
+              if (!noProgress) {
+                yield* compaction
+                  .create({
+                    sessionID,
+                    agent: lastUser.agent,
+                    model: { providerID: model.providerID, modelID: model.id },
+                    auto: true,
+                    agentID: lastUser.agentID,
+                  })
+                  .pipe(Effect.ignore)
+                // After inserting the boundary, the actor's filterCompactedEffect
+                // slice begins at the boundary marker — context is freed for the
+                // next iteration's stream. Skip the next overflow check so the
+                // model can respond on the trimmed context.
+                skipOverflowCheck = true
+                continue
+              }
+            } else {
+              // Main-agent overflow: insert a checkpoint boundary marker (never
+              // deletes DB messages) so the next iteration rebuilds from the
+              // freshest checkpoint. When NO checkpoint exists yet this starts a
+              // writer and waits for it (bounded) rather than degrading
+              // immediately — the same on-the-spot behaviour the manual /rebuild
+              // command has, via the shared rebuildEnsuringCheckpoint helper so
+              // logic/boundary conditions can't drift. The rebuild runs
+              // regardless of `noProgress`; `noProgress` gates only the
+              // compaction fallback below.
+              const attempt: RebuildAttempt = yield* rebuildEnsuringCheckpoint({
+                sessionID,
+                agentID: lastUser.agentID,
+                agent: lastUser.agent,
+                model: { providerID: model.providerID, id: model.id },
+                writerWaitMs: AUTO_WRITER_WAIT_MS,
+                // Token-threshold trigger runs BEFORE the model call, so the turn
+                // must not stall on a checkpoint writer: existing checkpoint →
+                // rebuild immediately; none yet → start the writer in background
+                // and keep going. A later loop iteration rebuilds once published.
+                waitForWriter: false,
+                // The turn is mid-flight, so explain the stall: without this the
+                // TUI would sit on a bare spinner for minutes with no reason.
+                // F55: only main owns session status — subagent onIdle never clears it.
+                onWaitingForWriter: (!agentID || agentID === "main")
+                  ? status
+                      .set(sessionID, { type: "busy", message: "Writing checkpoint\u2026" })
+                      .pipe(Effect.catch(() => Effect.void))
+                  : Effect.void,
+              })
+              if (attempt === "rebuilt") {
+                skipOverflowCheck = true
+                continue
+              }
 
-            // Main-agent overflow: insert a checkpoint boundary marker (never
-            // deletes DB messages) so the next iteration rebuilds from the
-            // freshest checkpoint. When NO checkpoint exists yet this now starts
-            // a writer and waits for it (bounded) rather than degrading
-            // immediately — the same on-the-spot behaviour the manual /rebuild
-            // command has, via the shared rebuildEnsuringCheckpoint helper so
-            // logic/boundary conditions can't drift.
-            const attempt: RebuildAttempt = yield* rebuildEnsuringCheckpoint({
-              sessionID,
-              agentID: lastUser.agentID,
-              agent: lastUser.agent,
-              model: { providerID: model.providerID, id: model.id },
-              writerWaitMs: AUTO_WRITER_WAIT_MS,
-              // Token-threshold trigger runs BEFORE the model call, so the turn
-              // must not stall on a checkpoint writer: existing checkpoint →
-              // rebuild immediately; none yet → start the writer in background
-              // and keep going. A later loop iteration rebuilds once published.
-              waitForWriter: false,
-              // The turn is mid-flight, so explain the stall: without this the
-              // TUI would sit on a bare spinner for minutes with no reason.
-              // F55: only main owns session status — subagent onIdle never clears it.
-              onWaitingForWriter: (!agentID || agentID === "main")
-                ? status
-                    .set(sessionID, { type: "busy", message: "Writing checkpoint\u2026" })
-                    .pipe(Effect.catch(() => Effect.void))
-                : Effect.void,
-            })
-            if (attempt === "rebuilt") {
-              skipOverflowCheck = true
-              continue
-            }
+              // A writer was started and awaited above (AUTO_WRITER_WAIT_MS) and
+              // still produced nothing — or memory writing is off, so nothing was
+              // attempted at all. Either way this is the ONE state that may compact.
+              if (
+                attempt === "writer-failed" ||
+                attempt === "memory-write-off" ||
+                attempt === "checkpoint-off"
+              ) {
+                if (!noProgress) {
+                  // THE single compaction fallback: no checkpoint existed AND the
+                  // writer failed / never ran / the bound expired / was never
+                  // allowed to run at all. Note this is a bare boundary insert, not
+                  // an LLM summary — everything before it is dropped unsummarized
+                  // (compaction.ts:499, message-v2.ts:1037), which is exactly why
+                  // we try to write a checkpoint first whenever we are allowed to.
+                  yield* compaction
+                    .create({
+                      sessionID,
+                      agent: lastUser.agent,
+                      model: { providerID: model.providerID, modelID: model.id },
+                      auto: true,
+                      agentID: lastUser.agentID,
+                    })
+                    .pipe(Effect.ignore)
+                  // Was the switch the reason no checkpoint existed? Then say so —
+                  // this path is otherwise completely silent (no status message at
+                  // all mid-turn), which is how "compaction instead of rebuild"
+                  // became invisible to the user. A genuine writer failure keeps its
+                  // existing behaviour untouched.
+                  if (attempt === "memory-write-off")
+                    yield* noticeMemoryWriteOffFallback(sessionID).pipe(Effect.ignore)
+                  if (attempt === "checkpoint-off")
+                    yield* noticeCheckpointOffFallback(sessionID).pipe(Effect.ignore)
+                  skipOverflowCheck = true
+                  continue
+                }
+              }
 
-            // A writer was started and awaited above (AUTO_WRITER_WAIT_MS) and
-            // still produced nothing — or memory writing is off, so nothing was
-            // attempted at all. Either way this is the ONE state that may compact.
-            if (
-              attempt === "writer-failed" ||
-              attempt === "memory-write-off" ||
-              attempt === "checkpoint-off"
-            ) {
-              // THE single compaction fallback: no checkpoint existed AND the
-              // writer failed / never ran / the bound expired / was never
-              // allowed to run at all. Note this is a bare boundary insert, not
-              // an LLM summary — everything before it is dropped unsummarized
-              // (compaction.ts:499, message-v2.ts:1037), which is exactly why
-              // we try to write a checkpoint first whenever we are allowed to.
-              yield* compaction
-                .create({
-                  sessionID,
-                  agent: lastUser.agent,
-                  model: { providerID: model.providerID, modelID: model.id },
-                  auto: true,
-                  agentID: lastUser.agentID,
-                })
-                .pipe(Effect.ignore)
-              // Was the switch the reason no checkpoint existed? Then say so —
-              // this path is otherwise completely silent (no status message at
-              // all mid-turn), which is how "compaction instead of rebuild"
-              // became invisible to the user. A genuine writer failure keeps its
-              // existing behaviour untouched.
-              if (attempt === "memory-write-off")
-                yield* noticeMemoryWriteOffFallback(sessionID).pipe(Effect.ignore)
-              if (attempt === "checkpoint-off")
-                yield* noticeCheckpointOffFallback(sessionID).pipe(Effect.ignore)
-              skipOverflowCheck = true
-              continue
+              // "writer-pending": a background writer is producing the first
+              // checkpoint; the turn proceeds instead of stalling. Next iteration
+              // re-checks and rebuilds if it published.
+              //
+              // "insert-failed": a checkpoint DOES exist, so compaction is not
+              // permitted here — it would amputate history we hold a usable
+              // checkpoint for. Nothing freed context, so do NOT `continue` into
+              // an identical overflow check; fall through and let the model call
+              // proceed. The provider-signalled overflow handler below is the
+              // backstop if the request is actually rejected.
+              //
+              // `noProgress`: never compact a fixed-point span; proceed on the
+              // unchanged context (the model call is still work).
             }
-
-            // "writer-pending": a background writer is producing the first
-            // checkpoint; the turn proceeds instead of stalling. Next iteration
-            // re-checks and rebuilds if it published.
-            //
-            // "insert-failed": a checkpoint DOES exist, so compaction is not
-            // permitted here — it would amputate history we hold a usable
-            // checkpoint for. Nothing freed context, so do NOT `continue` into
-            // an identical overflow check; fall through and let the model call
-            // proceed. The provider-signalled overflow handler below is the
-            // backstop if the request is actually rejected.
           }
           skipOverflowCheck = false
 
@@ -6423,7 +6444,12 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                   // Tool residue / unreplayable empty turn: process() left it in
                   // place. Drop it and start a fresh step (SessionRetry already
                   // covered the clean-replay case inside process).
-                  if (forkClassification.type === "invalid" && format.type !== "json_schema") {
+                  if (
+                    forkClassification.type === "invalid" &&
+                    format.type !== "json_schema" &&
+                    result !== "provider-overflow" &&
+                    result !== "threshold-overflow"
+                  ) {
                     if (yield* dropEmptyAssistant({ assistant: handle.message, reason: forkClassification.reason }))
                       return "continue" as const
                     return "break" as const
@@ -6436,7 +6462,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                     })
                   // Fork agents are always subagents (lastUser.agentID is set); use
                   // per-actor compaction on overflow (same as non-fork subagent path).
-                  if (!isBoundedComputation && result === "overflow") {
+                  if (!isBoundedComputation && (result === "provider-overflow" || result === "threshold-overflow")) {
                     // Plan §1a: a provider-rejected request that the previous
                     // compaction already failed to shrink cannot be fixed by
                     // compacting the same span again. Surface the typed error and
@@ -6448,6 +6474,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                         agentID: lastUser.agentID,
                         model,
                         tokens: handle.message.tokens,
+                        assistant: handle.message,
                       })
                     )
                       return "break" as const
@@ -6727,6 +6754,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                   parts: MessageV2.parts(handle.message.id),
                   processResult: result,
                 })
+                if (process.env.MIMO_DEBUG_OVERFLOW) console.error("DEBUG result", result, "finish", handle.message.finish, "clar", classification.type, "err", !!(handle.message as any).error, "parts", MessageV2.parts(handle.message.id).map(p=>p.type))
                 resetDropsOnProgress(MessageV2.parts(handle.message.id))
                 if (classification.type === "filtered") {
                   yield* writeContentFilterError({ assistant: handle.message })
@@ -6747,7 +6775,12 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                 // Tool residue / unreplayable empty turn: process() left it in
                 // place. Drop it and start a fresh step (SessionRetry already
                 // covered the clean-replay case inside process).
-                if (classification.type === "invalid" && format.type !== "json_schema") {
+                if (
+                  classification.type === "invalid" &&
+                  format.type !== "json_schema" &&
+                  result !== "provider-overflow" &&
+                  result !== "threshold-overflow"
+                ) {
                   if (yield* dropEmptyAssistant({ assistant: handle.message, reason: classification.reason }))
                     return "continue" as const
                   return "break" as const
@@ -6758,7 +6791,13 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                     finish: handle.message.finish,
                     raw: classification.rawFinish,
                   })
-                if (!isBoundedComputation && result === "overflow") {
+                if (!isBoundedComputation && (result === "provider-overflow" || result === "threshold-overflow")) {
+                  // The step's own assistant message belongs in the no-progress
+                  // verdict; `msgs` predates it.
+                  const overflowMsgs: MessageV2.WithParts[] = msgs.some((m) => m.info.id === handle.message.id)
+                    ? msgs
+                    : [...msgs, { info: handle.message, parts: MessageV2.parts(handle.message.id) }]
+                  const threshold = result === "threshold-overflow"
                   // Subagent overflow → per-actor compaction. Insert a boundary
                   // tagged with the subagent's agent_id; the next runLoop iteration
                   // will see a trimmed context (filterCompactedEffect stops at
@@ -6771,11 +6810,12 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                     // a fixed point. Stop with the typed error instead.
                     if (
                       yield* stopOnNoProgressOverflow({
-                        msgs,
+                        msgs: overflowMsgs,
                         sessionID,
                         agentID: lastUser.agentID,
                         model,
                         tokens: handle.message.tokens,
+                        assistant: handle.message,
                       })
                     )
                       return "break" as const
@@ -6793,19 +6833,20 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                     return "continue" as const
                   }
 
-                  // Main-agent provider-signalled overflow: prefer rebuild over
-                  // compaction, via the same shared rebuildEnsuringCheckpoint helper
-                  // the token-threshold path and manual /rebuild use — so the
-                  // compaction fallback stays ONE condition, not three lookalikes.
-                  // Non-blocking like the token-threshold path: a completed turn
-                  // whose usage crossed the window must not stall on a writer.
+                  // Main-agent overflow: prefer rebuild over compaction, via the
+                  // same shared rebuildEnsuringCheckpoint helper the token-threshold
+                  // path and manual /rebuild use — so the compaction fallback stays
+                  // ONE condition, not three lookalikes.
+                  // post-step threshold-overflow rebuilds non-blocking; a
+                  // provider-rejected request waits (bounded) because looping on
+                  // the rejected context is worse than waiting for the writer.
                   const attempt2: RebuildAttempt = yield* rebuildEnsuringCheckpoint({
                     sessionID,
                     agentID: lastUser.agentID,
                     agent: lastUser.agent,
                     model: { providerID: model.providerID, id: model.id },
                     writerWaitMs: AUTO_WRITER_WAIT_MS,
-                    waitForWriter: false,
+                    waitForWriter: !threshold,
                     // F55: only main owns session status — subagent onIdle never clears it.
                     onWaitingForWriter: (!agentID || agentID === "main")
                       ? status
@@ -6817,30 +6858,60 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                     skipOverflowCheck = true
                     return "continue" as const
                   }
-                  if (attempt2 === "writer-pending") {
-                    // The reply already streamed; end this turn rather than
-                    // calling the model again. The writer finishes in the
-                    // background and a later turn rebuilds from its checkpoint.
-                    return "break" as const
-                  }
 
-                  // Same as above: the writer ran and failed — not "no checkpoint" —
-                  // or memory writing is off and nothing was attempted.
+                  // The writer ran and failed — not "no checkpoint" — or memory
+                  // writing is off and nothing was attempted.
                   if (
                     attempt2 === "writer-failed" ||
                     attempt2 === "memory-write-off" ||
                     attempt2 === "checkpoint-off"
                   ) {
-                    // Plan §1a: no checkpoint could be written AND the previous
-                    // compaction already left no headroom — compacting again
-                    // would rebuild the same context. Terminal, not a loop.
+                    if (threshold) {
+                      // Soft threshold overflow: never compact a fixed-point
+                      // span, and never fail a successful step. A continuing
+                      // tool step must keep going so its tool results are
+                      // consumed; a final reply ends the turn.
+                      if (
+                        yield* overflowMadeNoProgress({
+                          msgs: overflowMsgs,
+                          sessionID,
+                          agentID: lastUser.agentID,
+                          model,
+                          tokens: handle.message.tokens,
+                        })
+                      )
+                        return classification.type === "continue" ? "continue" as const : "break" as const
+                      // THE single compaction fallback (see the token-threshold site).
+                      yield* compaction
+                        .create({
+                          sessionID,
+                          agent: lastUser.agent,
+                          model: { providerID: model.providerID, modelID: model.id },
+                          auto: true,
+                          overflow: true,
+                          agentID: lastUser.agentID,
+                        })
+                        .pipe(Effect.ignore)
+                      // Same reason-split as the token-threshold site.
+                      if (attempt2 === "memory-write-off")
+                        yield* noticeMemoryWriteOffFallback(sessionID).pipe(Effect.ignore)
+                      if (attempt2 === "checkpoint-off")
+                        yield* noticeCheckpointOffFallback(sessionID).pipe(Effect.ignore)
+                      skipOverflowCheck = true
+                      return "continue" as const
+                    }
+                    // Provider-overflow hard path: no checkpoint could be
+                    // written AND the previous compaction already left no
+                    // headroom — compacting again would rebuild the same context.
+                    // Terminal, not a loop; the guard persists the typed error.
                     if (
                       yield* stopOnNoProgressOverflow({
-                        msgs,
+                        msgs: overflowMsgs,
                         sessionID,
                         agentID: lastUser.agentID,
                         model,
                         tokens: handle.message.tokens,
+                        assistant: handle.message,
                       })
                     )
                       return "break" as const
@@ -6861,8 +6932,19 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                     if (attempt2 === "checkpoint-off")
                       yield* noticeCheckpointOffFallback(sessionID).pipe(Effect.ignore)
                     skipOverflowCheck = true
+                    return "continue" as const
                   }
-                  // "insert-failed" → a checkpoint exists; must not compact.
+
+                  if (threshold) {
+                    // "writer-pending" (writer produces the first checkpoint in
+                    // the background) or "insert-failed" (a usable checkpoint
+                    // exists but refused the boundary): never compact. Keep a
+                    // continuing tool step going so tool results are consumed;
+                    // a finished reply ends the turn.
+                    return classification.type === "continue" ? "continue" as const : "break" as const
+                  }
+                  // provider-overflow "insert-failed" → a checkpoint exists;
+                  // must not compact. Fall through to continue.
                 }
                 return "continue" as const
               }).pipe(Effect.ensuring(instruction.clear(handle.message.id)))
