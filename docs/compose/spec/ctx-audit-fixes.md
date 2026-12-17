@@ -1,14 +1,47 @@
 ---
 feature: ctx-audit-fixes
-status: in-progress
-updated: 2026-12-16
+status: delivered
+updated: 2026-12-17
 source: feat/ctx-opt-integration
 ---
 
 # Context-opt audit fixes
 
 ## Report
-[Not finalized yet]
+
+Delivered on `feat/ctx-opt-integration` on top of the pre-audit build (`4b4b6720`).
+Every S2.1–S2.8 contract is implemented with regression tests, and five independent agy
+review rounds were driven to a no-Major verdict.
+
+- **Implementation (W-A/W-B/W-C + integration)**: checkpoint writer/watermark/validator
+  fixes (seeded template markers, combined extraction reflections, `preStop` on the final
+  turn, MEMORY-only publish attribution, monotonic watermark, Discovered duplicate-title
+  semantics, prompt wording); prompt/processor overflow split (`provider-overflow` vs
+  `threshold-overflow`), non-blocking rebuild, no-progress guard, split MCP gates,
+  semantic-failure tail projection; provider timeout defaults (300 s header / 30 m request),
+  tool-paused 480 s stream-idle bound, Codex-proxy `useResponsesApi` opt-out + ephemeral
+  session-id omission, `explore` `mcp_tool_search`, bounded indexer stderr and tightened
+  protected-heading rules.
+- **Review**: rounds 1–2 and 5 by `claude-opus-5-5-medium`; rounds 3–4 by
+  `gemini-4-carbon-high` (Claude 5-hour quota exhausted at the time). Rounds 1–4 each
+  returned NOT READY with 1–2 Majors (stream-idle bound vs tool execution, Discovered
+  carry-forward rejection, MEMORY attribution keyed on the child session, patch-mode
+  zero-batch MEMORY-only fires, writer actorID collisions across sessions, settling-writer
+  eviction of a queued successor) plus Medium/Minor findings — all fixed and re-reviewed.
+  Round 5 (`974ce5cb`) returned **VERDICT: READY** with no Majors; its 1 Medium (one
+  project-id source everywhere) and 2 Minors (settle-path test for the guarded remove,
+  `ActorWaiter` synthetic filter test) were fixed in the follow-up commit.
+- **Verification**: `bun run typecheck` exit 0; 40-file affected suite (checkpoint-*,
+  checkpoint-splitover, memory-path-guard, memory-write-gate, prompt-overflow-classification,
+  llm-stream-idle, llm, provider-timeout, actor/spawn, actor/group, actor/waiter,
+  semantic-context) → 527 pass / 2 fail, the 2 being baseline-identical pre-existing
+  spawn tool-list assertions (they fail before the audit too because the exp build's
+  `exec` tool is in the legacy tool list). The new terminal-step semantic test and the
+  settle-drain context test were mutation-checked (both fail when the fix is reverted).
+  `test/tool/write.test.ts` "sets file permissions" fails on a 0664 vs 0644 umask
+  difference (pre-existing, environment-dependent).
+- **Release**: branch pushed to the fork; `fork/main` merged; `mimo-exp` rebuilt via
+  `update-mimo-exp update` from this branch tip.
 
 ## [S1] Problem
 
@@ -67,8 +100,10 @@ run (so a valid final patch/legacy edit can still publish).
   a settling writer cannot evict a queued successor that reused the slot, and `set()`
   clears the slot's stale publish record; the writer's own removal runs before the pending
   writer is drained and again in the settlement `Effect.ensuring`. The project id is
-  resolved from the session row (`sessionInfo.projectID`) / `InstanceState.context`, never
-  the raw `Instance.current` ALS (absent on detached fibers). In patch
+  resolved from one source everywhere it matters — `InstanceState.context` (writer prompt,
+  memory snapshot, write guard, rebuild loader), never the raw `Instance.current` ALS
+  (absent or another project's on a detached fiber) and not the possibly stale session row.
+  In patch
   mode a MEMORY-only fire sends no batch and still publishes (the empty-batch gate applies
   only when the memory hash did not move). A MEMORY-only publish skips the no-op rename, records the publish
   and does NOT reset notes (notes reset only when checkpoint.md itself changed); neither
@@ -173,31 +208,31 @@ run (so a valid final patch/legacy edit can still publish).
 - Upstream `768055cd` (SQLite merge module) and any TUI display change.
 
 ## Tasks
-- [ ] T1: Checkpoint writer/watermark/validator fixes (W-A; S2.1, S2.2, S2.3, S2.4, S2.5)
+- [x] T1: Checkpoint writer/watermark/validator fixes (W-A; S2.1, S2.2, S2.3, S2.4, S2.5)
   — acceptance: new/updated unit tests cover template markers, combined extraction
   reflection + extractRounds cap, preStop on final turn, MEMORY-only/unchanged publish
   rules, monotonic watermark guard + `<=` boundary check, patchTokens recompute + default
   11, child-session cache metrics, onActorID registration, Discovered regex, File.Event.Edited
   publish, prompt wording; affected `bun test` files + `bun run typecheck` pass.
-- [ ] T2: Prompt/processor overflow, MCP gate, semantic-failure tail (W-B; S2.6, S2.4
+- [x] T2: Prompt/processor overflow, MCP gate, semantic-failure tail (W-B; S2.6, S2.4
   TOCTOU retry) — acceptance: processor returns `provider-overflow` vs
   `threshold-overflow`; tests cover writer-pending on continuing vs finished step,
   no-progress never fatal on soft overflow, `handle.message.error` set on hard no-progress
   stop, rebuild retried on TOCTOU, split MCP gates, tail reminder projected as synthetic
   user message; affected `bun test` files + `bun run typecheck` pass.
-- [ ] T3: Provider timeout/idle-bound, Codex/MCP headers, indexer/rebuild guards (W-C;
+- [x] T3: Provider timeout/idle-bound, Codex/MCP headers, indexer/rebuild guards (W-C;
   S2.7, S2.8) — acceptance: tests cover universal headerTimeout default + disable +
   override, 30m request default, stream idle ETIMEDOUT retry classification, ephemeral
   session-id omission, useResponsesApi:false respected, explore allowlist entry, bounded
   stderr log, tightened protected headings + notes exemption; affected `bun test` files +
   `bun run typecheck` pass.
-- [ ] T4: Integrate T1–T3 into `feat/ctx-opt-integration`, run gates (depends: T1,T2,T3)
+- [x] T4: Integrate T1–T3 into `feat/ctx-opt-integration`, run gates (depends: T1,T2,T3)
   — acceptance: `bun run typecheck` and the full affected `bun test` set green on the
   merged tree; cross-surface review of prompt.ts/checkpoint.ts interactions.
-- [ ] T5: Independent agy review, `claude-opus-5-5-medium`, until no Majors (depends: T4)
+- [x] T5: Independent agy review, `claude-opus-5-5-medium`, until no Majors (depends: T4)
   — acceptance: review covers the frozen commit diff against the spec; every Major fixed
   and re-reviewed; final report has no open Major.
-- [ ] T6: Finalize spec, merge `fork/main`, build exp via `update-mimo-exp` (depends: T5)
+- [x] T6: Finalize spec, merge `fork/main`, build exp via `update-mimo-exp` (depends: T5)
   — acceptance: spec status delivered + Report filled; commits pushed; `mimo-exp` points
   at the new build.
 
@@ -220,6 +255,14 @@ run (so a valid final patch/legacy edit can still publish).
   instead of titles alone. Medium: MEMORY.md change attribution; Minor: leftover debug
   line, settle-watcher event location, subagent threshold-overflow still fatal. All fixed
   (spec updated above) before re-review.
+- **2026-12-17** — agy review round 5 (`claude-opus-5-5-medium`, commit `974ce5cb`):
+  **VERDICT: READY** — no Majors; 1 Medium (the project id was resolved from three
+  different sources: session row, `InstanceState.context`, raw `Instance.current`) and 2
+  Minors (no test that the settle path passes `writerSessionID` to the guarded remove;
+  `ActorWaiter` synthetic filter untested). Fixed: one project-id source
+  (`InstanceState.context`) in `tryStartCheckpointWriter` and the rebuild loader; a
+  settle-plus-drain test with a repeated writer actorID (mutation-checked against the
+  unguarded remove); a waiter fallback test with a trailing synthetic text part.
 - **2026-12-16** — agy review round 4 (`gemini-4-carbon-high`, commit `feb6546f`):
   NOT READY — 1 Major, 1 Medium, 1 Minor. Major: writer actorIDs repeat across fires, so
   the settling writer's `Effect.ensuring` `CheckpointContext.remove(parent, actorID)`

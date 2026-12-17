@@ -555,6 +555,51 @@ describe("ActorWaiter — lifecycle predicate (Plan 3 / Task 3)", () => {
     ),
   )
 
+  // Test 1b: the fallback result must not pick a trailing synthetic reminder.
+  it.live(
+    "fallback result ignores a trailing synthetic text part",
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sessions = yield* SessionNs.Service
+        const registry = yield* ActorRegistry.Service
+        const waiter = yield* ActorWaiter.Service
+
+        const parent = yield* sessions.create({ title: "parent" })
+        yield* registry.register({
+          sessionID: parent.id,
+          actorID: "explore-3",
+          mode: "subagent",
+          parentActorID: undefined,
+          agent: "explore",
+          description: "synthetic tail",
+          contextMode: "none",
+          contextWatermark: undefined,
+          background: false,
+          lifecycle: "ephemeral",
+        })
+
+        yield* seedAssistantText(parent.id, "explore-3", "done")
+        const last = (yield* sessions.messages({ sessionID: parent.id, agentID: "explore-3" })).findLast(
+          (message) => message.info.role === "assistant",
+        )!
+        yield* sessions.updatePart({
+          id: PartID.ascending(),
+          messageID: last.info.id,
+          sessionID: parent.id,
+          type: "text" as const,
+          text: "<system-reminder>failure recall</system-reminder>",
+          synthetic: true,
+        })
+        yield* registry.updateStatus(parent.id, "explore-3", { status: "idle", lastOutcome: "success" })
+
+        const snap = yield* waiter.wait({ sessionID: parent.id, actor_id: "explore-3" })
+
+        expect(snap.status).toBe("idle")
+        expect(snap.result).toBe("done")
+      }),
+    ),
+  )
+
   // Test 2: persistent idle/success → does NOT resolve; times out
   it.live(
     "persistent idle/success does not resolve — wait returns timeout",

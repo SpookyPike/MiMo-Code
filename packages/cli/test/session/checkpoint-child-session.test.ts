@@ -47,6 +47,10 @@ const spawnLog: {
   contextAtSpawn?: { present: boolean; priorTitles: number; memoryHashAtStart?: string }
 } = { count: 0 }
 const settleNextSuccess: { value: boolean } = { value: false }
+// Production allocates the writer's actorID per CHILD session, so every writer
+// gets `<type>-1`. Flip this on to mirror that (the default counter mirrors the
+// pre-existing test stub behaviour).
+const constantActorID: { value: boolean } = { value: false }
 // T10 uses explicit (test-driven) settlement to avoid the documented race
 // in prune.ts:321-329 (settle watcher in checkpoint.ts deletes writers Map
 // before prune's waitForWriter has a chance to grab it). Collected outcomes
@@ -76,7 +80,7 @@ const recordingActor = Layer.effect(
             task: input.task,
           }
           const outcome = yield* Deferred.make<AgentOutcome>()
-          const actorID = `${input.agentType}-${counter}`
+          const actorID = constantActorID.value ? `${input.agentType}-1` : `${input.agentType}-${counter}`
           spawnLog.lastActorID = actorID
           // Real spawn calls onActorID synchronously before the work fiber runs.
           input.onActorID?.(actorID)
@@ -96,7 +100,7 @@ const recordingActor = Layer.effect(
           }
           pendingOutcomes.push(outcome)
           return {
-            actorID: `${input.agentType}-${counter}`,
+            actorID,
             sessionID: input.sessionID,
             outcome,
           }
@@ -154,6 +158,7 @@ const resetSpawnLog = Effect.sync(() => {
   spawnLog.lastActorID = undefined
   spawnLog.contextAtSpawn = undefined
   settleNextSuccess.value = false
+  constantActorID.value = false
   pendingOutcomes.length = 0
   prefixCaptureRef.current = undefined
 })
@@ -563,6 +568,98 @@ describe("checkpoint writer child-session isolation", () => {
         )
         expect(parentRow?.last_checkpoint_message_id ?? undefined).toBeUndefined()
       }),
+      { config: { checkpoint: { fork: true } } },
+    ),
+  )
+
+  it.live(
+    "a settling writer's cleanup keeps a queued successor's CheckpointContext when actorIDs repeat",
+    provideTmpdirInstance(
+      () =>
+        Effect.gen(function* () {
+          yield* resetSpawnLog
+          constantActorID.value = true
+          const svc = yield* SessionCheckpoint.Service
+          const { info } = yield* seedParentSession()
+
+          const r1 = yield* svc.tryStartCheckpointWriter({
+            sessionID: info.id,
+            model: { providerID: "test", modelID: "test-model" },
+            promptOps: {} as never,
+          })
+          expect(r1).toBe("started")
+          expect(spawnLog.lastActorID).toBe("checkpoint-writer-1")
+          expect(CheckpointContext.get(info.id, "checkpoint-writer-1")?.writerSessionID).toBe(
+            spawnLog.lastInput!.sessionID as never,
+          )
+
+          // Successor queued while writer 1 is still in flight.
+          const r2 = yield* svc.tryStartCheckpointWriter({
+            sessionID: info.id,
+            model: { providerID: "test", modelID: "test-model" },
+            promptOps: {} as never,
+          })
+          expect(r2).toBe("queued")
+
+          // A newer message after queueing so the drained successor has a
+          // non-empty range past writer 1's watermark. The text is large enough
+          // that computeBoundary lands on this message instead of collapsing
+          // onto the first one.
+          const ssn = yield* SessionNs.Service
+          const newer = yield* ssn.updateMessage({
+            id: MessageID.ascending(),
+            role: "user",
+            sessionID: info.id,
+            agent: "build",
+            model: ref,
+            time: { created: Date.now() },
+          })
+          yield* ssn.updatePart({
+            id: PartID.ascending(),
+            messageID: newer.id,
+            sessionID: info.id,
+            type: "text",
+            text: "newer seed ".repeat(10_000),
+          })
+          const asst = yield* ssn.updateMessage({
+            id: MessageID.ascending(),
+            role: "assistant",
+            sessionID: info.id,
+            agentID: "main",
+            agent: "build",
+            mode: "default",
+            parentID: newer.id,
+            path: { cwd: "/tmp/example", root: "/tmp/example" },
+            cost: 0,
+            tokens: { output: 0, input: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+            modelID: ref.modelID,
+            providerID: ref.providerID,
+            time: { created: Date.now() },
+            finish: "end_turn",
+          })
+          yield* ssn.updatePart({
+            id: PartID.ascending(),
+            messageID: asst.id,
+            sessionID: info.id,
+            type: "text",
+            text: "assistant reply",
+          })
+
+          // Writer 1 published, then settles; the settle watcher drains the
+          // queued successor (same actorID, new child session).
+          CheckpointContext.recordPublish(info.id, "checkpoint-writer-1")
+          yield* Deferred.succeed(pendingOutcomes[0], { status: "success", finalText: "ok" } as AgentOutcome)
+
+          for (let i = 0; i < 100 && spawnLog.count < 2; i++) yield* Effect.sleep("20 millis")
+          expect(spawnLog.count).toBe(2)
+          // Let the settling writer's Effect.ensuring run after the drain.
+          yield* Effect.sleep("50 millis")
+
+          const successorChild = spawnLog.lastInput!.sessionID as never
+          expect(CheckpointContext.get(info.id, "checkpoint-writer-1")?.writerSessionID).toBe(successorChild)
+          // set() cleared writer 1's publish record for the reused slot.
+          expect(CheckpointContext.getPublish(info.id, "checkpoint-writer-1")).toBeUndefined()
+        }),
       { config: { checkpoint: { fork: true } } },
     ),
   )

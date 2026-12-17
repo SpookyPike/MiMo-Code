@@ -16,7 +16,7 @@ import { spawnRef } from "@/actor/spawn-ref"
 import { prefixCaptureRef } from "./prefix-capture-ref"
 import { Database, and, eq, inArray, isNull, lt, not, or } from "@/storage"
 import { InboxTable } from "@/inbox/inbox.sql"
-import { Instance } from "@/project/instance"
+import { InstanceState } from "@/effect"
 import { ProjectID } from "@/project/schema"
 import { MessageTable, SessionTable } from "./session.sql"
 import * as Session from "./session"
@@ -1036,10 +1036,14 @@ export const layer: Layer.Layer<
 
       // v5 paths: single checkpoint.md per session, single memory.md per
       // project (carries across sessions in the same repo), task narrative
-      // under <sid>/tasks/<id>/. The session row already carries its project —
-      // raw Instance.current is ALS-bound and can be absent (or another
-      // project's) on a detached fiber.
-      const projectID = (sessionInfo.projectID as ProjectID | undefined) ?? ProjectID.global
+      // under <sid>/tasks/<id>/. Resolve the project from the fiber's instance
+      // context — the same source the write guard and the rebuild loader use;
+      // the session row can be stale (e.g. `global` after a later git init).
+      const projectID =
+        (yield* InstanceState.context.pipe(
+          Effect.map((ctx) => ctx.project.id as ProjectID),
+          Effect.orElseSucceed(() => undefined),
+        )) ?? ProjectID.global
       const sessMemDir = metaDir(input.sessionID)
       const projectMemDir = path.join(Global.Path.data, "memory", "projects", projectID)
       const checkpointFile = checkpointPath(input.sessionID)
@@ -1825,13 +1829,15 @@ export const layer: Layer.Layer<
       const sessMemDir = path.join(memoryRoot, "sessions", sessionID)
 
       // Resolve current project ID once. Used by Section 7 (project memory
-      // read) and Section 8 (FTS scope filter). ALS-bound — must be resolved
-      // before any deferred work.
-      const currentProjectID = yield* Effect.try({
-        try: () => Instance.current?.project?.id as ProjectID | undefined,
-        catch: () => undefined as ProjectID | undefined,
-      }).pipe(Effect.catch(() => Effect.succeed<ProjectID | undefined>(undefined)))
-      const projectID = currentProjectID ?? ProjectID.global
+      // read) and Section 8 (FTS scope filter). Same source as the write guard
+      // and the writer prompt (InstanceState.context) — resolved before any
+      // deferred work.
+      const currentProjectID =
+        (yield* InstanceState.context.pipe(
+          Effect.map((ctx) => ctx.project.id as ProjectID),
+          Effect.orElseSucceed(() => undefined),
+        )) ?? ProjectID.global
+      const projectID = currentProjectID
 
       // Section data: tasks (SQL), session checkpoint (file), project memory (file).
       const tasks = yield* taskRegistry.list({ session_id: sessionID, include_terminal: true })
