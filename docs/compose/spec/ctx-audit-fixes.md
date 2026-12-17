@@ -40,8 +40,10 @@ review rounds were driven to a no-Major verdict.
   settle-drain context test were mutation-checked (both fail when the fix is reverted).
   `test/tool/write.test.ts` "sets file permissions" fails on a 0664 vs 0644 umask
   difference (pre-existing, environment-dependent).
-- **Release**: branch pushed to the fork; `fork/main` merged; `mimo-exp` rebuilt via
-  `update-mimo-exp update` from this branch tip.
+- **Release**: branch pushed to the fork (`feat/ctx-opt-integration` = `44a35978`); `fork/main`
+  merged (`9f18ef4f`); `mimo-exp` rebuilt via `update-mimo-exp update` from `44a35978` →
+  `~/.local/share/mimo-embedding-experimental/build-44a35978-20261217T025601Z-126091`
+  (version `0.0.0-embedding-experiment.44a3597825c6.20261217T025605Z.126167`).
 
 ## [S1] Problem
 
