@@ -9,6 +9,7 @@ import {
 } from "../../src/session/checkpoint-merge"
 import { CheckpointPatchTool, applyBatchDecision } from "../../src/session/checkpoint-patch"
 import type { PatchState } from "../../src/session/checkpoint-context"
+import { Token } from "../../src/util"
 
 /**
  * A checkpoint.md that actually passes the content validator. The raw template
@@ -36,6 +37,7 @@ function newPatch(base: string): PatchState {
     resnapshots: 0,
     fallback: false,
     correctiveRounds: 0,
+    extractRounds: 0,
     maxCorrectiveRounds: 1,
     patchTokens: 0,
   }
@@ -57,7 +59,7 @@ describe("indexSections / resolveSection", () => {
     expect(sections.length).toBe(11)
     expect(sections[0].title).toBe("§1 Active intent")
     // body starts after the heading AND the italic _instruction_ line
-    expect(CHECKPOINT_TEMPLATE.slice(sections[0].headEnd)).toMatch(/^\n\(none yet\)/)
+    expect(CHECKPOINT_TEMPLATE.slice(sections[0].headEnd)).toMatch(/^\nTopic: \(initial session checkpoint\)\n\n\(none yet\)/)
   })
 
   test("bare section number resolves, and §1 does not swallow §10", () => {
@@ -313,6 +315,40 @@ describe("applyBatchDecision", () => {
     expect(out.kind).toBe("fallback")
     expect(patch.fallback).toBe(true)
     expect(patch.patchTokens).toBe(0)
+  })
+
+  test("patchTokens recomputes over the unique-section set instead of double-counting a resend", () => {
+    const patch = newPatch(PATCH_BASE)
+    const big = "x ".repeat(200)
+    applyBatchDecision({
+      patch,
+      baseHash: patch.baseHash,
+      batches: [{ section: "§5", body: big, source_message_ids: [] }],
+      onDisk: PATCH_BASE,
+      limits: LIMITS,
+    })
+    expect(patch.patchTokens).toBe(Token.estimate(big))
+
+    const small = "tiny body"
+    applyBatchDecision({
+      patch,
+      baseHash: patch.baseHash,
+      batches: [{ section: "§5", body: small, source_message_ids: [] }],
+      onDisk: PATCH_BASE,
+      limits: LIMITS,
+    })
+    expect(patch.batches.length).toBe(1)
+    expect(patch.patchTokens).toBe(Token.estimate(small))
+    expect(patch.patchTokens).toBeLessThan(Token.estimate(big))
+
+    applyBatchDecision({
+      patch,
+      baseHash: patch.baseHash,
+      batches: [{ section: "§1", body: "§1 body", source_message_ids: [] }],
+      onDisk: PATCH_BASE,
+      limits: LIMITS,
+    })
+    expect(patch.patchTokens).toBe(Token.estimate(small) + Token.estimate("§1 body"))
   })
 
   test("an unknown section is DROPPED, so a corrected resend can succeed", () => {

@@ -39,6 +39,8 @@ export type PatchState = {
   fallback: boolean
   /** Corrective rounds already requested at preStop. */
   correctiveRounds: number
+  /** Extraction rounds already requested at preStop (capped separately, < 1). */
+  extractRounds: number
   /** Ceiling captured at spawn from checkpoint.writer_patch_max_corrective_rounds. */
   maxCorrectiveRounds: number
   /** Estimated tokens across all accumulated batch bodies (budget proxy). */
@@ -57,10 +59,13 @@ export type PatchState = {
 export type PublishRecord = {
   /** Message the published content covers, for observability only. */
   endMessageID?: MessageID
+  /** False for a MEMORY-only publish (checkpoint.md itself did not change). */
+  checkpointChanged?: boolean
 }
 
 export type CheckpointContext = {
-  priorTitles: Set<string>
+  /** Prior Discovered entries: title -> normalized block (identity for carry-forward). */
+  priorTitles: Map<string, string>
   expectedRevisions: { id: string; expectedText: string }[]
   /**
    * sha256 of `checkpoint.md` as it stood when this fire started.
@@ -74,6 +79,25 @@ export type CheckpointContext = {
    * is treated as "not proven": an extra re-cover, never a silent gap.
    */
   checkpointHashAtStart?: string
+  /**
+   * sha256 of `MEMORY.md` when this fire started. A MEMORY-only change is still
+   * progress: it is accepted when `checkpointChanged || memoryChanged`, and
+   * absent means "unknown" (not proven, same as checkpointHashAtStart).
+   */
+  memoryHashAtStart?: string
+  /**
+   * Set by the memory write guard when this writer is allowed to edit the
+   * project MEMORY.md. A MEMORY.md hash change alone can come from the main
+   * agent or another session, so a MEMORY-only publish requires THIS
+   * attribution too.
+   */
+  memoryTouchedByWriter?: boolean
+  /**
+   * Child session this writer runs in. Writers spawn in a fresh child session
+   * per fire, so their actorIDs collide across sessions (`checkpoint-writer-1`)
+   * — the actor lookup disambiguates on this id.
+   */
+  writerSessionID?: SessionID
   patch?: PatchState
 }
 
@@ -95,6 +119,9 @@ function key(sessionID: SessionID, actorID: string): string {
 }
 
 export function set(sessionID: SessionID, actorID: string, ctx: CheckpointContext): void {
+  // Writer actorIDs repeat across fires (`checkpoint-writer-1`): a new attempt
+  // taking this slot must not see the previous writer's publish record.
+  publishRecords.delete(key(sessionID, actorID))
   store.set(key(sessionID, actorID), ctx)
 }
 
@@ -118,30 +145,59 @@ export function peek(sessionID: SessionID, actorID: string): CheckpointContext |
  * Resolve the entry for an actor whose parent session is not in hand. The
  * `checkpoint_patch` tool runs in the writer's CHILD session but the entry is
  * keyed on the PARENT (the writer writes the parent's artifacts), and the tool
- * context carries no parentSessionID. Actor IDs are unique per spawn, and the
- * store holds one entry per running writer, so a scan is both correct and
- * cheap — an index would just be state to keep in sync on remove().
+ * context carries no parentSessionID.
+ *
+ * Writer actorIDs are NOT unique across sessions: every writer spawns in a
+ * fresh child session, so `allocateActorID(childSession, "checkpoint-writer")`
+ * always yields `checkpoint-writer-1`. Callers that know their own child
+ * session (`ctx.sessionID`) pass it to disambiguate; without it the first
+ * matching entry wins (tests / legacy callers).
  */
-export function findByActor(actorID: string): { sessionID: SessionID; ctx: CheckpointContext } | undefined {
+export function findByActor(
+  actorID: string,
+  writerSessionID?: SessionID,
+): { sessionID: SessionID; ctx: CheckpointContext } | undefined {
   const suffix = `:${actorID}`
   for (const [k, ctx] of store) {
     if (!k.endsWith(suffix)) continue
+    if (writerSessionID !== undefined && ctx.writerSessionID !== writerSessionID) continue
     return { sessionID: k.slice(0, k.length - suffix.length) as SessionID, ctx }
   }
   return undefined
 }
 
 export function recordPublish(sessionID: SessionID, actorID: string, record: PublishRecord = {}): void {
-  publishRecords.set(key(sessionID, actorID), record)
+  publishRecords.set(key(sessionID, actorID), { checkpointChanged: true, ...record })
+}
+
+/**
+ * Attribute a project-MEMORY.md write to the checkpoint attempt that owns the
+ * writer. Keyed by (ACTOR, writer child session): the writer's tool calls run in
+ * its CHILD session while the attempt context is stored under the PARENT +
+ * actor id, and actorIDs collide across sessions.
+ */
+export function markMemoryWrite(actorID: string, writerSessionID?: SessionID): void {
+  const entry = findByActor(actorID, writerSessionID)
+  if (entry) entry.ctx.memoryTouchedByWriter = true
 }
 
 export function getPublish(sessionID: SessionID, actorID: string): PublishRecord | undefined {
   return publishRecords.get(key(sessionID, actorID))
 }
 
-export function remove(sessionID: SessionID, actorID: string): void {
-  store.delete(key(sessionID, actorID))
-  publishRecords.delete(key(sessionID, actorID))
+/**
+ * Drop an attempt's entries. With `writerSessionID`, a slot that already holds
+ * a DIFFERENT writer's context (a queued successor reused the same actorID) is
+ * left alone — the settling writer must not evict it.
+ */
+export function remove(sessionID: SessionID, actorID: string, writerSessionID?: SessionID): void {
+  const k = key(sessionID, actorID)
+  if (writerSessionID !== undefined) {
+    const current = store.get(k)
+    if (current && current.writerSessionID !== undefined && current.writerSessionID !== writerSessionID) return
+  }
+  store.delete(k)
+  publishRecords.delete(k)
 }
 
 /** Test-only escape hatch. Resets store between tests. */

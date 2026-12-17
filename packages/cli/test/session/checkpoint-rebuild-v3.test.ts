@@ -9,7 +9,7 @@ import { Session } from "../../src/session"
 import { SessionCheckpoint } from "../../src/session/checkpoint"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { checkpointPath } from "../../src/session/checkpoint-paths"
-import { budgetProse, splitProseSections } from "../../src/session/rebuild-files"
+import { budgetProse, isProtectedHeading, splitProseSections } from "../../src/session/rebuild-files"
 import type { Interface as SessionInterface } from "../../src/session/session"
 import { ModelID, ProviderID } from "../../src/provider/schema"
 import { TaskRegistry } from "../../src/task/registry"
@@ -607,5 +607,24 @@ describe("budgetProse", () => {
     const dropped = budgetProse({ text, path: "/tmp/example/notes.md", pool: 1 })
     expect(dropped.text).toContain("- /tmp/example/notes.md (whole file)")
     expect(dropped.omitted).toEqual(["(whole file)"])
+  })
+
+  test("only Rules/Constraints headings are protected, not headings mentioning rules", () => {
+    expect(isProtectedHeading("## Rules")).toBe(true)
+    expect(isProtectedHeading("## Rule")).toBe(true)
+    expect(isProtectedHeading("## Constraints")).toBe(true)
+    expect(isProtectedHeading("  ## constraint")).toBe(true)
+    expect(isProtectedHeading("## Notes about rules")).toBe(false)
+    expect(isProtectedHeading("### Rules")).toBe(false)
+    expect(isProtectedHeading("## Ruleset")).toBe(false)
+    expect(isProtectedHeading("## House constraints")).toBe(false)
+  })
+
+  test("a notes file does not protect Rules headings", () => {
+    const text = "# Notes\n\n## Rules\n" + bulk("rule") + "\n\n## A\n" + bulk("a") + "\n"
+    const fit = budgetProse({ text, path: "/tmp/example/notes.md", pool: 1 })
+    expect(fit.text).not.toContain("- rule 0")
+    expect(fit.omitted).toEqual(["## Rules", "## A"])
+    expect(fit.text).toContain("- /tmp/example/notes.md ## Rules")
   })
 })

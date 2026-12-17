@@ -100,7 +100,7 @@ export function joinGroup(
         const last = msgs.findLast((m) => m.info.role === "assistant")
         if (!last) return undefined
         const textPart = last.parts.findLast(
-          (p): p is Extract<(typeof last.parts)[number], { type: "text" }> => p.type === "text",
+          (p): p is Extract<(typeof last.parts)[number], { type: "text" }> => p.type === "text" && !p.synthetic,
         )
         return textPart?.text
       })

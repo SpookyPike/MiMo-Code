@@ -154,8 +154,11 @@ export function applyBatchDecision(input: {
     }
   }
 
-  const addedTokens = resolved.reduce((sum, batch) => sum + Token.estimate(batch.body), 0)
-  if (patch.patchTokens + addedTokens > limits.tokenCeiling) {
+  // Recompute over the next unique-section set, never accumulate: a resent
+  // section replaces its earlier body, so adding its tokens would double-count
+  // the same section against the ceiling.
+  const nextTokens = next.reduce((sum, batch) => sum + Token.estimate(batch.body), 0)
+  if (nextTokens > limits.tokenCeiling) {
     patch.fallback = true
     return {
       ok: false,
@@ -165,7 +168,7 @@ export function applyBatchDecision(input: {
   }
 
   patch.batches = next
-  patch.patchTokens += addedTokens
+  patch.patchTokens = nextTokens
 
   if (dropped.length > 0) {
     // The sections that DID resolve are kept — they are real work — and the
@@ -196,7 +199,7 @@ export const CheckpointPatchTool = Tool.define(
   Effect.gen(function* () {
     const config = yield* Config.Service
     const limits = (cfg: Config.Info) => ({
-      maxBatches: cfg.checkpoint?.writer_patch_max_batches ?? 3,
+      maxBatches: cfg.checkpoint?.writer_patch_max_batches ?? 11,
       tokenCeiling: cfg.checkpoint?.writer_patch_token_ceiling ?? 50_000,
     })
 
@@ -216,7 +219,7 @@ export const CheckpointPatchTool = Tool.define(
       }),
       execute: (params: { base_hash: string; batches: PatchBatch[] }, ctx: Tool.Context) =>
         Effect.gen(function* () {
-          const found = ctx.actorID ? CheckpointContext.findByActor(ctx.actorID) : undefined
+          const found = ctx.actorID ? CheckpointContext.findByActor(ctx.actorID, ctx.sessionID) : undefined
           const patch = found?.ctx.patch
           if (!found || !patch) {
             return yield* Effect.fail(

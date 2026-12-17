@@ -107,22 +107,46 @@ export function memorySource(file: string): string | undefined {
   return contained(memoryRoot(), resolved) ? resolved : undefined
 }
 
+/** Bounded stderr tail kept for the failure log (bytes). */
+export const STDERR_TAIL_BYTES = 2048
+
+export function appendStderrTail(tail: Buffer, chunk: Buffer, limit = STDERR_TAIL_BYTES): Buffer {
+  const next = tail.length === 0 ? chunk : Buffer.concat([tail, chunk])
+  return next.length > limit ? next.subarray(next.length - limit) : next
+}
+
 /** Run the updater and wait for it, so one corpus never has two writers. */
-async function run(argv: string[]): Promise<boolean> {
+export async function run(argv: string[]): Promise<boolean> {
   const updater = process.env.MIMOCODE_SEMINDEX_UPDATER
   if (!updater || argv.length === 0) return true
   return await new Promise<boolean>((resolve) => {
-    const child = spawn(process.env.PYTHON ?? "python3", [updater, ...argv], { stdio: "ignore" })
+    const child = spawn(process.env.PYTHON ?? "python3", [updater, ...argv], { stdio: ["ignore", "ignore", "pipe"] })
+    let stderr: Buffer = Buffer.alloc(0)
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr = appendStderrTail(stderr, chunk)
+    })
     const timer = setTimeout(() => child.kill("SIGKILL"), TIMEOUT_MS)
+    let failed = false
     const done = (ok: boolean) => {
       clearTimeout(timer)
       resolve(ok)
     }
     child.on("error", (error) => {
+      failed = true
       log.debug("semantic updater failed to start", { error: String(error) })
       done(false)
     })
-    child.on("exit", (code) => done(code === 0))
+    child.on("close", (code, signal) => {
+      if (failed) return
+      if (code !== 0) {
+        log.warn("semantic updater failed", {
+          code,
+          signal,
+          stderr: stderr.toString("utf8").trim(),
+        })
+      }
+      done(code === 0)
+    })
   })
 }
 

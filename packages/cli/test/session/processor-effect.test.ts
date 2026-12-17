@@ -587,7 +587,7 @@ it.live("session.processor effect tests stop after token overflow requests compa
 
         const parts = MessageV2.parts(msg.id)
 
-        expect(value).toBe("overflow")
+        expect(value).toBe("threshold-overflow")
         expect(parts.some((part) => part.type === "text" && part.text === "after")).toBe(true)
         expect(parts.some((part) => part.type === "step-finish")).toBe(true)
       }),
@@ -895,7 +895,7 @@ it.live("session.processor effect tests compact on structured context overflow",
           tools: {},
         })
 
-        expect(value).toBe("overflow")
+        expect(value).toBe("provider-overflow")
         expect(yield* llm.calls).toBe(1)
         expect(handle.message.error).toBeUndefined()
       }),

@@ -15,7 +15,9 @@ import {
   validateProgress,
   validateBudget,
   validateBudgetSections,
-  extractTitlesFromLearning,
+  extractDiscoveredEntries,
+  discoveredEntryKey,
+  type PriorDiscovered,
   type Violation,
 } from "./checkpoint-validator"
 import { CHECKPOINT_SECTION_BUDGETS, MEMORY_SECTION_BUDGETS } from "./checkpoint-templates"
@@ -23,18 +25,18 @@ import * as CheckpointContext from "./checkpoint-context"
 import * as Telemetry from "./telemetry"
 
 /**
- * Returns the set of every Discovered-section title currently present in
- * the single `checkpoint.md` file. In v5, checkpoints are not numbered —
- * the writer overwrites `checkpoint.md` each pass (carrying forward prior
- * entries), so all titles in the file represent "prior" knowledge the
- * validator can use for de-duplication.
+ * Returns a map of every Discovered entry currently present in the single
+ * `checkpoint.md` file: title -> normalized block. In v5, checkpoints are not
+ * numbered — the writer overwrites `checkpoint.md` each pass (carrying prior
+ * entries forward), so an unchanged entry keeps the same title AND block and
+ * must not be reported as a duplicate.
  */
 export async function loadPriorDiscoveredTitles(
   sessionID: SessionID,
-): Promise<Set<string>> {
+): Promise<Map<string, string>> {
   const text = await Bun.file(checkpointPath(sessionID)).text().catch(() => "")
-  if (!text) return new Set()
-  return new Set(extractTitlesFromLearning(text))
+  if (!text) return new Map()
+  return new Map(extractDiscoveredEntries(text).map(discoveredEntryKey))
 }
 
 /**
@@ -49,7 +51,7 @@ export async function loadPriorDiscoveredTitles(
 export async function runValidatorsForCkpt(
   sessionID: SessionID,
   injected: {
-    priorTitles: Set<string>
+    priorTitles: PriorDiscovered
     expectedRevisions: { id: string; expectedText: string }[]
     projectID: ProjectID
     budgets?: { checkpoint: number; memory: number; progress_per_task: number }
@@ -77,7 +79,7 @@ export async function runValidatorsForCkpt(
 export async function runValidatorsForCkptContent(
   checkpointContent: string,
   injected: {
-    priorTitles: Set<string>
+    priorTitles: PriorDiscovered
     expectedRevisions: { id: string; expectedText: string }[]
     projectID: ProjectID
     budgets?: { checkpoint: number; memory: number; progress_per_task: number }
@@ -255,7 +257,10 @@ export function publishCheckpoint(input: {
         }),
     })
 
-    CheckpointContext.recordPublish(input.sessionID, input.actorID, { endMessageID: input.endMessageID })
+    CheckpointContext.recordPublish(input.sessionID, input.actorID, {
+      endMessageID: input.endMessageID,
+      checkpointChanged: true,
+    })
 
     Telemetry.record("checkpoint.publish", {
       session_id: input.sessionID,

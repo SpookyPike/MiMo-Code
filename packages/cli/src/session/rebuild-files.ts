@@ -1,5 +1,6 @@
 import type { Config } from "@/config"
 import type { ProjectID } from "@/project/schema"
+import { basename } from "node:path"
 import { Token } from "../util"
 import { readBudgeted, readBudgetedSectionAware } from "./budgeted-read"
 import { checkpointPath, globalMemoryPath, memoryPath, notesPath } from "./checkpoint-paths"
@@ -56,7 +57,7 @@ export function splitProseSections(text: string): { preamble: string; sections: 
  * mandatory blocks and never trimmed to satisfy an optional budget.
  */
 export function isProtectedHeading(heading: string) {
-  return /rule|constraint/i.test(heading)
+  return /^\s*##\s+(?:rules?|constraints?)\b/i.test(heading)
 }
 
 function sectionTokens(section: ProseSection) {
@@ -96,7 +97,9 @@ export function budgetProse(input: { text: string; path: string; pool: number })
     return { text: handle, spent: Token.estimate(handle), omitted: ["(whole file)"] }
   }
 
-  const optional = sections.filter((section) => !isProtectedHeading(section.heading))
+  // A notes scratchpad is free-form prose: no heading in it is protected state.
+  const protectedHeading = (heading: string) => basename(input.path) !== "notes.md" && isProtectedHeading(heading)
+  const optional = sections.filter((section) => !protectedHeading(section.heading))
   const optionalTokens = optional.reduce((sum, section) => sum + sectionTokens(section), 0)
   if (optionalTokens <= input.pool) return { text: input.text, spent: optionalTokens, omitted: [] }
 
@@ -115,7 +118,7 @@ export function budgetProse(input: { text: string; path: string; pool: number })
     const text = [
       preamble,
       ...sections
-        .filter((section) => isProtectedHeading(section.heading) || kept.has(section))
+        .filter((section) => protectedHeading(section.heading) || kept.has(section))
         .map((section) => `${section.heading}\n${section.body}`),
       handle,
     ]

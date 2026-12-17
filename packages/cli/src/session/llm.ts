@@ -44,6 +44,59 @@ import * as Telemetry from "./telemetry"
 
 const log = Log.create({ service: "llm" })
 
+export const DEFAULT_STREAM_IDLE_TIMEOUT = 480_000
+
+function eventType(value: unknown): string | undefined {
+  if (typeof value !== "object" || value === null || !("type" in value)) return undefined
+  const type = (value as { type?: unknown }).type
+  return typeof type === "string" ? type : undefined
+}
+
+/**
+ * Fail a stream whose upstream emits no element for `ms` (a keep-alive comment
+ * does not reset it). The error carries ETIMEDOUT so `fromLiveError` classifies
+ * it as a retryable network failure, and `onTimeout` aborts the attempt. A gap
+ * while a tool call is outstanding is tool execution, not a provider stall, so
+ * the bound is paused until its result/error arrives.
+ */
+export function withStreamIdleTimeout<T, E, R>(
+  source: Stream.Stream<T, E, R>,
+  ms: number,
+  onTimeout: (error: Error) => void,
+) {
+  // Keep the original iterator's return() reachable while a read is pending.
+  // The bound is paused while a tool call is outstanding: that gap is tool
+  // execution, not a provider stall.
+  return Stream.transformPull(source, (pull) =>
+    Effect.sync(() => {
+      let pendingToolCalls = 0
+      return Effect.suspend(() => {
+        const guarded =
+          pendingToolCalls > 0
+            ? pull
+            : Effect.timeoutOrElse(pull, {
+                duration: ms,
+                orElse: () =>
+                  Effect.suspend(() => {
+                    const error = Object.assign(new Error(`Stream idle for more than ${ms}ms`), { code: "ETIMEDOUT" })
+                    onTimeout(error)
+                    return Effect.fail(error)
+                  }),
+              })
+        return Effect.map(guarded, (chunk) => {
+          for (const item of chunk) {
+            const type = eventType(item)
+            if (type === "tool-call") pendingToolCalls += 1
+            else if (type === "tool-result" || type === "tool-error" || type === "tool-output-denied")
+              pendingToolCalls = Math.max(0, pendingToolCalls - 1)
+          }
+          return chunk
+        })
+      })
+    }),
+  )
+}
+
 const RECOVERY_DUMP_HEADERS = [
   "Summary of previous conversation from checkpoint files:",
   "Summary of previous conversation:",
@@ -826,7 +879,8 @@ const actorID = input.agentID ?? input.user.agentID
           ...openCodeGoSessionHeaders(input.model, input.sessionID, item.options),
           // Actors share a storage session but have independent histories.
           // codex-proxy uses this identity for affinity and forwards it upstream.
-          ...(input.model.api.npm === "@ai-sdk/openai" &&
+          ...(!input.ephemeral &&
+          input.model.api.npm === "@ai-sdk/openai" &&
           ProviderTransform.isCodexProxyCacheable(input.model.providerID, input.model.api.id)
             ? {
                 "session-id": actorID && actorID !== "main"
@@ -964,8 +1018,12 @@ const actorID = input.agentID ?? input.user.agentID
 
               // Restore canonical tool IDs before session processing and persistence.
               // The reactive prefill retry remains scoped to request failures.
-              const rawStream = Stream.fromAsyncIterable(result.result.fullStream, (e) =>
-                inheritHostError(e, { providerID: input.model.providerID }),
+              const rawStream = withStreamIdleTimeout(
+                Stream.fromAsyncIterable(result.result.fullStream, (e) =>
+                  inheritHostError(e, { providerID: input.model.providerID }),
+                ),
+                DEFAULT_STREAM_IDLE_TIMEOUT,
+                (error) => ctrl.abort(error),
               )
               let hasProviderOutput = false
               return rawStream.pipe(

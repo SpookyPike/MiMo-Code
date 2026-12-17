@@ -313,6 +313,8 @@ test("general and explore agents use dedicated prompts", async () => {
       expect(general?.toolAllowlist).not.toContain("question")
       expect(explore?.toolAllowlist).toBeArray()
       expect(explore?.toolAllowlist).toContain("read")
+      expect(explore?.toolAllowlist).toContain(MCP_TOOL_ALLOWLIST_SENTINEL)
+      expect(explore?.toolAllowlist).toContain("mcp_tool_search")
       expect(explore?.toolAllowlist).not.toContain("edit")
       expect(Permission.evaluate("read", "src/index.ts", general!.permission).action).toBe("allow")
       expect(Permission.evaluate("edit", "src/index.ts", general!.permission).action).toBe("allow")

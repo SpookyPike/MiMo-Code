@@ -76,7 +76,7 @@ describe("runValidatorsForCkpt", () => {
     await fs.writeFile(memoryPath(ProjectID.global), `# Memory\n\n## Directives\n- D1: stub\n`)
 
     const violations = await runValidatorsForCkpt(sessionID, {
-      priorTitles: new Set(),
+      priorTitles: new Map(),
       expectedRevisions: [],
       projectID: ProjectID.global,
     })
@@ -133,7 +133,7 @@ describe("runValidatorsForCkpt budget", () => {
       "\n### Dead ends\n(none)\n"
     await Bun.write(checkpointPath(sessionID), bigContent)
     const violations = await runValidatorsForCkpt(sessionID, {
-      priorTitles: new Set(),
+      priorTitles: new Map(),
       expectedRevisions: [],
       projectID: ProjectID.global,
       budgets: { checkpoint: 2000, memory: 8000, progress_per_task: 6000 },
@@ -193,6 +193,7 @@ describe("publishCheckpoint (plan §1b)", () => {
     const files = await fs.readdir(metaDir(sessionID))
     expect(files).not.toContain("checkpoint.md.tmp")
     expect(CheckpointContext.getPublish(sessionID, "writer-1")).toBeDefined()
+    expect(CheckpointContext.getPublish(sessionID, "writer-1")?.checkpointChanged).toBe(true)
     // Another actor's record is a different fact.
     expect(CheckpointContext.getPublish(sessionID, "writer-2")).toBeUndefined()
   })
@@ -255,7 +256,7 @@ describe("runValidatorsForCkptContent", () => {
     // Disk holds a document that would fail validation (no Topic line).
     await fs.writeFile(checkpointPath(sessionID), "### Execution context\n(none)\n")
 
-    const injected = { priorTitles: new Set<string>(), expectedRevisions: [], projectID: ProjectID.global }
+    const injected = { priorTitles: new Map<string, string>(), expectedRevisions: [], projectID: ProjectID.global }
 
     const fromDisk = await runValidatorsForCkptContent("", injected)
     expect(fromDisk.some((v) => v.rule === "topic-missing")).toBe(true)
@@ -269,7 +270,7 @@ describe("runValidatorsForCkptContent", () => {
     await setupSession(sessionID)
     await fs.writeFile(checkpointPath(sessionID), VALID)
     const violations = await runValidatorsForCkpt(sessionID, {
-      priorTitles: new Set(),
+      priorTitles: new Map(),
       expectedRevisions: [],
       projectID: ProjectID.global,
     })

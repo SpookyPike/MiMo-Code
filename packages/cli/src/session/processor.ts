@@ -79,7 +79,7 @@ function describeTryBest(incident: TryBestIncident) {
   return `${incident.evidence.count} consecutive ${incident.evidence.action ?? "same-kind"} actions made no observable progress.`
 }
 
-export type Result = "overflow" | "stop" | "continue" | "text-repeat" | "superseded"
+export type Result = "provider-overflow" | "threshold-overflow" | "stop" | "continue" | "text-repeat" | "superseded"
 
 export type Event = LLM.Event
 
@@ -236,6 +236,8 @@ interface ProcessorContext extends Input {
   snapshot: string | undefined
   blocked: boolean
   needsOverflowHandling: boolean
+  /** Which overflow path fired: provider rejection (halt) or post-step usage ≥ trigger. */
+  overflowKind: "provider" | "threshold" | undefined
   currentText: MessageV2.TextPart | undefined
   reasoningMap: Record<string, MessageV2.ReasoningPart>
   stepStartedAt: number | undefined
@@ -321,6 +323,7 @@ export const layer: Layer.Layer<
         snapshot: initialSnapshot,
         blocked: false,
         needsOverflowHandling: false,
+        overflowKind: undefined,
         currentText: undefined,
         reasoningMap: {},
         stepStartedAt: undefined,
@@ -849,6 +852,7 @@ export const layer: Layer.Layer<
               isOverflow({ cfg: yield* config.get(), tokens: usage.tokens, model: ctx.model })
             ) {
               ctx.needsOverflowHandling = true
+              ctx.overflowKind = "threshold"
             }
             return
           }
@@ -1019,6 +1023,7 @@ export const layer: Layer.Layer<
         })
         if (MessageV2.ContextOverflowError.isInstance(error)) {
           ctx.needsOverflowHandling = true
+          ctx.overflowKind = "provider"
           yield* bus.publish(Session.Event.Error, { sessionID: ctx.sessionID, error })
           return
         }
@@ -1038,6 +1043,7 @@ export const layer: Layer.Layer<
       const process = Effect.fn("SessionProcessor.process")(function* (streamInput: LLM.StreamInput) {
         slog.info("process")
         ctx.needsOverflowHandling = false
+        ctx.overflowKind = undefined
         const cfg = yield* config.get()
         ctx.shouldBreak = cfg.experimental?.continue_loop_on_deny !== true
         const retryConfig = SessionRetry.resolve(cfg, streamInput.model.providerID)
@@ -1374,7 +1380,7 @@ export const layer: Layer.Layer<
             slog.info("retry superseded by new input", { attempt: ctx.retryPart?.attempt })
             return "superseded"
           }
-          if (ctx.needsOverflowHandling) return "overflow"
+          if (ctx.needsOverflowHandling) return ctx.overflowKind === "provider" ? "provider-overflow" : "threshold-overflow"
           if (ctx.textNgramRepeat) return "text-repeat"
           if (ctx.blocked || ctx.assistantMessage.error) return "stop"
           return "continue"
@@ -1384,6 +1390,7 @@ export const layer: Layer.Layer<
       const replay = Effect.fn("SessionProcessor.replay")(function* (input: ReplayInput) {
         slog.info("replay", { toolCalls: input.toolCalls.length, finish: input.finishReason })
         ctx.needsOverflowHandling = false
+        ctx.overflowKind = undefined
         ctx.shouldBreak = (yield* config.get()).experimental?.continue_loop_on_deny !== true
 
         const ctrl = new AbortController()
@@ -1575,7 +1582,7 @@ export const layer: Layer.Layer<
             Effect.ensuring(cleanup()),
           )
 
-          if (ctx.needsOverflowHandling) return "overflow"
+          if (ctx.needsOverflowHandling) return ctx.overflowKind === "provider" ? "provider-overflow" : "threshold-overflow"
           if (ctx.blocked || ctx.assistantMessage.error) return "stop"
           return "continue"
         })

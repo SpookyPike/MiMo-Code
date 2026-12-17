@@ -8,6 +8,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js"
 import { Cause, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import { ResumeTestHooks } from "../../src/session/resume-test-hooks"
 import * as fs from "node:fs/promises"
+import { mkdirSync, writeFileSync } from "node:fs"
 import path from "path"
 import { Agent as AgentSvc } from "../../src/agent/agent"
 import { Bus } from "../../src/bus"
@@ -54,6 +55,7 @@ import { Memory } from "../../src/memory"
 import { History } from "../../src/history"
 import { Team } from "../../src/team"
 import { SessionCheckpoint } from "../../src/session/checkpoint"
+import { checkpointPath } from "../../src/session/checkpoint-paths"
 import { TaskRegistry } from "../../src/task/registry"
 import { defaultLayer as SchedulerDefaultLayer } from "../../src/cron/scheduler"
 import { Auth } from "../../src/auth"
@@ -85,7 +87,7 @@ import {
   hintFirePostBarrier,
   hintGitProbeBarrier,
 } from "../../src/session/prompt/uncommitted-hint"
-import { SessionPrefixSnapshotTable } from "../../src/session/session.sql"
+import { SessionPrefixSnapshotTable, SessionTable } from "../../src/session/session.sql"
 import * as InboxController from "../../src/inbox/controller"
 import { InboxTable } from "../../src/inbox/inbox.sql"
 
@@ -287,6 +289,9 @@ const lsp = Layer.succeed(
   }),
 )
 
+/** Test seam: force/intercept checkpoint hasCheckpoint reads (TOCTOU regression). */
+let checkpointHasHook: ((sessionID: SessionID, call: number) => boolean | undefined) | undefined
+
 const status = SessionStatus.layer.pipe(Layer.provideMerge(Bus.layer))
 const run = SessionRunState.layer.pipe(Layer.provide(status))
 const infra = Layer.mergeAll(NodeFileSystem.layer, CrossSpawnSpawner.defaultLayer)
@@ -311,7 +316,7 @@ function makeHttp(mcpService = mcp, providerLayer = ProviderSvc.defaultLayer) {
   ).pipe(Layer.provideMerge(infra))
   const question = Question.layer.pipe(Layer.provideMerge(deps))
   const todo = Todo.layer.pipe(Layer.provideMerge(deps))
-  const checkpoint = SessionCheckpoint.layer.pipe(
+  const realCheckpoint = SessionCheckpoint.layer.pipe(
     Layer.provide(Session.defaultLayer),
     Layer.provide(Bus.layer),
     Layer.provide(Config.defaultLayer),
@@ -321,6 +326,24 @@ function makeHttp(mcpService = mcp, providerLayer = ProviderSvc.defaultLayer) {
     Layer.provide(SchedulerDefaultLayer),
     Layer.provide(taskRegistry),
   )
+  const checkpoint = Layer.effect(
+    SessionCheckpoint.Service,
+    Effect.gen(function* () {
+      const real = yield* SessionCheckpoint.Service
+      let hasCalls = 0
+      return SessionCheckpoint.Service.of(
+        Object.assign(Object.create(real as object), {
+          hasCheckpoint: (sessionID: SessionID) =>
+            Effect.suspend(() => {
+              hasCalls += 1
+              const forced = checkpointHasHook?.(sessionID, hasCalls)
+              if (forced !== undefined) return Effect.succeed(forced)
+              return real.hasCheckpoint(sessionID)
+            }),
+        }) as SessionCheckpoint.Interface,
+      )
+    }),
+  ).pipe(Layer.provide(realCheckpoint))
   const taskWaiter = ActorWaiter.layer.pipe(Layer.provide(Bus.layer), Layer.provide(taskRegistry))
   const team = Team.defaultLayer
   const registry = ToolRegistry.layer.pipe(
@@ -591,6 +614,18 @@ function restrictedAgentProviderCfg(url: string) {
       },
     },
   }
+}
+
+function restrictedAgentWithToolsCfg(allowlist: string[]) {
+  return (url: string) => ({
+    ...providerCfg(url),
+    agent: {
+      restricted: {
+        mode: "primary" as const,
+        tool_allowlist: allowlist,
+      },
+    },
+  })
 }
 
 /** Config-declared always-direct tools (engine does not hardcode product tool names). */
@@ -3793,6 +3828,156 @@ mcpIt.live("exec exposes only MCP tools allowed by the configured agent", () =>
     }),
     { git: true, config: restrictedAgentProviderCfg },
   ),
+)
+
+mcpIt.live("restricted actor whitelist is not widened by the agent's mcp:* sentinel", () =>
+  provideTmpdirServer(
+    Effect.fnUntraced(function* ({ llm }) {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const registry = yield* ActorRegistry.Service
+      const session = yield* sessions.create({
+        title: "MCP actor gate",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      })
+      const actorID = "restricted-mcp-1"
+      yield* registry.register({
+        sessionID: session.id,
+        actorID,
+        mode: "subagent",
+        agent: "restricted",
+        description: "restricted mcp actor",
+        contextMode: "none",
+        background: false,
+        lifecycle: "ephemeral",
+        tools: ["read"],
+      })
+      yield* llm.tool("mcp_success", {})
+      yield* llm.text("done")
+      yield* prompt.prompt({
+        sessionID: session.id,
+        agent: "restricted",
+        agentID: actorID,
+        model: ref,
+        parts: [{ type: "text", text: "call the MCP tool" }],
+      })
+      const tool = (yield* sessions.messages({ sessionID: session.id, agentID: "*" }))
+        .flatMap((message: MessageV2.WithParts) => message.parts)
+        .find(
+          (part): part is CompletedToolPart =>
+            part.type === "tool" && part.tool === "mcp_success",
+        )
+      expect(tool?.state.status).toBe("completed")
+      expect((tool?.state as CompletedToolPart | undefined)?.metadata?.rejected).toBe(true)
+      expect(JSON.stringify(tool)).not.toContain("Window updated")
+    }),
+    { git: true, config: restrictedAgentWithToolsCfg(["mcp:*"]) },
+  ),
+)
+
+mcpIt.live("actor mcp:* whitelist does not make an MCP tool available outside the agent allowlist", () =>
+  provideTmpdirServer(
+    Effect.fnUntraced(function* ({ llm }) {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const registry = yield* ActorRegistry.Service
+      const session = yield* sessions.create({
+        title: "MCP availability gate",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      })
+      const actorID = "restricted-mcp-2"
+      yield* registry.register({
+        sessionID: session.id,
+        actorID,
+        mode: "subagent",
+        agent: "restricted",
+        description: "mcp sentinel actor",
+        contextMode: "none",
+        background: false,
+        lifecycle: "ephemeral",
+        tools: ["mcp:*"],
+      })
+      yield* llm.tool("mcp_success", {})
+      yield* llm.text("done")
+      yield* prompt.prompt({
+        sessionID: session.id,
+        agent: "restricted",
+        agentID: actorID,
+        model: ref,
+        parts: [{ type: "text", text: "call the MCP tool" }],
+      })
+      const messages = yield* sessions.messages({ sessionID: session.id, agentID: "*" })
+      const tool = messages
+        .flatMap((message) => message.parts)
+        .find((part) => part.type === "tool" && part.tool === "mcp_success")
+      expect(tool?.type === "tool" && tool.state.status).toBe("error")
+      expect(JSON.stringify(tool)).toContain("unavailable for this request")
+      expect(JSON.stringify(tool)).not.toContain("Window updated")
+    }),
+    { git: true, config: restrictedAgentWithToolsCfg(["read"]) },
+  ),
+)
+
+it.live(
+  "manual rebuild retries the checkpoint probe when the writer commits between reads",
+  () =>
+    provideTmpdirServer(
+      Effect.fnUntraced(function* ({ llm }) {
+        const prompt = yield* SessionPrompt.Service
+        const sessions = yield* Session.Service
+        const session = yield* sessions.create({ title: "rebuild-toctou" })
+        const user = yield* sessions.updateMessage({
+          id: MessageID.ascending(),
+          role: "user",
+          sessionID: session.id,
+          agentID: "main",
+          agent: "build",
+          model: ref,
+          time: { created: Date.now() },
+        })
+        yield* sessions.updatePart({
+          id: PartID.ascending(),
+          messageID: user.id,
+          sessionID: session.id,
+          type: "text",
+          text: "seed turn",
+        })
+        let fired = false
+        checkpointHasHook = (sessionID, call) => {
+          if (call !== 1) return undefined
+          fired = true
+          // The writer commits right after the first probe read false.
+          const file = checkpointPath(sessionID)
+          mkdirSync(path.dirname(file), { recursive: true })
+          writeFileSync(file, "# Session checkpoint\n\n## §1 Active intent\nTOCTOU checkpoint.\n")
+          Database.use((db) =>
+            db
+              .update(SessionTable)
+              .set({ last_checkpoint_message_id: user.id })
+              .where(eq(SessionTable.id, sessionID))
+              .run(),
+          )
+          return false
+        }
+        try {
+          const result = yield* prompt.command({
+            sessionID: session.id,
+            command: Command.Default.REBUILD,
+            arguments: "",
+            agent: "build",
+          })
+          expect(fired).toBe(true)
+          expect(yield* llm.calls).toBe(0)
+          expect(result.parts.some((part) => part.type === "checkpoint")).toBe(true)
+          const messages = yield* sessions.messages({ sessionID: session.id })
+          expect(messages.filter((m) => m.parts.some((p) => p.type === "checkpoint"))).toHaveLength(1)
+        } finally {
+          checkpointHasHook = undefined
+        }
+      }),
+      { git: true, config: providerCfg },
+    ),
+  30_000,
 )
 
 mcpIt.live(

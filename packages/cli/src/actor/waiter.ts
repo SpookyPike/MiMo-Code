@@ -141,7 +141,7 @@ export const layer: Layer.Layer<
         const structured = last.info.role === "assistant" ? last.info.structured : undefined
         if (structured !== undefined) return { result: undefined as string | undefined, structured }
         const textPart = last.parts.findLast(
-          (p): p is Extract<(typeof last.parts)[number], { type: "text" }> => p.type === "text",
+          (p): p is Extract<(typeof last.parts)[number], { type: "text" }> => p.type === "text" && !p.synthetic,
         )
         return { result: textPart?.text, structured: undefined as unknown }
       })

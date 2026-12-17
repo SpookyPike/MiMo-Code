@@ -102,8 +102,32 @@ export function validateSnapshot(body: string, filename: string): Violation[] {
   return checkTopicAndSections(body, filename, SNAPSHOT_REQUIRED_SECTIONS)
 }
 
+/** Prior Discovered entries as `title -> normalized block`; a carried-forward
+ *  entry keeps the same block so it is not mistaken for a duplicate. */
+export type PriorDiscovered = ReadonlyMap<string, string>
+
+function normalizeDiscoveredBlock(block: string): string {
+  return block
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+$/, ""))
+    .join("\n")
+    .trim()
+}
+
+/** Identity key for a Discovered entry, used when carrying prior entries forward. */
+export function discoveredEntryKey(entry: { title: string; block: string }): [string, string] {
+  return [entry.title, normalizeDiscoveredBlock(entry.block)]
+}
+
 export function extractDiscoveredEntries(body: string): { title: string; block: string }[] {
-  const match = body.match(/^(?:Topic:.*\n+)?### discovered\s*\n([\s\S]*?)(?=\n### |$)/i)
+  // `### Discovered` lives inside §7, so it can appear anywhere in the document,
+  // not only straight after the Topic line.
+  // `(?![\s\S])` is end-of-input even under the `m` flag (where `$` would match
+  // every line end and truncate the capture at the first line). The capture is
+  // bounded at the next `###` OR `##` heading so a body without `### Dead ends`
+  // cannot swallow the following §8 section.
+  const match = body.match(/^### discovered[ \t]*\r?\n([\s\S]*?)(?=\r?\n### |\r?\n## |(?![\s\S]))/im)
   if (!match) return []
   const block = match[1]
   const entries: { title: string; block: string }[] = []
@@ -136,19 +160,36 @@ export function extractTitlesFromLearning(md: string): string[] {
 export function validateLearning(
   body: string,
   filename: string,
-  priorDiscoveredTitles: Set<string>,
+  priorDiscovered: PriorDiscovered,
 ): Violation[] {
   const violations = checkTopicAndSections(body, filename, LEARNING_REQUIRED_SECTIONS)
   const entries = extractDiscoveredEntries(body)
+  const seenTitles = new Set<string>()
   for (const entry of entries) {
-    if (priorDiscoveredTitles.has(entry.title)) {
+    // A carried-forward entry is byte-identical to the prior entry (patch mode
+    // copies an untouched §7 verbatim). Only a title repeated within this
+    // candidate, or a new entry reusing a prior title with DIFFERENT content,
+    // is a genuine duplicate.
+    const priorBlock = priorDiscovered.get(entry.title)
+    if (seenTitles.has(entry.title)) {
       violations.push({
         file: filename,
         rule: "discovered-duplicate-title",
         severity: "error",
-        detail: `Discovered title "${entry.title}" duplicates a prior checkpoint's title verbatim. Remove this entry or rephrase.`,
+        detail: `Discovered title "${entry.title}" appears more than once in this checkpoint. Keep a single entry or rephrase.`,
+      })
+    } else if (priorBlock !== undefined && normalizeDiscoveredBlock(priorBlock) !== normalizeDiscoveredBlock(entry.block)) {
+      // A prior title with an edited block is an in-place refinement (the writer
+      // prompt asks for updated conditions on an entry), so warn only: it must
+      // not block the publish or push the writer to delete knowledge.
+      violations.push({
+        file: filename,
+        rule: "discovered-duplicate-title",
+        severity: "warn",
+        detail: `Discovered title "${entry.title}" changed from the prior checkpoint's entry of the same title. Keep a single entry per title and update it in place.`,
       })
     }
+    seenTitles.add(entry.title)
     if (!/^\s*Why:/m.test(entry.block)) {
       violations.push({
         file: filename,
